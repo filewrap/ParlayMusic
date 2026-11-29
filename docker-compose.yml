@@ -12,12 +12,17 @@
 #               on the image's scripts/yt-dlp-venv python). No TCP
 #               port; health = socket file present.
 #   core-cpp    C++ core (services/core-cpp): dual TDLib sessions
-#               (bot data/tdlib-bot, assistant data/tdlib), HTTP API
-#               on :8080 (GET /healthz). Depends on backend-go healthy.
+#               (bot data/tdlib-bot, assistant data/tdlib), HTTP
+#               readiness endpoint on :8080 (GET /healthz). Depends on
+#               backend-go healthy.
 #   slskd       optional Soulseek daemon on :5030 (profile: full).
 #               The backend reaches it at http://slskd:5030
 #               (SLSKD_URL); the service is NOT started by a default
 #               `docker compose up`.
+#
+# Not included: the bgutil YouTube PO-token sidecar (start.sh runs it
+# natively on 127.0.0.1:4416). Without it the backend resolves YouTube
+# tokenless — it degrades gracefully, it does not fail.
 #
 # DATA: one shared volume (parlay-data, mounted at /data in both
 # containers). Both processes MUST share PARLAY_DATA_DIR=/data: the
@@ -31,13 +36,16 @@
 # defaults + env). To use one, add a compose override mounting it
 # at /app/parlay.toml (ro) in both containers.
 #
+# Soulseek: the Soulseek LOGIN belongs to the slskd container
+# (SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD, slskd's own env names);
+# the backend only needs SLSKD_URL + SLSKD_API_KEY (from .env).
+#
 # Spotify OAuth: the redirect URI is http://127.0.0.1:8080/callback
 # (SPOTIFY_REDIRECT_URI in .env); the callback is completed manually
 # via the backend's spotify auth action — no local listener.
 #
-# Docker is NOT installed in the sandbox, so `docker compose up` has
-# never run here; validate with `docker compose config` on a host
-# with Docker before trusting it end to end.
+# `docker compose up` has not yet been run end to end (PENDING.md A2);
+# validate with `docker compose config` on a host with Docker first.
 #
 # No secrets in this file: every credential comes from .env.
 # Unset optional vars expand to empty via ${VAR:-}.
@@ -55,8 +63,6 @@ services:
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
       - SLSKD_URL=http://slskd:5030
-      - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
-      - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
     volumes:
       - parlay-data:/data
     healthcheck:
@@ -96,6 +102,8 @@ services:
     image: slskd/slskd:latest
     environment:
       - SLSKD_API_KEY=${SLSKD_API_KEY:-}
+      - SLSKD_SLSK_USERNAME=${SLSKD_SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSKD_SLSK_PASSWORD:-}
     ports:
       - "5030:5030"   # web UI + API (SLSKD_URL), HTTP
       - "5031:5031"   # web UI, HTTPS
