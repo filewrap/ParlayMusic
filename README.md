@@ -7,8 +7,9 @@ Go, Rust, C++, JavaScript / TypeScript — in one Telegram music bot.**
 - **Anonymous music sharing** — share a track via a unique link, no identity attached
 - **Downloads** — YouTube, Spotify, NetEase, Deezer, TikTok, Navidrome/Soulseek
 - **Streaming** — voice-chat streaming, live radio, inline search & play
-- **GUI + webapp playing** — web player: now-playing, queue, search, controls
-- **Audio FX** — Slow+Reverb, Nightcore, Bass Boost, 8D
+- **GUI + webapp playing** — Telegram Mini App: now-playing, queue, search, controls, lossless FLAC stream
+- **Audio FX** — Slow+Reverb, Nightcore, Bass Boost, 8D, speed (Rust `parlay-dsp`)
+- **Voice quality** — `/quality` menu: 192k / 256k / 320k Opus profiles, per-chat DSP off switch
 - **Spotify intelligence** — profanity / AI-lyrics filter, auto-skip disliked tracks
 
 ## Install
@@ -22,20 +23,34 @@ tar -xzf parlay-v0.3.1-linux-x86_64.tar.gz
 cd parlay-v0.3.1-linux-x86_64 && ./install.sh && ./start.sh
 ```
 
-Or build from the repo (main, Phase 6):
+> The v0.3.1 tarball predates the fixes on `main` listed under
+> [Status](#status) (PO-token sidecar, `/quality` menu, first-frame
+> playback gate, mweb YouTube path). Until v0.3.2 is cut, build from
+> the repo to get them.
+
+Build from the repo (`main`):
 
 ```bash
 git clone https://github.com/filewrap/ParlayMusic.git && cd ParlayMusic
-cp .env.example .env   # fill in BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
-cp parlay.toml.example parlay.toml   # optional: defaults apply without it
+cp .env.example .env               # fill in BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
+cp parlay.toml.example parlay.toml # optional: defaults apply without it
 python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install yt-dlp
+./build.sh    # core-cpp, backend-go (-tags parlaydsp), parlay-dsp, Mini App, bgutil POT sidecar (Node >= 22)
+./start.sh    # POT sidecar -> backend (UDS socket) -> core; ./status.sh, ./stop.sh
+```
 
-# backend first (it creates the UDS socket the core connects to)
+Manual equivalent (backend first — it creates the UDS socket the core connects to):
+
+```bash
 cd services/backend-go && go build -tags parlaydsp -o parlay-backend ./cmd/backend && ./parlay-backend &
-# core second
 cd ../core-cpp && cmake -B build && cmake --build build && ./build/parlay-core
 ```
 
+`-tags parlaydsp` is required: without it the backend logs
+"parlay-dsp NOT linked" and every play fails with `dsp.ErrUnavailable`.
+
+First login of the assistant (userbot) account: `python3 scripts/tdlib_login.py`
+(phone/code/2FA or QR) writes the TDLib session to `data/tdlib`.
 Full guide (prereqs, systemd, troubleshooting): [INSTALL.md](INSTALL.md).
 
 ## Architecture (one line each)
@@ -44,96 +59,69 @@ Two processes plus a warm daemon — no inter-service HTTP, no Mongo/Redis,
 no subprocess per call. See [FINAL-ARCHITECTURE.md](FINAL-ARCHITECTURE.md)
 (the locked architecture) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
-| Piece | Language | From | Does |
-|---|---|---|---|
-| `services/core-cpp` | C++20 | anonx-cpp + NoxBeats + TinaMusic | Bot core / router: commands, permissions, routing; dual TDLib sessions (bot + assistant, build-time linked); owns the Opus pipeline + ntgcalls voice join (via the backend's UDS join handshake) |
-| `services/backend-go` | Go | YukkiMusic (Go) + ArcMusic + TgMusicBot + the deleted TS/Rust/Python/JS services | Unified backend: all 65 IPC actions — rooms/queue, native resolvers (YouTube InnerTube, JioSaavn, NetEase, Deezer, Navidrome, Soulseek via slskd, Spotify, TikTok, radio), downloads, Spotify watch/classifier, share links, voting queue, audio FX (record-only until Phase 5 DSP), search, Mini App state views; bbolt store `data/parlay.db` |
-| `scripts/yt_dlp_worker.py` | Python | — | Persistent yt-dlp daemon (warm fallback resolver/downloader), started once by the backend at boot; venv `scripts/yt-dlp-venv/` |
-| `services/audio-fx-rust` | Rust | telegram-music-bot-rust | Kept as the Phase 5 DSP port source only — not a running service |
-| slskd (optional) | — | — | Soulseek daemon for Soulseek search/download (opt-in) |
+| Piece | Language | Does |
+|---|---|---|
+| `services/core-cpp` | C++20 | Bot core / router: commands, permissions, routing, token-bucket rate limits, UI cards; dual TDLib 1.8.69 sessions (bot + assistant, build-time linked); runs the `joinVideoChat` side of the voice handshake. Small HTTP listener on `:8080` serves `GET /healthz` for `start.sh` / compose readiness. |
+| `services/backend-go` | Go (cgo) | Unified backend: all IPC actions over UDS — rooms/queue, native resolvers (YouTube InnerTube, JioSaavn, NetEase, Deezer, Navidrome, Soulseek via slskd, Spotify, TikTok, radio), downloads, lyrics, AudD recognition, Spotify watch/classifier, share links, voting queue, search, Mini App HTTP + FLAC stream; in-process patched ntgcalls 3.0.5 (Opus); bbolt store `data/parlay.db` |
+| `services/parlay-dsp` | Rust | `libparlay_dsp.so`, linked into the backend (`-tags parlaydsp`): real-time FX + resampling |
+| `services/miniapp` | TypeScript | Telegram Mini App / web player |
+| `scripts/yt_dlp_worker.py` | Python | Persistent yt-dlp daemon (warm fallback resolver/downloader, mweb client), started once by the backend |
+| bgutil POT sidecar | Node >= 22 | Optional: mints YouTube PO tokens on `127.0.0.1:4416`; the backend degrades to tokenless resolves without it |
+| slskd | — | Optional Soulseek daemon on `:5030` |
+| `services/audio-fx-rust` | Rust | Port reference for `parlay-dsp` only — not built, not run |
 
 The core and the backend talk over one persistent Unix Domain Socket,
 `data/parlay-backend.sock` (length-prefixed binary frames carrying JSON
-envelopes, `contracts/uds-protocol.md`). The contract is
-`contracts/ipc.json` v0.3.1 — **65 actions** (56 + 9 OD-3) — the live
-contract for request/response shapes, retargeted to the unified
-backend in Phase 4; the transport is UDS,
-not HTTP. See [ARCHITECTURE.md](ARCHITECTURE.md) and
-[PORT_MAP.md](PORT_MAP.md).
+envelopes, [`contracts/uds-protocol.md`](contracts/uds-protocol.md)).
+Request/response shapes: [`contracts/ipc.json`](contracts/ipc.json).
+Command/callback routing: [`contracts/routing-table.md`](contracts/routing-table.md).
 
 ## Status
 
-**Implemented through Phase 3 (2026-11-03, main `f1a7211`).** The old
-12-service HTTP topology is deleted: `services/` holds only
-`core-cpp`, `backend-go`, and `audio-fx-rust` (Phase 5 port source).
-Phase 3 verification: Go 25/25 packages, **245 passed / 0 failed /
-12 skipped**; ctest 9/10 (**1,615 PASS**, the only failures the 2
-pre-existing `store_test` env failures); routing table **944 pass**;
-**64/65** IPC actions answered against the real core UDS client
-(`vc.join` needs a real group call — Phase 6 live proof). What is
-real, per piece:
+**Latest release: v0.3.1 (2026-11-05).** `main` is ahead of it with:
 
-- **core-cpp** — full command surface + permissions, dual TDLib
-  sessions (bot token + assistant, build-time linked libtdjson
-  1.8.69 — no dlopen, no `getUpdates` long-poll), token-bucket rate
-  limits (`parlay.toml` `[rate_limit]`), UDS client to the backend.
-  The legacy `:8080` HTTP server (`http_server.cpp` / `core_api.cpp`)
-  still exists in the tree and starts at boot, but nothing uses it —
-  FINAL-ARCHITECTURE.md §6-R1 schedules its deletion.
-- **backend-go** — all 65 actions answered over UDS; single room
-  manager + bbolt store (`data/parlay.db`, 0600 in a 0700 dir;
-  kill −9 proof passed); native resolvers (YouTube InnerTube
-  0.61–0.81 s vs yt-dlp 5.7–6.7 s, JioSaavn 0.32 s at 320 kbps);
-  in-process ntgcalls via cgo (voice join handshake over UDS);
-  `/loop` → `vc.loop`, queue display, `cbDl applied:false`, replied
-  media → `vc.play_file` fixed in Phase 3.
-- **yt-dlp daemon** — warm at backend boot; native resolvers first,
-  daemon as fallback.
-- **No live voice join has ever happened** — audio has never reached
-  a Telegram voice chat. What is still missing is a host with open
-  network + assistant session for the live call (Phase 6).
-- **Key-gated paths fail honestly:** Deezer (no ARL — user-dropped
-  for now), NetEase lossless (no `MUSIC_U` — +86-only signup),
-  Spotify OAuth, AudD `/recognize`, Gemini classifier, Lemonic,
-  Soulseek account.
+- **YouTube PO tokens** — bgutil sidecar lifecycle in `build.sh` /
+  `start.sh` / `stop.sh` / `status.sh`; per-video token cache (6 h);
+  graceful tokenless fallback.
+- **`/quality` menu + `/quality off|on`** — voice-profile presets
+  (`ultra_320k` / `high_256k` / `standard_192k`), bitrate / frame pickers,
+  per-chat DSP switch that restores the stock Opus defaults without
+  leaking a previous chat's config.
+- **Playback honesty gate** — a track is only reported as playing once
+  the first real PCM frame reaches the voice feed (`WaitForFrames`);
+  HTTP streams are spooled to a seekable temp file for DSP probing.
+- **YouTube resolver** — yt-dlp daemon pinned to the `mweb` client
+  (format `251/bestaudio/best`); the NubCoders and ANDROID fallbacks
+  were removed. Resolution now fails honestly when no verified audio
+  stream exists.
 
-Reference repos live under `refs/` (shallow clones, reference-only,
-gitignored) so ports can be re-implemented behaviour-by-behaviour against
-the IPC contract. See `PORT_MAP.md` for the per-feature source map.
-Per the user's order, licensing is not re-raised as a task.
+What is still open — host-gated proofs, key-gated providers, and the
+remaining code clean-ups — is tracked in one place: **[PENDING.md](PENDING.md)**.
+`REMAINING.md`, `CURRENT-STATE.md` and the older phase reports are
+historical records; where they disagree with this README or
+`PENDING.md`, the newer files win.
 
-## Quick start (repo checkout)
+## Docker
 
-```bash
-cp .env.example .env   # fill in BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
-cp parlay.toml.example parlay.toml   # optional: defaults apply without it
-python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install yt-dlp
-cd services/backend-go && go build -o parlay-backend ./cmd/backend && ./parlay-backend &
-cd ../core-cpp && cmake -B build && cmake --build build && ./build/parlay-core
-```
-
-`docker-compose.yml` still describes the deleted 12-service topology
-and has not been rewritten for the 2-process engine — there is no
-Docker route until that rewrite lands. `docker compose up` has never
-run here (no Docker in the sandbox).
+`docker-compose.yml` describes the 2-process engine (`backend-go` +
+`core-cpp` sharing the `parlay-data` volume, optional `slskd` under
+`--profile full`). It has not yet been run end to end on a Docker host —
+see PENDING.md. The native `./start.sh` route is the verified one.
 
 ## Configuration
 
-No secrets are committed. Copy the template and fill it in locally:
+No secrets are committed. Two config surfaces:
 
-```bash
-cp .env.example .env   # BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
-```
+- `.env` (from `.env.example`) — credentials, endpoints, paths. Required
+  to start: `BOT_TOKEN`, `PARLAY_TOKEN`; plus `API_ID` / `API_HASH` for
+  TDLib and `OWNER_ID` for the permission model.
+- `parlay.toml` (from `parlay.toml.example`) — rate limits, timeouts,
+  quality, limits. Optional; a `PARLAY_*` env var always wins over it.
 
-`.env.example` still lists variables from the old topology (e.g.
-`MONGO_URI`, `REDIS_URL`, `VC_*_URL`) — those are legacy/unused and
-are being cleaned up with the config rewrite. The live config is
-`parlay.toml` (see `parlay.toml.example`: rate limits, timeouts,
-quality, limits) plus `.env` for secrets. The Spotify per-user OAuth
-redirect URI must be exactly `http://127.0.0.1:8080/callback`.
-Never commit `.env`. See `.gitignore`.
+The Spotify per-user OAuth redirect URI must be exactly
+`http://127.0.0.1:8080/callback`. Never commit `.env` (see `.gitignore`).
 
 ## License
 
-TBD — do not pick one until the GPL/AGPL port question in `PORT_MAP.md`
-is settled. Until then this tree is unlicensed.
+TBD — this tree is unlicensed until the port-licensing question in
+`PORT_MAP.md` is settled.
