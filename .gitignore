@@ -18,6 +18,11 @@ __pycache__/
 *.pyc
 /data/
 **/data/
+# ...but services/ml-python/data/ is a Python package (MAX
+# interaction frame), not runtime data — step 6 merge restore.
+!services/ml-python/data/
+services/ml-python/data/*
+!services/ml-python/data/*.py
 *.db
 *.log
 .DS_Store

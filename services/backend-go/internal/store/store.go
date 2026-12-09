@@ -69,6 +69,11 @@ var (
 	bucketListenCallbacks   = []byte("listenroom_callbacks")
 	bucketDMConsent         = []byte("bot_dm_consent")
 	bucketMembershipCache   = []byte("listenroom_membership")
+	// Step 6 (Parlay-ML): interaction outbox, rec-token store,
+	// and ml_meta (shared-feedback consumer cursor).
+	bucketMlOutbox = []byte("ml_outbox")
+	bucketMlRecs   = []byte("ml_rec_items")
+	bucketMlMeta   = []byte("ml_meta")
 )
 
 var topBuckets = [][]byte{
@@ -79,7 +84,7 @@ var topBuckets = [][]byte{
 	bucketMembershipAudit, bucketVCActivity, bucketLiveVoice,
 	bucketListenRooms, bucketListenRoomActions, bucketMiniAppSessions,
 	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
-	bucketMembershipCache,
+	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
 }
 
 // Listen-room bucket names for the generic KV surface below. The

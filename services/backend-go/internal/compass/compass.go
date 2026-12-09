@@ -85,10 +85,41 @@ func Shared(st *store.Store, srv *uds.Server, dataDir string) *Broker {
 	return b
 }
 
+// SharedWithClient is Shared over a caller-owned ml client: the
+// step-6 ml broker, so compass.* and ml.* share the ONE backend
+// connection to ml-python (its socket accepts a single client).
+// Startup-only: if a broker already exists over another client its
+// transport is swapped (no calls are in flight during wiring).
+func SharedWithClient(st *store.Store, srv *uds.Server, client MLClient) *Broker {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if b, ok := shared[st]; ok {
+		b.ml = client
+		if srv != nil {
+			b.server = srv
+		}
+		return b
+	}
+	b := NewBroker(st, srv, client)
+	shared[st] = b
+	return b
+}
+
+// RegisterWithClient is Register over the shared step-6 ml broker
+// connection (production path since the step 6 merge).
+func RegisterWithClient(s *uds.Server, st *store.Store, client MLClient) {
+	register(s, SharedWithClient(st, s, client))
+}
+
 // Register wires compass.* / membership.* / activity.* onto the
-// server and installs the ML delivery-event handler.
+// server and installs the ML delivery-event handler. Standalone
+// form (own ml connection) kept for tests / ML-disabled wiring;
+// production uses RegisterWithClient.
 func Register(s *uds.Server, st *store.Store, dataDir string) {
-	b := Shared(st, s, dataDir)
+	register(s, Shared(st, s, dataDir))
+}
+
+func register(s *uds.Server, b *Broker) {
 	b.ml.SetEventHandler(b.onMLEvent)
 	for action, fn := range map[string]uds.Handler{
 		"compass.prefs":           b.prefs,
@@ -154,6 +185,12 @@ func (b *Broker) callML(ctx context.Context, action string, payload any) (json.R
 		case "not_found":
 			return nil, uds.NewHandlerError(uds.ErrNotFound, mle.Message)
 		}
+	}
+	// Shared step-6 ml broker wraps ML errors as HandlerError.
+	var he *uds.HandlerError
+	if errors.As(err, &he) &&
+		(he.Code == uds.ErrBadRequest || he.Code == uds.ErrNotFound) {
+		return nil, he
 	}
 	return nil, uds.NewHandlerError(uds.ErrEngineUnavailable,
 		"Compass (ml-python) unavailable: "+err.Error())

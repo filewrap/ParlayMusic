@@ -51,6 +51,7 @@ import (
 	"parlay/backend-go/internal/library"
 	"parlay/backend-go/internal/listenroom"
 	"parlay/backend-go/internal/lyrics"
+	"parlay/backend-go/internal/ml"
 	"parlay/backend-go/internal/netease"
 	"parlay/backend-go/internal/quality"
 	"parlay/backend-go/internal/radio"
@@ -212,6 +213,15 @@ func run() error {
 	}
 
 	deps := app.New(st, cfg, reg, voiceMgr, server, rooms, lyr)
+	// ml-python broker (step 6): the ONE backend client of
+	// data/parlay-ml.sock — ml.* proxy, interaction outbox flusher,
+	// shared-feedback cursor consumer, AND compass.* transport
+	// (registerAll hands it to the compass broker; two clients
+	// would fight over ml-python's single connection). ML down
+	// never blocks startup. Constructed before ListenRoom so room
+	// OnAction hooks see deps.ML from the first action.
+	deps.ML = ml.New(cfg.MlSocketPath(), st, server)
+	deps.ML.Start(context.Background())
 	deps.ListenRoom = makeListenRoom(server, deps)
 	deps.ListenRoom.Start()
 	defer deps.ListenRoom.Stop()
@@ -227,7 +237,7 @@ func run() error {
 	httpSrv := httpapi.New(server, rooms, library.SharedIndex(), cfg.ResolveMiniAppDir())
 	// Step 4 gateway: initData-authenticated /api/* (rooms, search,
 	// WS presence, Compass via the step-5 broker; /api/ml/picks
-	// stays not_configured until the step 6 Parlay-ML merge). Origins: explicit
+	// wired at step 6 to ml.recommend via the ml broker). Origins: explicit
 	// allowlist, else the Mini App URL origin, else same-origin.
 	origins := cfg.Backend.AllowedOrigins
 	if len(origins) == 0 && cfg.Backend.MiniAppURL != "" {
@@ -242,6 +252,7 @@ func run() error {
 	} else {
 		log.Printf("backend-go: listen-room gateway enabled (origins %v)", origins)
 	}
+	httpSrv.EnableMLPicks(mlGateway{server: server})
 	if cfg.Backend.HTTPAddr != "" {
 		go func() {
 			if err := httpSrv.Start(cfg.Backend.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -295,8 +306,16 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	radio.Register(server, deps)
 	netease.Register(server, deps)
 	quality.Register(server, deps)
-	// Step 5: Compass broker + membership/activity intake.
-	compass.Register(server, deps.Store, deps.Config.Backend.DataDir)
+	if deps.ML != nil {
+		ml.Register(server, deps.ML)
+	}
+	// Step 5: Compass broker + membership/activity intake, riding
+	// the step-6 ml broker's single ml-python connection when present.
+	if deps.ML != nil {
+		compass.RegisterWithClient(server, deps.Store, deps.ML)
+	} else {
+		compass.Register(server, deps.Store, deps.Config.Backend.DataDir)
+	}
 	// Step 4: listen-room authority (14 listenroom.* actions).
 	if deps.ListenRoom == nil {
 		deps.ListenRoom = makeListenRoom(server, deps)

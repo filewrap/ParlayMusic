@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/listenroom"
@@ -49,14 +50,47 @@ func makeListenRoom(server *uds.Server, deps *app.Deps) *listenroom.Service {
 			})
 		},
 		OnAction: func(roomID string, userID int64, action string, track listenroom.Track, eventID string) {
-			// Compass/ML feedback seam: the step-5 compass broker
-			// exists (compass.event), but the queue_add/force_play
-			// -> event_type mapping (play vs click) is not decided
-			// yet, so the action is logged, never faked. Remaining
-			// wiring (step 6): dispatch compass.event here with
-			// {user_id, track_id: track.ID, event_type, event_id}
-			// once that mapping is settled.
-			log.Printf("backend-go: listenroom action room=%s user=%d action=%s track=%s event=%s", roomID, userID, action, track.ID, eventID)
+			// Step 6 merge mapping (decided): queue_add is a
+			// click/request signal, force_play is a play.
+			// Compass: compass.event click|play (broker appends
+			// to feedback_outbox; +/- rows only are forwarded to
+			// Parlay-ML, so this tap is not double-counted).
+			// Parlay-ML: interaction.record RoomQueueAdd|
+			// RoomForcePlay via the ml broker outbox. The actual
+			// playback still reaches ML once via TrackStarted/
+			// Ended. Fire-and-forget: a down ML never fails the
+			// room action, failures are logged.
+			eventType := "click"
+			if action == "force_play" {
+				eventType = "play"
+			}
+			trackID := track.ID
+			if track.YouTubeID != "" {
+				trackID = "youtube:" + track.YouTubeID
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := dispatchJSON(ctx, server, "compass.event", 0, userID, map[string]any{
+					"user_id": userID, "track_id": trackID,
+					"event_type": eventType, "event_id": eventID,
+					"context": map[string]any{
+						"origin": "listenroom", "room_id": roomID,
+						"room_action": action,
+					},
+					"track": map[string]any{
+						"title": track.Title, "artist": track.Artist,
+						"source_url": track.SourceURL,
+						"tags":       []string{}, "source": "youtube",
+					},
+				}); err != nil {
+					log.Printf("backend-go: listenroom compass.event room=%s user=%d action=%s: %v", roomID, userID, action, err)
+				}
+			}()
+			if deps.ML != nil {
+				deps.ML.RecordRoomAction(userID, action, trackID,
+					track.Title, track.Artist, track.SourceURL, eventID)
+			}
 		},
 	})
 	svc.BotUsername = deps.Config.Backend.BotUsername
@@ -223,8 +257,7 @@ func currentPlayback(ctx context.Context, server *uds.Server, chatID int64) (*li
 // UDS action the core uses (registered by compass.Register in
 // registerAll), so the Mini App and Telegram share one broker, one
 // feedback_outbox, and one ml-python connection. /api/ml/picks is
-// NOT wired here — it stays not_configured until the step 6
-// Parlay-ML merge (see gateway.handleMLPicks).
+// wired separately below (mlGateway -> ml.recommend, step 6).
 type compassGateway struct {
 	server *uds.Server
 }
@@ -321,4 +354,46 @@ func (g compassGateway) Reset(ctx context.Context, userID int64) error {
 func (g compassGateway) Delete(ctx context.Context, userID int64) error {
 	_, err := g.dispatch(ctx, "compass.delete", userID, map[string]any{"user_id": userID})
 	return err
+}
+
+// mlGateway is the /api/ml/picks seam (step 6 merge): dispatches
+// the same ml.recommend IPC action core uses, through the backend
+// ml broker (token enrichment + seed-drop included), and maps items
+// onto the Mini App Track shape ({id,title,source_url,...}).
+type mlGateway struct {
+	server *uds.Server
+}
+
+func (g mlGateway) Picks(ctx context.Context, userID int64) (any, error) {
+	raw, err := dispatchJSON(ctx, g.server, "ml.recommend", 0, userID,
+		map[string]any{"user_id": userID, "top_k": 10})
+	if err != nil {
+		return nil, compassErr(err)
+	}
+	var resp struct {
+		Items []struct {
+			Token string `json:"token"`
+			Why   string `json:"why_text"`
+			Track struct {
+				ID        string `json:"id"`
+				Title     string `json:"title"`
+				Artist    string `json:"artist"`
+				URL       string `json:"url"`
+				Thumbnail string `json:"thumbnail"`
+			} `json:"track"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	out := []map[string]any{}
+	for _, item := range resp.Items {
+		out = append(out, map[string]any{
+			"id": item.Track.ID, "title": item.Track.Title,
+			"artist": item.Track.Artist, "source_url": item.Track.URL,
+			"thumbnail": item.Track.Thumbnail,
+			"token":     item.Token, "why_text": item.Why,
+		})
+	}
+	return out, nil
 }

@@ -421,6 +421,90 @@ inline RichCard recommendationCard(const std::string& title,
     return card;
 }
 
+
+// --- ML recommendations (step 6) -----------------------------------------
+// Ranked table + styled button rows for the top picks. Callback data
+// is pl:ml:<verb>:<token> (token minted by backend-go; 64-byte safe).
+struct MlRecItem {
+    int rank = 0;
+    std::string title;
+    std::string artist;
+    std::string why;
+    std::string token;
+};
+
+inline RichCard mlRecsCard(const std::string& heading,
+                           const std::vector<MlRecItem>& items,
+                           const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2,
+        rich::rtTexts({rich::rtBadge(rich::kBadgeMlPick),
+                       rich::rtPlain(" " + heading)}),
+        &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> table;
+        table.push_back({detail::cell("#", true),
+                         detail::cell("Track", true),
+                         detail::cell("Why", true)});
+        for (const auto& it : items) {
+            std::string track = it.title;
+            if (!it.artist.empty()) track += " — " + it.artist;
+            table.push_back({detail::cell(std::to_string(it.rank)),
+                             detail::cell(track), detail::cell(it.why)});
+        }
+        built = detail::addTable(card, "", std::move(table));
+    }
+    int shown = 0;
+    for (const auto& it : items) {
+        if (it.token.empty() || shown >= 5) break;
+        ++shown;
+        std::string n = std::to_string(it.rank);
+        std::vector<rich::RichButton> row;
+        row.push_back(rich::RichButton::callback(
+            "Play " + n, "pl:ml:play:" + it.token, ButtonStyle::Primary));
+        row.push_back(rich::RichButton::callback(
+            "+" + n, "pl:ml:plus:" + it.token, ButtonStyle::Success));
+        row.push_back(rich::RichButton::callback(
+            "-" + n, "pl:ml:minus:" + it.token, ButtonStyle::Danger));
+        row.push_back(rich::RichButton::callback(
+            "Why " + n, "pl:ml:why:" + it.token));
+        if (built) built = card.message.buttonRow(row, "", &card.error);
+        card.keyboard.push_back({
+            InlineButton::callback("Play " + n, "pl:ml:play:" + it.token,
+                                   ButtonStyle::Primary),
+            InlineButton::callback("+" + n, "pl:ml:plus:" + it.token,
+                                   ButtonStyle::Success),
+            InlineButton::callback("-" + n, "pl:ml:minus:" + it.token,
+                                   ButtonStyle::Danger),
+            InlineButton::callback("Why " + n, "pl:ml:why:" + it.token),
+        });
+    }
+    card.ok = built;
+    return card;
+}
+
+// Companion push (digest / heard / streak / journal): heading +
+// paragraphs, classic fallback carries the same text.
+inline RichCard companionCard(const std::string& heading,
+                              const std::vector<std::string>& paragraphs,
+                              const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2,
+        rich::rtTexts({rich::rtBadge(rich::kBadgeMlPick),
+                       rich::rtPlain(" " + heading)}),
+        &card.error);
+    for (const auto& para : paragraphs) {
+        if (!built || para.empty()) continue;
+        built = card.message.paragraph(rich::rtPlain(para), &card.error);
+    }
+    card.ok = built;
+    return card;
+}
+
 // --- Live-voice status (step 3 surface; builder pinned now) -----------------
 // State badge only where one-two words do the job (LIVE when running);
 // participants/model/voice stay plain table rows.

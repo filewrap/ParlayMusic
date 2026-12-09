@@ -17,11 +17,19 @@ Telegram ── core-cpp (/compass, +/- callbacks, inline "compass",
     quiet hours, exposure-bound feedback; SQLite + .npz artifacts)
 ```
 
-## For the ml-python top level (parallel worker)
+## For the ml-python top level
 
-Do **not** reimplement Compass. Wire it in one of two modes:
+Do **not** reimplement Compass. **Wired in-process at the step 6
+merge**: `main.py` constructs `CompassWorker.from_env()` (state
+defaults under the shared data dir), `server.MlServer` routes every
+`compass.*` action to `handle_action`, registers the delivery sink
+only while the backend broker is connected, and forwards
+`CompassDelivery` over the same socket. Backend side, the step-6
+ml broker is the ONE ml-python client and also carries compass.*
+(`compass.RegisterWithClient`); `CompassDelivery` routes to the
+compass broker there. The two modes below remain the contract:
 
-**In-process (preferred once the top level owns the ml socket):**
+**In-process (live):**
 
 ```python
 from compass import CompassWorker
@@ -44,9 +52,9 @@ without exposing picks or disabling users.
 
 **Standalone:** `python -m compass` from `services/ml-python/` runs the
 worker owning `COMPASS_SOCK` (default `data/parlay-ml.sock`) with the
-length-prefixed JSON envelope. Use this until the top level lands, or
-if the top level prefers Compass as a separate process on its own
-socket (then point the broker at it with `PARLAY_ML_SOCK`).
+length-prefixed JSON envelope. Debug/fallback only now that the top
+level hosts Compass in-process; running both would fight over the
+socket.
 
 ### Actions (payload → data)
 
@@ -86,8 +94,14 @@ feedback/play event to its bbolt `feedback_outbox` bucket
 (`{seq, event_id, user_id, track_id, event_type, context, created_at}`,
 append-only, canonical `<source>:<id>` track ids) **after** Compass
 accepts it, and forwards the same event here. Parlay-ML (step 6)
-consumes the outbox from its own cursor (`FeedbackEventsAfter`) — it
-must not invent a second feedback path, and its pushes go through the
+consumes the outbox from its own persisted cursor
+(`FeedbackEventsAfter` + `ml_meta` cursor, step 6 merge) but ONLY
+the explicit +/- signals, forwarded as `ml.feedback` with the same
+`event_id` (deduped in ml-python); play/click rows are not replayed
+because playback reaches Parlay-ML once via `interaction.record`
+(TrackStarted/Ended; room queue_add/force_play = compass.event
+click/play + interaction RoomQueueAdd/RoomForcePlay). It must not
+invent a second feedback path, and its pushes go through the
 same core rich-card surface, so a user never gets Compass and
 Parlay-ML picks as competing DMs from two senders. (Coordinating
 *which* ranker pushes in a given hour is step-6 policy; the transport

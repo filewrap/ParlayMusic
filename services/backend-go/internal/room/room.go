@@ -145,6 +145,11 @@ type AdvanceOutcome struct {
 	// Reason is the idle reason for AdvanceIdle: "queue_empty" |
 	// "autoplay_failed" | "skipped" (inventory §4.5).
 	Reason string
+	// ML interaction capture (step 6): who requested the new and
+	// ended tracks, and the ended track's position at advance.
+	RequestedBy      int64
+	EndedRequestedBy int64
+	EndedPositionSec int64
 }
 
 // PlayOutcome describes one Play call.
@@ -729,6 +734,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 
 	// No active track: activate the front track.
 	if !rs.st.Playing {
+		reqBy := rs.st.Queue[0].RequestedBy
 		m.activateFrontLocked(rs)
 		track := rs.st.Queue[0].Track
 		if err := m.persistLocked(rs); err != nil {
@@ -736,9 +742,11 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			return AdvanceOutcome{}, err
 		}
 		m.mu.Unlock()
-		return AdvanceOutcome{Kind: AdvanceNext, Track: &track}, nil
+		return AdvanceOutcome{Kind: AdvanceNext, Track: &track, RequestedBy: reqBy}, nil
 	}
 	ended := rs.st.Queue[0].Track
+	endedReqBy := rs.st.Queue[0].RequestedBy
+	endedPos := positionLocked(rs)
 
 	// 1. Loop: replay the front track, consuming one replay.
 	if rs.st.Loop > 0 {
@@ -750,12 +758,13 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			return AdvanceOutcome{}, err
 		}
 		m.mu.Unlock()
-		return AdvanceOutcome{Kind: AdvanceReplayed, Track: &track, EndedTrack: &ended}, nil
+		return AdvanceOutcome{Kind: AdvanceReplayed, Track: &track, EndedTrack: &ended, RequestedBy: endedReqBy, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 	}
 
 	// 2. Pop the ended track; the new front starts.
 	m.popFrontLocked(rs)
 	if len(rs.st.Queue) > 0 {
+		reqBy := rs.st.Queue[0].RequestedBy
 		m.activateFrontLocked(rs)
 		track := rs.st.Queue[0].Track
 		if err := m.persistLocked(rs); err != nil {
@@ -763,7 +772,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			return AdvanceOutcome{}, err
 		}
 		m.mu.Unlock()
-		return AdvanceOutcome{Kind: AdvanceNext, Track: &track, PreviousTrackID: ended.ID, EndedTrack: &ended}, nil
+		return AdvanceOutcome{Kind: AdvanceNext, Track: &track, PreviousTrackID: ended.ID, EndedTrack: &ended, RequestedBy: reqBy, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 	}
 
 	// 3. Autoplay pick. The picker runs OUTSIDE the lock (network
@@ -778,7 +787,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 				return AdvanceOutcome{}, err
 			}
 			m.mu.Unlock()
-			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "queue_empty"}, nil
+			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "queue_empty", EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 		}
 		exclude := map[string]bool{ended.ID: true}
 		for _, id := range rs.st.AutoplayHistory {
@@ -801,7 +810,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 				return AdvanceOutcome{}, err
 			}
 			m.mu.Unlock()
-			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "autoplay_failed"}, nil
+			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "autoplay_failed", EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 		}
 		m.prependAndActivateLocked(rs, pick)
 		track := rs.st.Queue[0].Track
@@ -810,7 +819,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			return AdvanceOutcome{}, err
 		}
 		m.mu.Unlock()
-		return AdvanceOutcome{Kind: AdvanceAutoplay, Track: &track, EndedTrack: &ended}, nil
+		return AdvanceOutcome{Kind: AdvanceAutoplay, Track: &track, EndedTrack: &ended, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 	}
 
 	// 4. Idle.
@@ -824,7 +833,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 	if fromSkip {
 		reason = "skipped"
 	}
-	return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: reason}, nil
+	return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: reason, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 }
 
 // SetCardMessageID records the Telegram message id of the

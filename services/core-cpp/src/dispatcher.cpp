@@ -441,6 +441,26 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onCompass(c); });
     add({"download-settings"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onDownloadSettings(c); });
+    // ML companion (step 6): recommendations + taste prefs. Any
+    // scope: DM recs render the same card; Play needs a group.
+    add({"mood", "recs"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onMood(c); });
+    add({"never"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onNever(c); });
+    add({"anchor"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onAnchor(c); });
+    add({"adventurous"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onAdventurous(c); });
+    add({"why"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onWhy(c); });
+    add({"digest"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onDigest(c); });
+    add({"journal"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onJournal(c); });
+    add({"feellike"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onFeelLike(c); });
+    add({"listen"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onListenTo(c); });
     // Settings / chat settings / autoplay / channel play.
     add({"start"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStart(c); });
@@ -2667,6 +2687,12 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
                                              ButtonStyle::Primary)});
         std::string err;
         tg_.sendMessageHtml(owner_id, text, kb, 0, &err);
+        return;
+    }
+    // ML pushes (step 6) may target a user DM (chat_id 0, user_id set).
+    if (event == "RecReady" || event == "CompanionMessage" ||
+        event == "MlListenDone") {
+        onMlEvent(event, data);
         return;
     }
     const Json* chat = data.find("chat_id");
@@ -7724,6 +7750,439 @@ void Dispatcher::onDownloadSettings(const CommandContext& ctx) {
             ui_texts::dlSettingsIndexKeyboard());
 }
 
+// --- ML companion (unification step 6) -----------------------------------
+// Core talks only to backend-go ml.* actions; backend brokers to
+// ml-python. ML down surfaces as a plain error card, never raw JSON.
+
+namespace {
+std::string mlStr(const Json& j, const char* key) {
+    const Json* v = j.find(key);
+    return v ? v->asString() : std::string();
+}
+}  // namespace
+
+void Dispatcher::sendMlRecs(int64_t chat_id, int64_t reply_to,
+                            const std::string& heading, const Json& data) {
+    std::vector<rich_ui::MlRecItem> items;
+    std::string classic = "<b>" + ui_texts::htmlEscape(heading) + "</b>";
+    const Json* arr = data.find("items");
+    if (arr) {
+        for (const Json& raw : arr->asArray()) {
+            const Json* track = raw.find("track");
+            if (!track) continue;
+            rich_ui::MlRecItem it;
+            const Json* rank = raw.find("rank");
+            it.rank = rank ? static_cast<int>(rank->asInt()) : 0;
+            if (it.rank == 0) it.rank = static_cast<int>(items.size()) + 1;
+            it.title = mlStr(*track, "title");
+            it.artist = mlStr(*track, "artist");
+            it.why = mlStr(raw, "why_text");
+            it.token = mlStr(raw, "token");
+            items.push_back(it);
+            classic += "\n" + std::to_string(it.rank) + ". " +
+                       ui_texts::htmlEscape(it.title);
+            if (!it.artist.empty())
+                classic += " — " + ui_texts::htmlEscape(it.artist);
+            if (!it.why.empty())
+                classic += "\n<i>" + ui_texts::htmlEscape(it.why) + "</i>";
+        }
+    }
+    CommandContext fake;
+    fake.message.chat.id = chat_id;
+    fake.message.message_id = reply_to;
+    if (items.empty()) {
+        replyHtml(fake, "No recommendations yet — play a few songs "
+                        "first so ML can learn your taste.");
+        return;
+    }
+    replyRich(fake, rich_ui::mlRecsCard(heading, items, classic));
+}
+
+void Dispatcher::onMood(const CommandContext& ctx) {
+    std::string mood = lowerStr(trim(ctx.args));
+    Json body = Json::objectOf({
+        {"user_id", Json(ctx.message.from.id)},
+        {"chat_id", Json(ctx.message.chat.id)},
+        {"top_k", Json(10)},
+    });
+    if (!mood.empty()) {
+        Json::Object o = body.asObject();
+        o["mood"] = Json(mood);
+        body = Json(o);
+    }
+    IpcResult r = vcCall(ctx, "ml.recommend", body);
+    if (!r.ok) {
+        replyRich(ctx, rich_ui::errorCard(
+                           "ML companion unavailable", r.error_message,
+                           "Code: " + r.error_code,
+                           "ML companion unavailable: " +
+                               ui_texts::htmlEscape(r.error_message)));
+        return;
+    }
+    sendMlRecs(ctx.message.chat.id, ctx.message.message_id,
+               mood.empty() ? "For you" : "Mood: " + mood, r.data);
+}
+
+// Bare /never /anchor /why act on the now-playing track; an
+// explicit argument is a canonical <source>:<id> track id.
+bool Dispatcher::mlTargetTrack(const CommandContext& ctx,
+                               std::string& track_id) {
+    std::string arg = trim(ctx.args);
+    if (!arg.empty()) {
+        track_id = arg;
+        return true;
+    }
+    Json np, track;
+    if (!nowPlaying(ctx.message.chat.id, np, track)) return false;
+    track_id = mlStr(track, "id");
+    return !track_id.empty();
+}
+
+void Dispatcher::onNever(const CommandContext& ctx) {
+    std::string track_id;
+    if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /never while a song plays, or "
+                       "/never &lt;source:id&gt;.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"action", Json("never")},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, "Got it — never recommending <code>" +
+                       ui_texts::htmlEscape(track_id) + "</code> again.");
+}
+
+void Dispatcher::onAnchor(const CommandContext& ctx) {
+    std::string arg = lowerStr(trim(ctx.args));
+    std::string track_id;
+    if (arg == "clear" || arg == "off") {
+        track_id = "";
+    } else if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /anchor while a song plays, "
+                       "/anchor &lt;source:id&gt;, or /anchor clear.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"action", Json("anchor")},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, track_id.empty()
+                       ? "Anchor cleared."
+                       : "Anchor set to <code>" +
+                             ui_texts::htmlEscape(track_id) +
+                             "</code> — recs will orbit it.");
+}
+
+void Dispatcher::onAdventurous(const CommandContext& ctx) {
+    std::string arg = trim(ctx.args);
+    Json body = Json::objectOf({
+        {"user_id", Json(ctx.message.from.id)},
+        {"action", Json(arg.empty() ? "get" : "adventurous")},
+        {"chat_id", Json(ctx.message.chat.id)},
+    });
+    if (!arg.empty()) {
+        int level = -1;
+        try {
+            level = std::stoi(arg);
+        } catch (...) {
+        }
+        if (level < 0 || level > 10) {
+            replyHtml(ctx, "Usage: /adventurous 0-10 (0 = comfort zone, "
+                           "10 = wild). Bare /adventurous shows prefs.");
+            return;
+        }
+        Json::Object o = body.asObject();
+        o["level"] = Json(level);
+        body = Json(o);
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs", body);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* adv = r.data.find("adventurous");
+    const Json* anchor = r.data.find("anchor");
+    const Json* push = r.data.find("push_opt_in");
+    const Json* digest = r.data.find("digest_opt_in");
+    std::string text = "Adventurous: <b>" +
+                       std::to_string(adv ? adv->asInt() : 0) + "/10</b>";
+    if (anchor && !anchor->asString().empty())
+        text += "\nAnchor: <code>" +
+                ui_texts::htmlEscape(anchor->asString()) + "</code>";
+    text += std::string("\nRec pushes: ") +
+            (push && push->asBool() ? "on" : "off") +
+            " · Weekly digest: " +
+            (digest && digest->asBool() ? "on" : "off");
+    text += "\nToggle: /digest on|off";
+    replyHtml(ctx, text);
+}
+
+void Dispatcher::onWhy(const CommandContext& ctx) {
+    std::string track_id;
+    if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /why while a song plays, or "
+                       "/why &lt;source:id&gt;.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.why",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::string why = mlStr(r.data, "why_text");
+    replyRich(ctx, rich_ui::companionCard(
+                       "Why this pick", {why},
+                       "<b>Why this pick</b>\n" +
+                           ui_texts::htmlEscape(why)));
+}
+
+void Dispatcher::onDigest(const CommandContext& ctx) {
+    std::string arg = lowerStr(trim(ctx.args));
+    if (arg == "on" || arg == "off") {
+        IpcResult r = vcCall(ctx, "ml.prefs",
+                             Json::objectOf({
+                                 {"user_id", Json(ctx.message.from.id)},
+                                 {"action", Json("digest_opt_in")},
+                                 {"enabled", Json(arg == "on")},
+                                 {"chat_id", Json(ctx.message.chat.id)},
+                             }));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        replyHtml(ctx, arg == "on"
+                           ? "Weekly digest on — see you Sunday."
+                           : "Weekly digest off.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.digest",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::string text = mlStr(r.data, "text");
+    replyRich(ctx, rich_ui::companionCard(
+                       "Your week in music", {text},
+                       "<b>Your week in music</b>\n" +
+                           ui_texts::htmlEscape(text)));
+}
+
+void Dispatcher::onJournal(const CommandContext& ctx) {
+    IpcResult r = vcCall(ctx, "ml.journal",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::vector<std::string> lines;
+    std::string classic = "<b>Listening journal</b>";
+    const Json* days = r.data.find("days");
+    if (days) {
+        for (const Json& d : days->asArray()) {
+            std::string line = mlStr(d, "day") + ": " +
+                               std::to_string(d.find("plays")
+                                                  ? d.find("plays")->asInt()
+                                                  : 0) +
+                               " plays, " +
+                               std::to_string(d.find("likes")
+                                                  ? d.find("likes")->asInt()
+                                                  : 0) +
+                               " likes";
+            lines.push_back(line);
+            classic += "\n" + ui_texts::htmlEscape(line);
+        }
+    }
+    if (lines.empty()) lines.push_back("Nothing logged yet.");
+    replyRich(ctx, rich_ui::companionCard("Listening journal", lines,
+                                          classic));
+}
+
+void Dispatcher::onFeelLike(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        replyHtml(ctx, "Usage: /feellike &lt;mood or song&gt; — "
+                       "e.g. /feellike rainy 4am drive.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.feel_like",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"chat_id", Json(ctx.message.chat.id)},
+                             {"query", Json(query)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    sendMlRecs(ctx.message.chat.id, ctx.message.message_id,
+               "Feels like: " + query, r.data);
+}
+
+void Dispatcher::onListenTo(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        replyHtml(ctx, "Usage: /listen &lt;song&gt; — ML listens and "
+                       "reports what it hears.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.listen_to",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"chat_id", Json(ctx.message.chat.id)},
+                             {"query", Json(query)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, "Listening to <b>" + ui_texts::htmlEscape(query) +
+                       "</b>… result will land here.");
+}
+
+void Dispatcher::cbMl(const TgCallbackQuery& cq,
+                      const std::vector<std::string>& parts) {
+    // pl:ml:<play|plus|minus|why>:<token>
+    if (parts.size() < 4) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    const std::string& verb = parts[2];
+    const std::string& token = parts[3];
+    CommandContext ctx;
+    ctx.message.chat.id = cq.chat_id;
+    ctx.message.from = cq.from;
+    ctx.command = "mood";
+    if (verb == "plus" || verb == "minus") {
+        IpcResult r = vcCall(ctx, "ml.feedback",
+                             Json::objectOf({
+                                 {"user_id", Json(cq.from.id)},
+                                 {"chat_id", Json(cq.chat_id)},
+                                 {"token", Json(token)},
+                                 {"signal", Json(verb == "plus" ? 1 : -1)},
+                                 {"event_id", Json("cb:" + cq.id)},
+                                 {"source", Json("core")},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, verb == "plus" ? "More like this 👍"
+                                    : "Less like this 👎");
+        return;
+    }
+    if (verb == "why") {
+        IpcResult r = vcCall(ctx, "ml.why",
+                             Json::objectOf({
+                                 {"user_id", Json(cq.from.id)},
+                                 {"token", Json(token)},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, mlStr(r.data, "why_text"), true);
+        return;
+    }
+    if (verb == "play") {
+        if (cq.chat_id > 0) {
+            answerCb(cq, "Play this in a group voice chat.", true);
+            return;
+        }
+        IpcResult resolved = vcCall(ctx, "ml.resolve",
+                                    Json::objectOf({
+                                        {"token", Json(token)},
+                                    }));
+        if (!resolved.ok) {
+            answerCb(cq, "This pick expired — run /mood again.", true);
+            return;
+        }
+        const Json* track = resolved.data.find("track");
+        std::string query = track ? mlStr(*track, "url") : "";
+        if (query.empty() && track)
+            query = mlStr(*track, "title") + " " + mlStr(*track, "artist");
+        IpcResult r = vcCall(ctx, "vc.play",
+                             Json::objectOf({
+                                 {"chat_id", Json(cq.chat_id)},
+                                 {"query", Json(query)},
+                                 {"requested_by", Json(cq.from.id)},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, "Playing 🎧");
+        return;
+    }
+    answerCb(cq, ui_texts::kToastUnknownAction, true);
+}
+
+void Dispatcher::onMlEvent(const std::string& event, const Json& data) {
+    int64_t chat_id = data.find("chat_id") ? data.find("chat_id")->asInt() : 0;
+    if (chat_id == 0 && data.find("user_id"))
+        chat_id = data.find("user_id")->asInt();
+    if (chat_id == 0) return;
+    if (event == "RecReady") {
+        std::string mood = mlStr(data, "mood");
+        sendMlRecs(chat_id, 0,
+                   mood.empty() ? "Fresh picks for you"
+                                : "Mood: " + mood,
+                   data);
+        return;
+    }
+    if (event == "CompanionMessage") {
+        std::string kind = mlStr(data, "kind");
+        std::string text = mlStr(data, "text");
+        std::string heading = kind == "digest" ? "Your week in music"
+                              : kind == "heard" ? "Heard something"
+                                                : "Companion";
+        CommandContext fake;
+        fake.message.chat.id = chat_id;
+        replyRich(fake, rich_ui::companionCard(
+                            heading, {text},
+                            "<b>" + heading + "</b>\n" +
+                                ui_texts::htmlEscape(text)));
+        return;
+    }
+    if (event == "MlListenDone") {
+        CommandContext fake;
+        fake.message.chat.id = chat_id;
+        const Json* ok = data.find("ok");
+        if (ok && !ok->asBool()) {
+            replyHtml(fake, "Couldn't listen: " +
+                                ui_texts::htmlEscape(mlStr(data, "error")));
+            return;
+        }
+        std::string caption = mlStr(data, "caption");
+        if (caption.empty()) caption = "Listened — dossier updated.";
+        replyRich(fake, rich_ui::companionCard(
+                            "What I heard", {caption},
+                            "<b>What I heard</b>\n" +
+                                ui_texts::htmlEscape(caption)));
+    }
+}
+
 void Dispatcher::onEval(const CommandContext& ctx) {
     // Owner-only remote shell (NoxBeats tools.cpp /eval). 60 s cap,
     // last 3000 chars of output.
@@ -8464,7 +8923,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
         "lossy", "restart", "dlset", "spotify", "play", "compass",
-        "live",
+        "live", "ml",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -8494,6 +8953,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "spotify") cbSpotify(cq, parts);
         else if (domain == "compass") cbCompass(cq, parts);
         else if (domain == "live") cbLive(cq, parts);
+        else if (domain == "ml") cbMl(cq, parts);
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {

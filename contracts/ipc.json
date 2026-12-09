@@ -524,6 +524,162 @@
       "service": "backend-go:livevoice",
       "ported": "Unification step 3. Fire-and-forget from the core; a chat with no live session still records the roster so /live status can show who is in call."
     },
+    "ml.digest": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.digest",
+      "request": {
+        "user_id": "integer"
+      },
+      "response": {
+        "text": "string"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.dossier": {
+      "from": "Parlay-ML Gate",
+      "method": "UDS ml.dossier",
+      "request": {
+        "user_id": "integer",
+        "token": "string?",
+        "track_id": "string?"
+      },
+      "response": {
+        "dossier": "object"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.feedback": {
+      "from": "Parlay-ML + Compass shared feedback stream",
+      "method": "UDS ml.feedback",
+      "request": {
+        "user_id": "integer",
+        "chat_id": "ChatId?",
+        "token": "string? rec token",
+        "track_id": "string? canonical",
+        "signal": "1|-1",
+        "session_id": "string?",
+        "event_id": "string dedup",
+        "source": "ml|compass|core?"
+      },
+      "response": {
+        "status": "recorded|duplicate|queued",
+        "feedback_event": "object"
+      },
+      "service": "backend-go:ml -> ml-python (outbox when ML down)"
+    },
+    "ml.feel_like": {
+      "from": "Parlay-ML Gate",
+      "method": "UDS ml.feel_like",
+      "request": {
+        "user_id": "integer",
+        "query": "string"
+      },
+      "response": {
+        "items": "[{token,track:Track,why_text}]"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.journal": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.journal",
+      "request": {
+        "user_id": "integer"
+      },
+      "response": {
+        "days": "object[]"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.listen_to": {
+      "from": "Parlay-ML Gate ears",
+      "method": "UDS ml.listen_to",
+      "request": {
+        "user_id": "integer",
+        "query": "string",
+        "chat_id": "ChatId?"
+      },
+      "response": {
+        "status": "accepted (MlListenDone event follows)"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.prefs": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.prefs",
+      "request": {
+        "user_id": "integer",
+        "action": "get|never|anchor|adventurous|push_opt_in|digest_opt_in",
+        "track_id": "string? canonical",
+        "token": "string?",
+        "level": "integer 0..10?",
+        "enabled": "boolean?",
+        "chat_id": "ChatId?"
+      },
+      "response": {
+        "user_id": "integer",
+        "blacklist": "string[]",
+        "anchor": "string",
+        "adventurous": "integer",
+        "push_opt_in": "boolean",
+        "digest_opt_in": "boolean"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.recommend": {
+      "from": "Parlay-ML NeuroSync (unification step 6)",
+      "method": "UDS ml.recommend",
+      "request": {
+        "user_id": "integer",
+        "chat_id": "ChatId?",
+        "mood": "string?",
+        "top_k": "integer?",
+        "exclude_ids": "string[]? canonical <source>:<id>"
+      },
+      "response": {
+        "session_id": "string",
+        "items": "[{token,rank,final_score,why_text,drivers,track:Track}] seed/non-playable dropped by backend"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.resolve": {
+      "from": "rec token store (64-byte callback data)",
+      "method": "UDS ml.resolve",
+      "request": {
+        "token": "string"
+      },
+      "response": {
+        "track": "Track",
+        "session_id": "string",
+        "why_text": "string"
+      },
+      "service": "backend-go:ml"
+    },
+    "ml.status": {
+      "from": "Parlay-ML ops",
+      "method": "UDS ml.status",
+      "request": {},
+      "response": {
+        "connected": "boolean",
+        "outbox_depth": "integer",
+        "ml": "object?"
+      },
+      "service": "backend-go:ml"
+    },
+    "ml.why": {
+      "from": "Parlay-ML why_in_words",
+      "method": "UDS ml.why",
+      "request": {
+        "user_id": "integer",
+        "token": "string?",
+        "track_id": "string?"
+      },
+      "response": {
+        "track_id": "string",
+        "why_text": "string",
+        "drivers": "object"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
     "mix.generate": {
       "from": "phase3/actions-inventory.md §9-E3 (OD-3)",
       "method": "UDS mix.generate",
@@ -1687,7 +1843,8 @@
     "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in.",
     "Unification step 5 (Compass + membership/activity): 86 actions at step 5 (70 + 9 compass.* + 2 membership.* + 5 activity.*); 92 total once step 3 livevoice.* is merged in. Backend broker internal/compass is the sole client of ml-python (data/parlay-ml.sock, same envelope; compass.* there is documented in services/ml-python/compass/INTEGRATION.md). Hourly delivery is a backend->core CompassDelivery event {chat_id=user_id, user_id, delivery_id, title, items[] with plus/minus tokens}; core DMs the rich card and answers compass.delivery_result. Feedback/play events append to the bbolt feedback_outbox shared with Parlay-ML (one stream, no double-push).",
     "Live voice (unification step 3, 2026-12-09): 76 actions at step 3 (70 + livevoice.join/leave/status/persona/transport/participant); 92 total once step 5 compass.*/membership.*/activity.* is merged in. Gemini Live dual transport in backend-go/internal/livevoice: ephemeral live-token raw WebSocket (BidiGenerateContentConstrained, mint-response model respected) primary, API-key raw WebSocket (BidiGenerateContent, x-goog-api-key header) fallback — the google-genai SDK leg of Parlay is replaced by the same wire protocol, so speaker context (clientContent) works on both legs. Quota failure auto-retries the other transport once. Credentials come from env only (GEMINI_LIVE_TOKEN_URL, GEMINI_API_KEY/GOOGLE_API_KEY, GEMINI_LIVE_MODEL) and are never returned over IPC or logged. Backend events: LiveVoiceState (join/leave/loss/speaking transitions for the rich card), LiveVoiceParticipant (join/leave for in-call notices).",
-    "Listen rooms (unification step 4, 2026-12-09): 84 actions at step 4 (70 + 14 listenroom.*); 106 total once merged with step 5 compass.*/membership.*/activity.* (16) and step 3 livevoice.* (6) — 70 + 6 + 16 + 14 = 106 contract actions, plus protocol-level ping (107 registered). Backend internal/listenroom is the room authority (bbolt listenrooms/listenroom_actions/miniapp_sessions/ws_tickets/listenroom_callbacks/bot_dm_consent/listenroom_membership buckets); the Mini App gateway (/api/*, initData auth) and WS presence sit in internal/httpapi, group playback confirms through vc.*. The gateway Compass endpoints dispatch to the step-5 compass.* broker actions; /api/ml/picks stays not_configured until the step 6 Parlay-ML merge."  ],
+    "Listen rooms (unification step 4, 2026-12-09): 84 actions at step 4 (70 + 14 listenroom.*); 106 total once merged with step 5 compass.*/membership.*/activity.* (16) and step 3 livevoice.* (6) — 70 + 6 + 16 + 14 = 106 contract actions, plus protocol-level ping (107 registered). Backend internal/listenroom is the room authority (bbolt listenrooms/listenroom_actions/miniapp_sessions/ws_tickets/listenroom_callbacks/bot_dm_consent/listenroom_membership buckets); the Mini App gateway (/api/*, initData auth) and WS presence sit in internal/httpapi, group playback confirms through vc.*. The gateway Compass endpoints dispatch to the step-5 compass.* broker actions; /api/ml/picks wired at the step 6 merge to ml.recommend via the backend broker.",
+    "Unification step 6 merge (117 actions = 106 + 11 ml.* rows 107-117, 118 registered incl. ping): ml.* proxy backend-go -> ml-python (data/parlay-ml.sock, same envelope); ONE backend ml broker owns the sole ml-python connection and also carries compass.* (CompassWorker in-process in ml-python; CompassDelivery routed to the compass broker), interaction outbox in bbolt, RecReady/CompanionMessage/MlListenDone events re-emitted to core. Canonical track identity <source>:<id>. Shared feedback: compass +/- events in feedback_outbox are consumed by Parlay-ML via a persisted cursor as ml.feedback (same event_id, deduped); play/click rows are not replayed (playback reaches ML once via interaction.record TrackStarted/Ended), so no double-count."  ],
   "title": "Parlay IPC contract",
   "transport": {
     "auth": "No token: filesystem permissions are the access control (socket 0600 in a 0700 data dir). See contracts/uds-protocol.md §7.",

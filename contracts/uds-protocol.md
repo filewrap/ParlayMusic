@@ -134,7 +134,7 @@ uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
 in-flight responses. See §6.
 
-## §4. Action table — all 106 contract actions
+## §4. Action table — all 117 contract actions
 
 Payload/response shapes are exactly `contracts/ipc.json`
 `actions/<name>` (request / response objects, `Track` /
@@ -262,6 +262,17 @@ keep working.
 | 104 | `listenroom.callback_get` | `token`, `user_id` | `callback` | 10 s |
 | 105 | `listenroom.callback_result` | `token`, `result` | `result` | 10 s |
 | 106 | `listenroom.dm_consent` | `user_id`, `eligible?` | `eligible` | 10 s |
+| 107 | `ml.recommend` | `user_id`, `chat_id`, `mood`, `top_k`, `exclude_ids` | `session_id`, `items` | 30 s |
+| 108 | `ml.feedback` | `user_id`, `chat_id`, `token`, `track_id`, `signal`, `session_id`, `event_id`, `source` | `status`, `feedback_event` | 30 s |
+| 109 | `ml.prefs` | `user_id`, `action`, `track_id`, `token`, `level`, `enabled`, `chat_id` | `user_id`, `blacklist`, `anchor`, `adventurous`, `push_opt_in`, `digest_opt_in` | 30 s |
+| 110 | `ml.why` | `user_id`, `token`, `track_id` | `track_id`, `why_text`, `drivers` | 30 s |
+| 111 | `ml.dossier` | `user_id`, `token`, `track_id` | `dossier` | 30 s |
+| 112 | `ml.feel_like` | `user_id`, `query` | `items` | 30 s |
+| 113 | `ml.listen_to` | `user_id`, `query`, `chat_id` | `status` | 30 s |
+| 114 | `ml.status` | — | `connected`, `outbox_depth`, `ml` | 30 s |
+| 115 | `ml.digest` | `user_id` | `text` | 30 s |
+| 116 | `ml.journal` | `user_id` | `days` | 30 s |
+| 117 | `ml.resolve` | `token` | `track`, `session_id`, `why_text` | 30 s |
 
 \* `listenroom.action` group playback confirms against the VC
 runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
@@ -272,7 +283,7 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 106): `ping`, empty payload,
+Protocol-level action (NOT one of the 117): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
 
 Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
@@ -280,7 +291,9 @@ Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
 broker + membership/activity intake — documented in
 `contracts/ipc.json` at step 5, table rows added at the step 4
 merge; 30 s = the core `vcCall` budget); rows 93–106 are step 4
-listenroom.* (listen-room authority). 70 + 6 + 16 + 14 = 106.
+listenroom.* (listen-room authority); rows 107–117 are step 6
+ml.* (Parlay-ML companion, §4.4). 70 + 6 + 16 + 14 + 11 = 117
+contract actions, 118 registered incl. ping.
 
 Live status (rows 71–73, 75; unification step 3, Gemini Live
 voice): `chat_id`, `running`, `state`
@@ -477,6 +490,37 @@ empty room → `not_found`. The call is fire-and-forget from the
 core: a failure is a stderr line, never a card failure and never
 an owner error DM.
 
+### §4.4 ML companion actions (rows 107–117, unification step 6)
+
+`ml.recommend`, `ml.feedback`, `ml.prefs`, `ml.why`, `ml.dossier`,
+`ml.feel_like`, `ml.listen_to`, `ml.status`, `ml.digest`,
+`ml.journal`, `ml.resolve` — core → backend-go only. Backend is
+the sole client/broker of ml-python (`data/parlay-ml.sock`, same
+length-prefixed JSON envelope); core never connects to ML and ML
+holds no Telegram token. Playback interactions
+(TrackStarted/Advanced/Ended with completion inputs, end reason,
+requested_by, chat_id) and `catalog.upsert` ride a durable bbolt
+outbox in backend-go, drained at-least-once; ml-python dedups by
+`event_id`. Canonical track identity is `<source>:<id>`; seed rows
+(`owner_*`, `preview:*`, `synthetic:*`) are dropped by the backend
+before any rec item reaches core, and every surviving item carries
+a short `token` (backend rec-token store) for 64-byte callback
+data (`pl:ml:<verb>:<token>`). `ml.feedback` queues into the
+outbox when ML is down; other `ml.*` answer `engine_unavailable`.
+`ml.listen_to` answers `{status:"accepted"}` immediately; the
+result arrives as an `MlListenDone` event. Shared feedback event
+format (ML + Compass): `{event_id, user_id, chat_id, track_id,
+signal, session_id, source, ts}`. One backend ml broker owns the
+sole ml-python connection and also carries compass.* (CompassWorker
+in-process in ml-python; CompassDelivery routed to the compass
+broker). Shared feedback: compass +/- rows in the bbolt
+feedback_outbox are consumed by Parlay-ML from a persisted cursor
+as ml.feedback with the same event_id (deduped); play/click rows
+are not replayed — playback reaches ML once via
+interaction.record, room queue_add/force_play map to compass.event
+click/play + interaction RoomQueueAdd/RoomForcePlay. /api/ml/picks
+dispatches ml.recommend through this broker.
+
 ## §5. Backend-initiated events
 
 The backend pushes these over the same socket whenever they happen
@@ -490,6 +534,11 @@ The backend pushes these over the same socket whenever they happen
 | `QueueEmpty` | `chat_id` | The queue drained (autoplay decision point). |
 | `DownloadReady` | `run_id`, `file_path`, `track`, `chat_id` | An async download finished (Phase 3+; `download.*` POSTs are synchronous until then). |
 | `VoiceError` | `chat_id`, `code`, `message` | Voice-call failure the core should surface (e.g. join failed, stream error). |
+| `RecReady` | `user_id`, `chat_id`, `session_id`, `mood`, `items:[{token,rank,why_text,track}]` | ml-python pushed recommendations (opted-in users); backend enriched tokens, core renders the ML PICK card. |
+| `CompanionMessage` | `user_id`, `chat_id`, `kind` (digest/heard/streak), `text` | ml-python companion push; core renders a rich card. |
+| `CompassDelivery` | `chat_id=user_id`, `user_id`, `delivery_id`, `title`, `items:[{id,title,source_url,score,reason,plus_token,minus_token}]` | Hourly Compass picks; core DMs the rich card, answers `compass.delivery_result`. |
+| `ListenRoomReentry` | `owner_id`, `room_id`, `user_id`, `callback_data`, `room_url` | Kicked room member requests re-entry; core DMs owner approve button. |
+| `MlListenDone` | `user_id`, `chat_id`, `ok`, `caption`/`error` | Gate listen finished. |
 | `PlayProgress` | `chat_id`, `play_status_id`, `stage`, `title`, `artist`, `duration_str`, `source`, `has_thumbnail` | One vc.play's staged progress (`resolved` / `thumbnail` / `joining`), emitted mid-request so the core can edit that play's status message live. Only when the play body carried `play_status_id`; the core ignores it for a status it no longer tracks. |
 | `LiveVoiceState` | `chat_id`, `running`, `state`, `transport_active`, `model`, `voice`, `template_index`, `speaker`, `participants`, `music_state`, `last_error` | Live-voice session joined/left/failed (card state; step 3). |
 | `LiveVoiceParticipant` | `chat_id`, `action` (joined\|left), `user_id`, `name` | A voice-chat participant joined or left. |

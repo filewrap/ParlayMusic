@@ -10,6 +10,7 @@ import (
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/config"
 	"parlay/backend-go/internal/lyrics"
+	"parlay/backend-go/internal/ml"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
@@ -17,7 +18,7 @@ import (
 	"parlay/backend-go/internal/voice"
 )
 
-// allContractActions is the full 106-action surface: the 56 IPC
+// allContractActions is the full 117-action surface: the 56 IPC
 // actions of FINAL-ARCHITECTURE.md §10.1 plus the 9 OD-3 actions
 // of phase3/actions-inventory.md §9 (E1–E7, E9, E12) plus
 // quality.get (the Opus quality surface: effective-config read
@@ -27,7 +28,8 @@ import (
 // actions (rows 71–76, Gemini Live voice, unification step 3)
 // plus the 16 step-5 compass.*/membership.*/activity.* actions
 // (rows 77–92) plus the 14 step-4 listenroom.* actions (rows
-// 93–106). It mirrors contracts/uds-protocol.md §4 exactly; if
+// 93–106) plus the 11 step-6 ml.* actions (rows 107–117,
+// Parlay-ML). It mirrors contracts/uds-protocol.md §4 exactly; if
 // the protocol table grows, this list must grow with it.
 var allContractActions = []string{
 	// 56 contract actions (§10.1).
@@ -76,6 +78,10 @@ var allContractActions = []string{
 	"listenroom.list", "listenroom.membership",
 	"listenroom.callback_create", "listenroom.callback_get",
 	"listenroom.callback_result", "listenroom.dm_consent",
+	// Rows 107–117 (ml-python companion, step 6).
+	"ml.recommend", "ml.feedback", "ml.prefs", "ml.why", "ml.dossier",
+	"ml.feel_like", "ml.listen_to", "ml.status", "ml.digest",
+	"ml.journal", "ml.resolve",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -87,8 +93,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 106 {
-		t.Fatalf("allContractActions has %d entries, want 106 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 117 {
+		t.Fatalf("allContractActions has %d entries, want 117 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -122,13 +128,14 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 		t.Fatalf("lyrics.New: %v", err)
 	}
 	deps := app.New(st, cfg, reg, voiceMgr, server, rooms, lyr)
+	deps.ML = ml.New(cfg.MlSocketPath(), st, server)
 
 	registerAll(server, deps)
 
-	// Exactly 106 contract actions + the protocol-level ping.
+	// Exactly 117 contract actions + the protocol-level ping (118 registered).
 	actions := server.Actions()
-	if len(actions) != 107 {
-		t.Fatalf("registered %d actions, want 107 (106 contract + ping): %v", len(actions), actions)
+	if len(actions) != 118 {
+		t.Fatalf("registered %d actions, want 118 (117 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {
@@ -145,7 +152,7 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 	}
 	for _, a := range actions {
 		if !want[a] {
-			t.Errorf("unexpected registered action %q (not in the 106-action contract list)", a)
+			t.Errorf("unexpected registered action %q (not in the 117-action contract list)", a)
 		}
 	}
 }

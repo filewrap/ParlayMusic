@@ -5,8 +5,9 @@ package httpapi
 // join/snapshot/actions, search, WS tickets + presence WS, and
 // the Compass endpoints (wired to the step-5 compass broker via
 // CompassHooks at the step 4 merge; nil hooks still answer 501).
-// /api/ml/picks stays not_configured until the step 6 Parlay-ML
-// merge. This closes the package-doc AUTH GAP for the room
+// /api/ml/picks is wired at the step 6 merge to ml.recommend via
+// MLHooks (nil hooks still answer not_configured, never faked).
+// This closes the package-doc AUTH GAP for the room
 // surface: every /api/* route here is initData-authenticated.
 // The legacy /api/v1 chat-scoped endpoints keep their documented
 // loopback/reverse-proxy posture until the Mini App's 2D player
@@ -34,6 +35,12 @@ const gatewayMaxBody = 65536
 
 // CompassHooks is the step-5 Compass surface behind the gateway
 // endpoints. Nil = not configured (501, as Parlay without compass).
+// MLHooks is the step-6 Parlay-ML surface behind /api/ml/picks.
+// Nil = not configured (200 + status not_configured, as before).
+type MLHooks interface {
+	Picks(ctx context.Context, userID int64) (any, error)
+}
+
 type CompassHooks interface {
 	Recommend(ctx context.Context, userID int64) (any, error)
 	SetPreferences(ctx context.Context, userID int64, enabled bool, count int, quietStart, quietEnd *int, timezone string) error
@@ -48,6 +55,7 @@ type gatewayState struct {
 	origins   map[string]bool // empty = same-origin only
 	search    func(ctx context.Context, query string) ([]listenroom.Track, error)
 	compass   CompassHooks
+	ml        MLHooks
 	presence  *listenroom.PresenceTracker
 	limitsMu  sync.Mutex
 	limits    map[string][]time.Time
@@ -446,13 +454,32 @@ func (g *gatewayState) handleCompass(w http.ResponseWriter, r *http.Request, _ s
 	writeJSON(w, http.StatusOK, map[string]any{"recommendations": recs})
 }
 
-// handleMLPicks is the Mini App ML-picks placeholder: empty +
-// not_configured until the step 6 Parlay-ML merge wires it, never
-// faked. It deliberately does NOT reuse the Compass hook (wired
-// since the step 4 merge) — ML picks are Parlay-ML's surface, and
-// serving Compass items under that name would be a false claim.
+// EnableMLPicks wires /api/ml/picks to Parlay-ML (step 6). Call
+// after EnableListenRoom; a no-op if the gateway never enabled.
+func (s *Server) EnableMLPicks(hooks MLHooks) {
+	if s.gateway != nil {
+		s.gateway.ml = hooks
+	}
+}
+
+// handleMLPicks serves Parlay-ML picks (ml.recommend via the
+// backend broker, step 6 merge). It deliberately does NOT reuse
+// the Compass hook — ML picks are Parlay-ML's surface, and serving
+// Compass items under that name would be a false claim. Nil hooks
+// (ML not wired) answer empty + not_configured; an ML outage
+// answers the broker's error (502 engine_unavailable), never a
+// faked empty success.
 func (g *gatewayState) handleMLPicks(w http.ResponseWriter, r *http.Request, _ string, user listenroom.User, _ float64) {
-	writeJSON(w, http.StatusOK, map[string]any{"recommendations": []any{}, "status": "not_configured"})
+	if g.ml == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"recommendations": []any{}, "status": "not_configured"})
+		return
+	}
+	recs, err := g.ml.Picks(r.Context(), user.ID)
+	if err != nil {
+		writeRoomError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recommendations": recs, "status": "ok"})
 }
 
 func (g *gatewayState) handleCompassPreferences(w http.ResponseWriter, r *http.Request, _ string, user listenroom.User, _ float64) {

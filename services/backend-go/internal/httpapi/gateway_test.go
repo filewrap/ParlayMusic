@@ -347,3 +347,35 @@ func wsWriteText(t *testing.T, c *wsClient, text string) {
 		t.Fatal(err)
 	}
 }
+
+// Step 6 merge: /api/ml/picks serves MLHooks picks when wired and
+// stays honest not_configured when nil.
+type fakeMLHooks struct{ userID int64 }
+
+func (f *fakeMLHooks) Picks(_ context.Context, userID int64) (any, error) {
+	f.userID = userID
+	return []map[string]any{{"id": "youtube:abc", "title": "Song"}}, nil
+}
+
+func TestMLPicksWiredAndNil(t *testing.T) {
+	user := listenroom.User{ID: 42}
+	// Nil hooks: not_configured, empty.
+	rec := httptest.NewRecorder()
+	(&gatewayState{}).handleMLPicks(rec, httptest.NewRequest("GET", "/api/ml/picks", nil), "", user, 0)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil ||
+		out["status"] != "not_configured" {
+		t.Fatalf("nil hooks: %v %s", err, rec.Body.String())
+	}
+	// Wired hooks: picks + ok, user id forwarded.
+	hooks := &fakeMLHooks{}
+	rec = httptest.NewRecorder()
+	(&gatewayState{ml: hooks}).handleMLPicks(rec,
+		httptest.NewRequest("GET", "/api/ml/picks", nil), "", user, 0)
+	out = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil ||
+		out["status"] != "ok" || hooks.userID != 42 ||
+		len(out["recommendations"].([]any)) != 1 {
+		t.Fatalf("wired hooks: %v %s", err, rec.Body.String())
+	}
+}

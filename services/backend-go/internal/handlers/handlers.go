@@ -77,12 +77,21 @@ import (
 )
 
 // Handlers owns the vc.* actions and the playback orchestration.
+// mlRecorder is the ml-python interaction sink (step 6), nil-safe
+// via the record* helpers: playback never blocks on ML.
+type mlRecorder interface {
+	RecordStarted(chatID int64, t model.Track, requestedBy int64, source string)
+	RecordAdvanced(chatID int64, t model.Track, requestedBy int64, previousID string)
+	RecordEnded(chatID int64, t model.Track, requestedBy, positionSec int64, reason string)
+}
+
 type Handlers struct {
-	deps     *app.Deps
-	rooms    *room.Manager
+	deps  *app.Deps
+	ml    mlRecorder
+	rooms *room.Manager
 	// live is the Gemini Live voice service (unification step
 	// 3), built in New over the shared voice/room managers.
-	live *livevoice.Service
+	live     *livevoice.Service
 	events   *events.Emitter
 	lyrics   *lyrics.Fetcher
 	picker   room.Picker
@@ -143,6 +152,9 @@ func New(d *app.Deps) *Handlers {
 		stuck:          map[int64]string{},
 	}
 	h.live = h.newLiveVoiceService()
+	if d.ML != nil {
+		h.ml = d.ML
+	}
 	h.picker = newMixPicker(d.Registry)
 	d.Room.SetPicker(h.picker)
 	// Phase 4 lookahead prefetch: N+1 is pre-resolved and
@@ -182,29 +194,29 @@ func Register(s *uds.Server, d *app.Deps) {
 	go h.watchdogLoop()
 
 	for action, fn := range map[string]uds.Handler{
-		"vc.play":          h.vcPlay,
-		"vc.pause":         h.vcPause,
-		"vc.resume":        h.vcResume,
-		"vc.skip":          h.vcSkip,
-		"vc.stop":          h.vcStop,
-		"vc.seek":          h.vcSeek,
-		"vc.queue":         h.vcQueue,
-		"vc.play_next":     h.vcPlayNext,
-		"vc.loop":          h.vcLoop,
-		"vc.shuffle":       h.vcShuffle,
-		"vc.autoplay":      h.vcAutoplay,
-		"vc.autoplay_skip": h.vcAutoplaySkip,
-		"vc.volume":        h.vcVolume,
-		"vc.now_playing":   h.vcNowPlaying,
-		"vc.progress":      h.vcProgress,
-		"vc.panel":         h.vcPanel,
-		"vc.lyrics":        h.vcLyrics,
-		"vc.join":          h.vcJoin,
-		"vc.mute":          h.vcMute,
-		"vc.radio":         h.vcRadio,
-		"vc.play_file":     h.vcPlayFile,
-		"vc.card":          h.vcCard,
-		"po.status":        h.poStatus,
+		"vc.play":               h.vcPlay,
+		"vc.pause":              h.vcPause,
+		"vc.resume":             h.vcResume,
+		"vc.skip":               h.vcSkip,
+		"vc.stop":               h.vcStop,
+		"vc.seek":               h.vcSeek,
+		"vc.queue":              h.vcQueue,
+		"vc.play_next":          h.vcPlayNext,
+		"vc.loop":               h.vcLoop,
+		"vc.shuffle":            h.vcShuffle,
+		"vc.autoplay":           h.vcAutoplay,
+		"vc.autoplay_skip":      h.vcAutoplaySkip,
+		"vc.volume":             h.vcVolume,
+		"vc.now_playing":        h.vcNowPlaying,
+		"vc.progress":           h.vcProgress,
+		"vc.panel":              h.vcPanel,
+		"vc.lyrics":             h.vcLyrics,
+		"vc.join":               h.vcJoin,
+		"vc.mute":               h.vcMute,
+		"vc.radio":              h.vcRadio,
+		"vc.play_file":          h.vcPlayFile,
+		"vc.card":               h.vcCard,
+		"po.status":             h.poStatus,
 		"livevoice.join":        h.liveJoin,
 		"livevoice.leave":       h.liveLeave,
 		"livevoice.status":      h.liveStatus,
@@ -672,7 +684,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 			if !rebind {
 				// Gapless path: the DSP is already playing
 				// the promoted track; events only.
-				h.fireAdvanceEvents(chatID, out)
+				h.fireAdvanceEvents(chatID, out, fromSkip)
 				snap, _ := h.rooms.Snapshot(chatID)
 				h.maybePrefetch(chatID, snap)
 				return out, snap, nil
@@ -732,7 +744,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 				}
 				continue
 			}
-			h.fireAdvanceEvents(chatID, out)
+			h.fireAdvanceEvents(chatID, out, fromSkip)
 			snap, _ := h.rooms.Snapshot(chatID)
 			h.maybePrefetch(chatID, snap)
 			return out, snap, nil
@@ -748,15 +760,41 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 // fireAdvanceEvents fires the §4.5 events for a track that just
 // started playing. A loop replay fires TrackStarted only — never
 // TrackAdvanced.
-func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome) {
+func (h *Handlers) recordStarted(chatID int64, t model.Track, by int64, source string) {
+	if h.ml != nil {
+		h.ml.RecordStarted(chatID, t, by, source)
+	}
+}
+
+func (h *Handlers) recordEnded(chatID int64, out room.AdvanceOutcome, reason string) {
+	if h.ml != nil && out.EndedTrack != nil {
+		h.ml.RecordEnded(chatID, *out.EndedTrack, out.EndedRequestedBy,
+			out.EndedPositionSec, reason)
+	}
+}
+
+func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome, fromSkip bool) {
+	endReason := "natural"
+	if fromSkip {
+		endReason = "skip"
+	}
 	switch out.Kind {
 	case room.AdvanceReplayed:
+		h.recordEnded(chatID, out, "loop_replay")
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, out.RequestedBy, "loop_replay")
 	case room.AdvanceNext:
+		h.recordEnded(chatID, out, endReason)
 		h.events.TrackAdvanced(chatID, *out.Track, out.PreviousTrackID)
+		if h.ml != nil {
+			h.ml.RecordAdvanced(chatID, *out.Track, out.RequestedBy, out.PreviousTrackID)
+		}
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, out.RequestedBy, "queue")
 	case room.AdvanceAutoplay:
+		h.recordEnded(chatID, out, endReason)
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, 0, "autoplay_pick")
 	}
 }
 
@@ -767,6 +805,11 @@ func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome) {
 // no feed.
 func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
 	if out.EndedTrack != nil {
+		reason := "natural"
+		if out.Reason == "skipped" {
+			reason = "skip"
+		}
+		h.recordEnded(chatID, out, reason)
 		h.events.TrackEnded(chatID, *out.EndedTrack, out.Reason)
 	}
 	h.events.QueueEmpty(chatID)
@@ -796,6 +839,7 @@ func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
 	// outlive it.
 	h.live.Leave(chatID)
 	if out.EndedTrack != nil {
+		h.recordEnded(chatID, out, "call_ended")
 		h.events.TrackEnded(chatID, *out.EndedTrack, "call_ended")
 	}
 	h.events.QueueEmpty(chatID)

@@ -244,6 +244,30 @@ int main() {
                   contains(j, "buttonStylePrimary") &&
                   contains(j, "buttonStyleSuccess"),
               "recommendation: ML PICK + media + why-details + row");
+        auto ml = rich_ui::mlRecsCard(
+            "Mood: chill",
+            {{1, "Song A", "Artist A", "Because you liked Alpha.",
+              "0123456789abcdef"},
+             {2, "Song B", "Artist B", "Fresh ears.", "fedcba9876543210"}},
+            "classic");
+        j = dump(ml);
+        CHECK(ml.ok && contains(j, " ML PICK ") &&
+                  contains(j, "inputPageBlockTable") &&
+                  ml.keyboard[0][0].callback_data ==
+                      "pl:ml:play:0123456789abcdef" &&
+                  ml.keyboard[0][1].callback_data ==
+                      "pl:ml:plus:0123456789abcdef" &&
+                  ml.keyboard[0][2].callback_data ==
+                      "pl:ml:minus:0123456789abcdef" &&
+                  contains(j, "buttonStylePrimary") &&
+                  contains(j, "buttonStyleSuccess") &&
+                  contains(j, "buttonStyleDanger") &&
+                  ml.keyboard.size() == 2,
+              "ml recs: ML PICK + table + styled Play/+/-/Why rows");
+        auto companion = rich_ui::companionCard(
+            "Your week in music", {"42 plays this week."}, "classic");
+        CHECK(companion.ok && contains(dump(companion), "42 plays"),
+              "companion: digest card");
         auto live = rich_ui::liveVoiceStatusCard(
             true, {"Asha"}, "model-x", "voice-y", "classic");
         j = dump(live);
