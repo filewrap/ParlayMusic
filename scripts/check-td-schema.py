@@ -166,29 +166,27 @@ def main():
     else:
         print("  ok inlineButton emits text/style/type (no icon field exists on inlineButton in 1.8.69)")
 
-    # 4. Known gaps in the production keyboard emitter (warnings).
-    # tdButton (dispatcher.cpp) builds inlineKeyboardButton objects
-    # with only text+type: no @type, no icon_custom_emoji_id, no
-    # style — so reply-markup buttons cannot be colored/iconed yet,
-    # even though 1.8.69 supports both. Rich worker owns this fix;
-    # reported here so it can never be mistaken for a schema limit.
-    dispatcher = (ROOT / "services/core-cpp/src/dispatcher.cpp").read_text(encoding="utf-8")
-    td_button = re.search(r"static Json tdButton\(.*?\n\}\n", dispatcher, re.S)
-    if td_button:
-        body = td_button.group(0)
-        missing = [f for f in ("icon_custom_emoji_id", "style") if f'"{f}"' not in body]
-        if missing:
-            warnings.append(
-                "DRIFT tdButton (dispatcher.cpp) does not emit "
-                + "/".join(missing)
-                + " for inlineKeyboardButton, though 1.8.69 schema has them "
-                  "(colored/icon reply-markup buttons not wired yet)")
-        if '"inlineKeyboardButton"' not in body:
-            warnings.append(
-                "DRIFT tdButton emits no \"@type\":\"inlineKeyboardButton\" "
-                "(relies on TDLib's concrete-type JSON parsing)")
+    # 4. Production keyboard emitter shape. Step 1 (rich tabak)
+    # replaced dispatcher.cpp's tdButton with
+    # inlineKeyboardButtonJson (rich_message.hpp), which always
+    # emits @type + style and icon_custom_emoji_id when set.
+    # (Step 9 E2E: this check still hunted for tdButton and warned
+    # "drift check skipped" forever — a warning that can never
+    # clear hides real drift. It now checks the real emitter and
+    # FAILS if style/@type disappear.)
+    m = re.search(r"inline Json inlineKeyboardButtonJson\(.*?\n\}\n", rich, re.S)
+    if not m:
+        failures.append("inlineKeyboardButtonJson not found in rich_message.hpp")
     else:
-        warnings.append("tdButton not found in dispatcher.cpp; keyboard drift check skipped")
+        body = m.group(0)
+        for field in ('"inlineKeyboardButton"', '"style"', '"icon_custom_emoji_id"'):
+            if field not in body:
+                failures.append(
+                    f"inlineKeyboardButtonJson does not emit {field} "
+                    "though 1.8.69 schema has it (colored/icon "
+                    "reply-markup buttons would silently go plain)")
+        if not failures:
+            print("  ok inlineKeyboardButtonJson emits @type/style/icon_custom_emoji_id")
 
     for w in warnings:
         print(f"WARNING: {w}")

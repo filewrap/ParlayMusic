@@ -160,6 +160,18 @@ if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
 Install them all with:
   sudo apt-get update && sudo apt-get install -y ${UNIQ_PKGS[*]}"
 fi
+# ntgcalls 3.0.5's CMakeLists requires CMake >= 3.27 (Debian bookworm
+# ships 3.25 — the step 9 fresh-clone Docker build died at configure
+# after downloading everything). Fail up front with the fix instead.
+if [ "$DOWNLOAD_ONLY" -eq 0 ] && { [ "$TARGET" = "all" ] || [ "$TARGET" = "ntgcalls" ]; }; then
+    CMAKE_VER="$(cmake --version 2>/dev/null | head -1 | sed 's/[^0-9.]*//g')"
+    CMAKE_MAJOR="${CMAKE_VER%%.*}"; CMAKE_MINOR="${CMAKE_VER#*.}"; CMAKE_MINOR="${CMAKE_MINOR%%.*}"
+    if [ "${CMAKE_MAJOR:-0}" -lt 3 ] || { [ "${CMAKE_MAJOR:-0}" -eq 3 ] && [ "${CMAKE_MINOR:-0}" -lt 27 ]; }; then
+        fail "cmake >= 3.27 required for ntgcalls (found ${CMAKE_VER:-unknown}).
+Install a newer one, e.g.:  pip install --break-system-packages 'cmake==3.31.6'
+(the backend-go Dockerfile does exactly this in its ntgcalls stage)"
+    fi
+fi
 say "prerequisites OK (target=$TARGET download_only=$DOWNLOAD_ONLY)"
 
 JOBS="${PARLAY_DEPS_JOBS:-$(nproc 2>/dev/null || echo 2)}"

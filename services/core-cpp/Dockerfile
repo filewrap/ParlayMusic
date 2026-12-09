@@ -37,7 +37,10 @@ COPY contracts/td_api.tl ./contracts/td_api.tl
 RUN ./scripts/fetch-deps.sh tdlib
 COPY services/core-cpp ./services/core-cpp
 RUN cmake -S services/core-cpp -B services/core-cpp/build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build services/core-cpp/build --parallel
+    && cmake --build services/core-cpp/build --parallel 2
+# --parallel 2, not unbounded: every test target recompiles the
+# dispatcher/rich TUs, and 4 parallel -O3 cc1plus on the 8 GB VPS
+# filled RAM+swap and thrashed (step 9 E2E fresh-clone build).
 
 FROM debian:bookworm-slim
 ARG http_proxy
@@ -52,6 +55,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=build /src/services/core-cpp/build/parlay-core /usr/local/bin/parlay-core
 COPY --from=build /src/phase4/tdlib-src/build/libtdjson.so.1.8.69 /usr/local/lib/libtdjson.so.1.8.69
+# gcc:13 build needs GLIBCXX_3.4.32; bookworm runtime libstdc++
+# stops at 3.4.30, so the core died at exec (step 9 E2E). Carry
+# the build stage's libstdc++ in /usr/local/lib (binary RUNPATH
+# covers $ORIGIN/../lib).
+COPY --from=build /usr/local/lib64/libstdc++.so.6.0.32 /usr/local/lib/libstdc++.so.6.0.32
+RUN ln -sf libstdc++.so.6.0.32 /usr/local/lib/libstdc++.so.6 && ldconfig
 ENV PORT=8080
 ENV PARLAY_DATA_DIR=/data
 EXPOSE 8080

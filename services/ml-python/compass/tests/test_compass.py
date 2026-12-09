@@ -73,6 +73,17 @@ class TestContract(CompassTestCase):
         self.assertTrue(compass.record_event("u", "a", "play", "play-1"))
         self.assertFalse(compass.record_event("u", "a", "play", "play-1"))
 
+    def test_click_does_not_burn_feedback_exposure(self) -> None:
+        # Step 9 E2E: room queue_add records a click bound to the
+        # exposure; the later +/- verdict must still be accepted.
+        compass = self.service()
+        compass.ingest_track("a", "Alpha")
+        compass.set_preferences("u", True)
+        compass.recommend("u")
+        self.assertTrue(compass.record_event("u", "a", "click", "click-1"))
+        self.assertTrue(compass.feedback("u", "a", True, "feedback-1"))
+        self.assertFalse(compass.feedback("u", "a", False, "feedback-2"))
+
     def test_five_dislikes_pause_until_enable_or_reset(self) -> None:
         compass = self.service()
         compass.set_preferences("u", True)

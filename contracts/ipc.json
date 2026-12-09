@@ -789,10 +789,10 @@
         "last_403_at": "string RFC3339 (omitted when no 403/LOGIN_REQUIRED seen yet)",
         "last_403_age_sec": "integer (-1 when none seen yet)",
         "last_403_video_id": "string (omitted when none seen yet)",
-        "last_403_path": "string (android_vr|mweb_daemon; omitted when none seen yet)",
+        "last_403_path": "string (android_vr|ytdlp_daemon; omitted when none seen yet)",
         "last_403_kind": "string (http_403|login_required; omitted when none seen yet)",
         "forbidden_count": "integer (403/LOGIN_REQUIRED sightings on token-carrying paths, this process)",
-        "acceptance": "string (unverified_in_code — ANDROID_VR/mweb token acceptance is proven only by scripts/verify-po-token.sh on a real host)",
+        "acceptance": "string (verified_vps_2026-12-09 — ANDROID_VR token acceptance proven by scripts/verify-po-token.sh on the VPS, step 9 E2E; re-verify after pin bumps)",
         "visitor_data": "string (not_sent — no visitorData is sent on either path)"
       },
       "service": "backend-go:handlers (resolver registry pot client)",

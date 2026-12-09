@@ -159,7 +159,7 @@ func downloadViaDaemon(ctx context.Context, client *YtDlpClient, track Track, de
 }
 
 // downloadViaDaemonWithPoToken is downloadViaDaemon with an
-// optional yt-dlp PO token ("mweb.player+<token>"); "" means a
+// optional yt-dlp PO token ("android_vr.player+<token>"); "" means a
 // plain tokenless download.
 func downloadViaDaemonWithPoToken(ctx context.Context, client *YtDlpClient, track Track, destDir string, onProgress ProgressFunc, poToken string) (DownloadResult, error) {
 	runID := NewRunID()

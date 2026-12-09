@@ -56,8 +56,8 @@ func TestTokenCachesPerVideoAndRefreshBypasses(t *testing.T) {
 	if err != nil || tok3 != "tok-2" || mints.Load() != 2 {
 		t.Fatalf("Refresh = %q, %v, mints=%d; want fresh mint", tok3, err, mints.Load())
 	}
-	if got := FormatPlayer(tok3); got != "mweb.player+tok-2" {
-		t.Fatalf("FormatPlayer = %q, want mweb.player+tok-2", got)
+	if got := FormatPlayer(tok3); got != "android_vr.player+tok-2" {
+		t.Fatalf("FormatPlayer = %q, want android_vr.player+tok-2", got)
 	}
 }
 
