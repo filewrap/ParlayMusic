@@ -151,6 +151,26 @@ func (a *Arbiter) Release(producer AudioProducer) error {
 	return nil
 }
 
+// ParkPaused records producer as the paused producer behind
+// the current holder without pausing/resuming anything (the
+// caller owns the producer's actual pause). It is a no-op when
+// producer already holds the output or another producer is
+// already parked. Used when music hands the output back to the
+// AI while its track is still loaded: the track stays frozen
+// behind the AI and the AI's release resumes it, instead of
+// the loaded track being forgotten (never resumed on leave)
+// or left playing under the AI.
+func (a *Arbiter) ParkPaused(producer AudioProducer) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if sameProducer(a.holder, producer) || a.paused != nil {
+		return
+	}
+	a.paused = producer
+}
+
 // PlayChunk enqueues a chunk only if producer currently holds
 // the output.
 func (a *Arbiter) PlayChunk(producer AudioProducer, chunk AudioChunk) {

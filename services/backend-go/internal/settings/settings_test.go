@@ -29,15 +29,16 @@ func call(t *testing.T, svc *Service, payload string) map[string]any {
 	return data.(map[string]any)
 }
 
-func TestDefaultsAll21Keys(t *testing.T) {
+func TestDefaultsAll22Keys(t *testing.T) {
 	svc := testService(t)
 	m := call(t, svc, `{"chat_id":-100}`)
 	settings, ok := m["settings"].(map[string]any)
 	if !ok {
 		t.Fatalf("settings missing: %v", m)
 	}
-	if len(settings) != 21 {
-		t.Fatalf("settings has %d keys, want 21: %v", len(settings), settings)
+	// 15 legacy keys + 7 quality overrides (model.ChatSettings).
+	if len(settings) != 22 {
+		t.Fatalf("settings has %d keys, want 22: %v", len(settings), settings)
 	}
 	want := map[string]any{
 		"admin_mode": 0, "play_mode": "everyone", "cmd_delete": false,
@@ -54,7 +55,7 @@ func TestDefaultsAll21Keys(t *testing.T) {
 	// The quality overrides default to null (no per-chat
 	// override): the effective config falls through to the
 	// file/profile/default.
-	for _, k := range []string{"quality_bitrate_bps", "quality_frame_ms", "quality_complexity", "quality_vbr", "quality_fec", "quality_dtx"} {
+	for _, k := range []string{"quality_bitrate_bps", "quality_frame_ms", "quality_complexity", "quality_vbr", "quality_fec", "quality_dtx", "quality_dsp_enabled"} {
 		if settings[k] != nil {
 			t.Fatalf("default %s = %v, want null (no override)", k, settings[k])
 		}

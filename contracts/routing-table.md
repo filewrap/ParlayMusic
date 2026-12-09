@@ -5,7 +5,7 @@ Sources (all read, not assumed): `services/core-cpp/src/ui_texts.hpp`
 (callback builders `cb*`, `kCb*` consts, every `*Keyboard` builder),
 `services/core-cpp/src/dispatcher.cpp` (`Dispatcher::handleCallback` +
 all 18 `cb*` sub-handlers, `registerCommands`, `handleMessage`,
-`handleInlineQuery`), `contracts/ipc.json` (117 actions at step 8; table rows below predate steps 3–6 additions — see COMMANDS.md for /live, /room, /compass, ML companion rows),
+`handleInlineQuery`), `contracts/ipc.json` (117 actions at step 8; steps 3–6 command rows are C109–C123 below),
 `UI_INVENTORY.md` / `phase9/` (inventory cross-check).
 ## How to read this table
 
@@ -336,6 +336,18 @@ from the core's local store / state only.
 | C109 | Group chat | /live | `/live [join\|stop\|status\|persona [1-30\|voice]\|transport [auto\|token\|apikey]]` | `handleMessage` → `onLive` (Group, Everyone; mutations canManageVc) | `livevoice.join/leave/status/persona/transport` | new message: rich live-voice status / persona / transport card with styled buttons; unknown verb → usage | Live |
 | C110 | Group chat | /tem | `/tem [1-30\|voice name]` | `handleMessage` → `onTem` → `onLive` persona path (Group, Everyone; pick canManageVc) | `livevoice.persona` | new message: persona card with 30 voice pick buttons, selected marked | Live |
 | C111 | Any chat | /cleanup | `/cleanup [preview]` | `handleMessage` → `onCleanup` (Any, Sudo; silent denial otherwise) | `download.cleanup` | new message: rich cleanup card (removed/reclaimed/kept/idle threshold) with styled Preview / Clean now buttons (row A105); `preview` deletes nothing; library-indexed files never touched; backend refusal → the backend's exact error | Live |
+| C112 | Any chat | /room | `/room [5m-24h]` | `handleMessage` → `onRoom` (Any, Everyone) | `listenroom.create` (DM personal room) / `listenroom.ensure_group` (group room) | new message: rich listen-room card with Open room Mini App link and owner pause/resume/skip buttons; DM reply invites that user | Live |
+| C113 | Any chat | /rooms | `/rooms` | `handleMessage` → `onRooms` (Any, Everyone) | `listenroom.list` | new message: caller's active listen rooms with Open buttons; none → honest empty card | Live |
+| C114 | Any chat | /compass | `/compass [on\|off\|reset\|delete\|count [1-10]\|suggestions]` | `handleMessage` → `onCompass` (Any, Everyone) | `compass.consent` / `compass.reset` / `compass.delete` / `compass.prefs` / `compass.suggestions` / `compass.status` | new message: rich Compass card; `on` needs DM + prior `/start` (opt-in hourly picks DM'd with styled -/+ feedback); backend refusal → the backend's exact error | Live |
+| C115 | Any chat | /mood, /recs | `/mood`, `/recs` | `handleMessage` → `onMood` (Any, Everyone) | `ml.recommend` (backend broker to ml-python) | new message: rich ML picks card with Play / + / - / Why buttons; ml down → honest unavailable, never fake picks | Live |
+| C116 | Any chat | /never | `/never [artist]` | `handleMessage` → `onNever` (Any, Everyone) | `ml.prefs` | new message: never-play preference confirmation; no argument → current setting / usage | Live |
+| C117 | Any chat | /anchor | `/anchor` | `handleMessage` → `onAnchor` (Any, Everyone) | `ml.prefs` | new message: anchor-track preference confirmation | Live |
+| C118 | Any chat | /adventurous | `/adventurous [0-1]` | `handleMessage` → `onAdventurous` (Any, Everyone) | `ml.prefs` | new message: exploration-level confirmation; out of range → usage | Live |
+| C119 | Any chat | /why | `/why` | `handleMessage` → `onWhy` (Any, Everyone) | `ml.why` | new message: why-this-pick explanation card | Live |
+| C120 | Any chat | /digest | `/digest` | `handleMessage` → `onDigest` (Any, Everyone) | `ml.digest` | new message: ML listening digest card | Live |
+| C121 | Any chat | /journal | `/journal` | `handleMessage` → `onJournal` (Any, Everyone) | `ml.journal` | new message: listening-journal card | Live |
+| C122 | Any chat | /feellike | `/feellike <mood or song>` | `handleMessage` → `onFeelLike` (Any, Everyone) | `ml.feel_like` | new message: rich picks card for the mood/song; no argument → `Usage: /feellike <mood or song>` | Live |
+| C123 | Any chat | /listen | `/listen <query>` | `handleMessage` → `onListenTo` (Any, Everyone) | `ml.listen_to` | new message: `Listening to <query>… result will land here.`; no argument → usage | Live |
 
 ## §D. Inline mode + deep links
 

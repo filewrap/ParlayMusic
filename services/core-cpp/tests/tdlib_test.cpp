@@ -488,12 +488,14 @@ int main() {
             setenv("BOT_TOKEN", kDummyToken.c_str(), 1);
         }
 
-        // 9e. authorize() end to end, offline, dummy well-formed
-        // token: TDLib sends the token check and waits for a DC
-        // answer that cannot arrive here, so authorize() returns
-        // false after the timeout, still in WaitPhoneNumber — the
-        // exact offline outcome, never a fake success. The bot
-        // session dir is created mode 0700 by setTdlibParameters.
+        // 9e. authorize() end to end, dummy well-formed token:
+        // offline, TDLib waits for a DC answer that cannot arrive
+        // and authorize() times out in WaitPhoneNumber; with
+        // network, the DC answers first and the dummy API_ID /
+        // token is rejected (e.g. API_ID_INVALID) in the same
+        // state. Either way: false, still WaitPhoneNumber, a
+        // named error — never a fake success. The bot session
+        // dir is created mode 0700 by setTdlibParameters.
         {
             setenv("TD_BOT_SESSION_DIR", "/tmp/tdlib-bot-auth-test", 1);
             parlay::TdLibClient bot(parlay::SessionKind::Bot);
@@ -506,10 +508,13 @@ int main() {
             CHECK(!ok &&
                       bot.authState() ==
                           "authorizationStateWaitPhoneNumber" &&
-                      bot.lastError().find("authorization timed out") !=
-                          std::string::npos,
+                      (bot.lastError().find("authorization timed out") !=
+                           std::string::npos ||
+                       bot.lastError().find("auth request failed") !=
+                           std::string::npos),
                   "bot authorize() with a dummy token fails honestly: "
-                  "timeout in WaitPhoneNumber, no fake success");
+                  "timeout or DC rejection in WaitPhoneNumber, no fake "
+                  "success");
             std::error_code ec;
             auto perms = std::filesystem::status(
                              "/tmp/tdlib-bot-auth-test", ec)

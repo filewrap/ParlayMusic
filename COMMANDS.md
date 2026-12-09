@@ -154,6 +154,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/why` | — | E | why this pick (`ml.why`) |
 | `/digest` | — | E | ML digest (`ml.digest`) |
 | `/journal` | — | E | listening journal (`ml.journal`) |
+| `/feellike` | `<mood or song>` | E | ML feels-like picks (`ml.feel_like`) |
 | `/listen` | `<query>` | E | ML listen-to resolve (`ml.listen_to`) |
 | `/repo` | — | E | source-code link button |
 | `/json` | — | E | raw update JSON |
