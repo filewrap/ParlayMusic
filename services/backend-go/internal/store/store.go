@@ -6,7 +6,8 @@
 // empty and every record in it was written by this backend.
 //
 // Buckets: rooms, queue (per room), votes, shares, spotify (oauth,
-// watch, dislikes, skipcheck), settings, radio, cache (resolved
+// watch, dislikes, skipcheck), settings, radio, livevoice
+// (per-chat persona/transport picks), cache (resolved
 // stream URLs + metadata, TTL-aware), downloads (finished download
 // runs), dlprefs (per-user download prefs), library (cached-file
 // index). Values are JSON encodings of the model structs, so the
@@ -40,12 +41,13 @@ var (
 	bucketDownloads = []byte("downloads")
 	bucketDLPrefs   = []byte("dlprefs")
 	bucketLibrary   = []byte("library")
+	bucketLiveVoice = []byte("livevoice")
 )
 
 var topBuckets = [][]byte{
 	bucketRooms, bucketQueue, bucketVotes, bucketShares,
 	bucketSpotify, bucketSettings, bucketRadio,
-	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
+	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary, bucketLiveVoice,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.
@@ -640,4 +642,25 @@ func (s *Store) ClearLibrary() error {
 		_, err := tx.CreateBucket(bucketLibrary)
 		return err
 	})
+}
+
+// --- livevoice prefs: one record per chat ----------------------------
+
+// PutLiveVoicePrefs stores the chat's live-voice pick.
+func (s *Store) PutLiveVoicePrefs(p model.LiveVoicePrefs) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return putJSON(tx.Bucket(bucketLiveVoice), chatKey(p.ChatID), p)
+	})
+}
+
+// GetLiveVoicePrefs reads the chat's live-voice pick.
+func (s *Store) GetLiveVoicePrefs(chatID int64) (model.LiveVoicePrefs, bool, error) {
+	var p model.LiveVoicePrefs
+	var ok bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		var err error
+		ok, err = getJSON(tx.Bucket(bucketLiveVoice), chatKey(chatID), &p)
+		return err
+	})
+	return p, ok, err
 }

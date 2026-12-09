@@ -304,6 +304,18 @@ type RadioState struct {
 	UpdatedAt  int64  `json:"updated_at"`
 }
 
+// LiveVoicePrefs is the persisted per-chat live-voice pick
+// (unification step 3): voice template (1-30), optional custom
+// persona text, transport preference (auto|token|apikey).
+// Parlay kept the template pick in memory only; here it
+// survives restarts in the store's livevoice bucket.
+type LiveVoicePrefs struct {
+	ChatID        int64  `json:"chat_id"`
+	TemplateIndex int    `json:"template_index"`
+	Persona       string `json:"persona,omitempty"`
+	Transport     string `json:"transport,omitempty"`
+}
+
 // DownloadTrackProgress is one per-track checklist entry in a
 // persisted download run (bucket "downloads"). It mirrors
 // download.TrackProgress; the conversion lives in the download

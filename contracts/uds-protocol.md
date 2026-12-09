@@ -226,6 +226,12 @@ keep working.
 | 68 | `download.cancel_chat` | `chat_id` | `cancelled`, `chat_id`, `run_ids` | 10 s |
 | 69 | `vc.card` | `chat_id`, `track_id`, `message_id` | `now_playing` | 30 s |
 | 70 | `po.status` | — | `sidecar_url`, `sidecar_reachable`, `cached_tokens`, `newest_token_age_sec`, `oldest_token_age_sec`, `last_mint_at`, `last_mint_age_sec`, `last_403_at`, `last_403_age_sec`, `last_403_path`, `last_403_kind`, `forbidden_count`, `mint_successes`, `mint_failures`, `acceptance`, `visitor_data` | 10 s |
+| 71 | `livevoice.join` | `chat_id` | live status (below) | 60 s |
+| 72 | `livevoice.leave` | `chat_id` | live status | 30 s |
+| 73 | `livevoice.status` | `chat_id` | live status | 10 s |
+| 74 | `livevoice.persona` | `chat_id`; POST only: `template_index` (1–30), `persona` (custom text, `""` clears) | `chat_id`, `template_index`, `template_label`, `voice`, `gender`, `persona_custom`, `templates` ([{index,label,voice,gender,selected}] ×30), `applies` (now\|next_join) | 10 s |
+| 75 | `livevoice.transport` | `chat_id`; POST only: `transport` (auto\|token\|apikey) | live status | 10 s |
+| 76 | `livevoice.participant` | `chat_id`, `user_id`, `name`, `audio_source_id`, `action` (joined\|left\|updated), `is_speaking` | `chat_id`, `participants`, `speaker` | 10 s |
 
 \* Download actions: the old HTTP call sites passed an explicit
 120 s timeout for `download.*` POSTs. That explicit value still
@@ -233,8 +239,24 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 70): `ping`, empty payload,
+Protocol-level action (NOT one of the 76): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
+
+Live status (rows 71–73, 75; unification step 3, Gemini Live
+voice): `chat_id`, `running`, `state`
+(idle|joining|running|speaking|stopping|failed), `configured`,
+`transport_configured` (auto|token|apikey), `transport_active`
+(token|apikey|""), `token_configured`, `apikey_configured`,
+`model` (the mint-response model on the token leg), 
+`template_index`, `template_label`, `voice`, `persona_custom`,
+`participants` ([string]), `speaker`, `music_state`
+(none|playing|paused_by_live|preempted_ai), `started_at`,
+`last_error`. Credentials are env-only
+(`GEMINI_LIVE_TOKEN_URL`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`) and
+never appear in any response. Events: `LiveVoiceState`
+(join/leave/loss card state), `LiveVoiceParticipant`
+(joined|left roster), `LiveVoiceSpeaking` (throttled in-call
+notice).
 
 ### §4.1 OD-3 actions (Phase 3, Wave 2)
 
@@ -429,6 +451,9 @@ The backend pushes these over the same socket whenever they happen
 | `DownloadReady` | `run_id`, `file_path`, `track`, `chat_id` | An async download finished (Phase 3+; `download.*` POSTs are synchronous until then). |
 | `VoiceError` | `chat_id`, `code`, `message` | Voice-call failure the core should surface (e.g. join failed, stream error). |
 | `PlayProgress` | `chat_id`, `play_status_id`, `stage`, `title`, `artist`, `duration_str`, `source`, `has_thumbnail` | One vc.play's staged progress (`resolved` / `thumbnail` / `joining`), emitted mid-request so the core can edit that play's status message live. Only when the play body carried `play_status_id`; the core ignores it for a status it no longer tracks. |
+| `LiveVoiceState` | `chat_id`, `running`, `state`, `transport_active`, `model`, `voice`, `template_index`, `speaker`, `participants`, `music_state`, `last_error` | Live-voice session joined/left/failed (card state; step 3). |
+| `LiveVoiceParticipant` | `chat_id`, `action` (joined\|left), `user_id`, `name` | A voice-chat participant joined or left. |
+| `LiveVoiceSpeaking` | `chat_id` | The AI started a reply (throttled in-call notice). |
 
 Event frames carry `chat_id` at top level as well as in `data`.
 The core's event handler runs on the reader thread and must be

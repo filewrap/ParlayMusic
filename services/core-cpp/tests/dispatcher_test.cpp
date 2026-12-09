@@ -403,6 +403,9 @@ public:
     mutable std::string queue_list_response;
     // Scripted vc.join / vc.mute answers (Phase 2): join_ok=false
     // fails the join with join_error; mute_error fails a mute.
+    // Scripted livevoice.* answer (step 3): returned verbatim
+    // for every livevoice action when set.
+    mutable std::string live_response;
     mutable bool join_ok = true;
     mutable std::string join_error = "backend join failed";
     mutable std::string mute_error;
@@ -444,6 +447,12 @@ public:
         last_post_body = body.dump();
         post_bodies.push_back(body.dump());
         parlay::IpcResult r;
+        if (action.rfind("livevoice.", 0) == 0 && !live_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(live_response);
+            return r;
+        }
         if (action == "inline" && !inline_response.empty()) {
             r.ok = true;
             r.http_status = 200;
@@ -1264,6 +1273,55 @@ int main() {
                       "<b>Already in the voice chat.</b>",
               "join already in call: exact reply is the emoji-free "
               "string");
+    }
+    // --- D2. onLive / onTem (step 3) --------------------------------------
+    // /live status renders the rich status card (classic
+    // equivalent recorded by the fake sender); /live join and
+    // /tem pick issue the livevoice.* actions.
+    {
+        Rig rig;
+        rig.ipc.live_response =
+            R"({"chat_id":-1024,"running":true,"state":"running",)"
+            R"("configured":true,"transport_configured":"auto",)"
+            R"("transport_active":"token","token_configured":true,)"
+            R"("apikey_configured":false,"model":"gemini-live-x",)"
+            R"("template_index":1,"template_label":"Warm",)"
+            R"("voice":"Sulafat","persona_custom":false,)"
+            R"("participants":["Asha"],"speaker":"Asha",)"
+            R"("music_state":"paused_by_live"})";
+        rig.d.handleMessage(makeMsg(-1024, 111, "/live status"));
+        CHECK(!rig.ipc.posts.empty() &&
+                  rig.ipc.posts[0].find("|livevoice.status") !=
+                      std::string::npos,
+              "live status: livevoice.status issued");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Live Voice") &&
+                  contains(rig.tg.replies[0], "Sulafat"),
+              "live status: card shows voice");
+        rig.d.handleMessage(makeMsg(-1024, 111, "/live join"));
+        CHECK(rig.ipc.posts.size() >= 2 &&
+                  rig.ipc.posts[1].find("|livevoice.join") !=
+                      std::string::npos,
+              "live join: livevoice.join issued");
+    }
+    {
+        Rig rig;
+        rig.ipc.live_response =
+            R"({"chat_id":-1025,"template_index":3,)"
+            R"("template_label":"Upbeat","voice":"Puck",)"
+            R"("gender":"Male","persona_custom":false,)"
+            R"("templates":[{"index":3,"label":"Upbeat",)"
+            R"("voice":"Puck","gender":"Male","selected":true}],)"
+            R"("applies":"now"})";
+        rig.d.handleMessage(makeMsg(-1025, 111, "/tem 3"));
+        CHECK(!rig.ipc.posts.empty() &&
+                  rig.ipc.posts[0].find("|livevoice.persona") !=
+                      std::string::npos &&
+                  contains(rig.ipc.last_post_body, "template_index"),
+              "tem pick: livevoice.persona with template_index");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Puck"),
+              "tem pick: persona card shows picked voice");
     }
     // --- E. onAutoplaySkip (Phase 6) --------------------------------------
     {

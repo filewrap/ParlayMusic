@@ -168,6 +168,12 @@ type Manager struct {
 	connectionChangeHandlers []ConnectionChangeFunc
 	feedEndHandlers          []func(chatID int64, err error)
 	transitionHandlers       []func(chatID int64, trackID string)
+	// musicBindHook runs before a music stream binds (live
+	// voice arbiter preempt; see capture.go SetMusicBindHook).
+	musicBindHook func(chatID int64)
+	// callStopHook runs when a call record is stopped (live
+	// voice disengages so its session never outlives the call).
+	callStopHook func(chatID int64)
 }
 
 // Assistant is one assistant account in the rotation registry
@@ -844,6 +850,11 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	if oldFeed != nil {
 		oldFeed.Stop()
 	}
+	// Live-voice arbiter preempt: music taking the output
+	// pauses the AI producer before this bind pushes frames,
+	// so the two producers never interleave into the external
+	// source. No-op when no live session is engaged.
+	m.runMusicBindHook(chatID)
 	if engine == nil {
 		return fmt.Errorf("voice: play stream chat %d: %w", chatID, dsp.ErrUnavailable)
 	}
@@ -1065,6 +1076,7 @@ func (m *Manager) Stop(chatID int64) error {
 	call.feed = nil
 	delete(m.calls, chatID)
 	m.mu.Unlock()
+	m.runCallStopHook(chatID)
 	if feed != nil {
 		feed.Stop()
 	}

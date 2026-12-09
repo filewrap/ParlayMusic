@@ -6,8 +6,10 @@
 // it in the same process for voice-chat signaling. Updates from the bot
 // session are translated from TDLib JSON into the dispatcher's existing
 // entry points (handleMessage / handleCallback / handleMyChatMember /
-// handleInlineQuery); assistant-session updates are pumped and dropped
-// (the assistant is not a command surface). There is no Bot API polling
+// handleInlineQuery); assistant-session updates go to
+// Dispatcher::onAssistantUpdate, which acts only on
+// updateGroupCallParticipant (live-voice speaker detection) and
+// drops the rest (the assistant is not a command surface). There is no Bot API polling
 // loop in this file and no Bot API traffic on the update path.
 //
 // Config comes from parlay.toml (file) + environment (see config.hpp);
@@ -734,6 +736,11 @@ int main() {
             if (from == parlay::SessionKind::Bot)
                 dispatchTdUpdate(upd, sessions.bot(), bot_id, dispatcher,
                                  cache);
+            else
+                // Assistant updates: only group-call participant
+                // changes are acted on (live-voice speaker
+                // detection); the rest are dropped inside.
+                dispatcher.onAssistantUpdate(upd);
         }
         // Queued backend events / join requests / sweeper deletes run
         // here, on the main thread (the only thread that may call

@@ -691,6 +691,12 @@ func applyEnv(c *Config) {
 		c.Backend.NavidromePass = strings.TrimSpace(v)
 	}
 	setStr("GEMINI_API_KEY", &c.Backend.GeminiAPIKey)
+	// GOOGLE_API_KEY is the google-genai alias for the same key
+	// (live voice API-key transport reads it too); the canonical
+	// GEMINI_API_KEY wins when both are set.
+	if strings.TrimSpace(c.Backend.GeminiAPIKey) == "" {
+		setStr("GOOGLE_API_KEY", &c.Backend.GeminiAPIKey)
+	}
 	setStr("AUDD_API_TOKEN", &c.Backend.AuddAPIToken)
 	setStr("PARLAY_HTTP_ADDR", &c.Backend.HTTPAddr)
 	setStr("PARLAY_MINIAPP_DIR", &c.Backend.MiniAppDir)

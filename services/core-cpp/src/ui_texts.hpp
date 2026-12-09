@@ -439,6 +439,8 @@ inline const char* kHelpAdmins =
     "• <b>/playmode</b> : control who can use /play cmd.\n"
     "• <b>/cmddelete</b> : toggle automatic deletion of bot commands.\n"
     "• <b>/join</b> : join the assistant to the voice chat.\n"
+    "• <b>/live join|stop|status</b> : Gemini Live AI voice in the VC.\n"
+    "• <b>/tem [1-30]</b> : pick the live-voice template (voice).\n"
     "• <b>/reload</b> : refresh the admin cache.</blockquote>\n"
     "\n"
     "Channel variants (e.g. /cpause, /cskip) act on the linked channel's "
@@ -821,6 +823,12 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"userbot", "/userbot", "admin",
      "Show the assistant (userbot) status for this chat."},
     {"join", "/join", "admin", "Join the voice chat."},
+    {"live", "/live [join|stop|status|persona|transport]", "admin_mode",
+     "Gemini Live AI voice in the voice chat: join/stop, status card, "
+     "voice persona and transport picks. Music pauses while the AI "
+     "speaks and resumes after."},
+    {"tem", "/tem [1-30 | voice name]", "admin_mode",
+     "List or pick one of the 30 live-voice templates (voices)."},
     {"auth", "/auth <user> (or reply)", "admin",
      "Authorize a user to control playback without admin status."},
     {"unauth", "/unauth <user> (or reply)", "admin",

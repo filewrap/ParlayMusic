@@ -464,6 +464,11 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onUserbot(c); });
     add({"join"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onJoin(c); });
+    // Live voice (unification step 3): Gemini Live in the VC.
+    add({"live"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onLive(c); });
+    add({"tem"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onTem(c); });
     // Admin / sudo / broadcast / tools.
     add({"auth", "unauth"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onAuth(c); });
@@ -2671,6 +2676,46 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
                  &err);
         return;
     }
+    if (event == "LiveVoiceState") {
+        // A running live session means the call is joined even
+        // when the music queue drained (QueueEmpty marks it
+        // inactive; the AI keeps the call).
+        const Json* running = data.find("running");
+        if (running && running->asBool()) setCallActive(chat_id, true);
+        // Join/leave already rendered their card from the
+        // command/callback response; only an unrecoverable loss
+        // (state=failed) needs a fresh notice here.
+        const Json* state = data.find("state");
+        if (state && state->asString() == "failed") {
+            const Json* reason = data.find("last_error");
+            std::string err;
+            tg_.sendMessageHtml(
+                chat_id,
+                "<b>Live Voice stopped</b>\n" +
+                    ui_texts::htmlEscape(reason ? reason->asString()
+                                                : "provider session lost"),
+                liveStatusKeyboard(chat_id, false), 0, &err);
+        }
+        return;
+    }
+    if (event == "LiveVoiceParticipant") {
+        const Json* action = data.find("action");
+        const Json* name = data.find("name");
+        std::string err;
+        tg_.sendMessageHtml(
+            chat_id,
+            ui_texts::htmlEscape(name ? name->asString() : "Someone") +
+                (action && action->asString() == "left"
+                     ? " left the voice chat."
+                     : " joined the voice chat."),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    if (event == "LiveVoiceSpeaking") {
+        // In-call speaking notes stay in the call; the group
+        // chat is not spammed per reply turn.
+        return;
+    }
     if (event == "VoiceError") {
         const Json* msg = data.find("message");
         std::string text = msg ? msg->asString() : "voice error";
@@ -3034,6 +3079,9 @@ bool Dispatcher::doJoinVideoChat(int64_t chat_id,
     response_out = Json::objectOf(
         {{"remote_sdp", Json(remote)},
          {"group_call_id", Json(static_cast<int64_t>(gcid))}});
+    // Route assistant participant updates for this call to the
+    // chat (live-voice speaker detection).
+    group_call_chats_[gcid] = chat_id;
     setCallActive(chat_id, true);
     return true;
 }
@@ -7896,7 +7944,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
     static const char* kKnownDomains[] = {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
-        "lossy", "restart", "dlset", "spotify", "play",
+        "lossy", "restart", "dlset", "spotify", "play", "live",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -7924,6 +7972,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "restart") cbRestart(cq, parts);
         else if (domain == "dlset") cbDlset(cq, parts);
         else if (domain == "spotify") cbSpotify(cq, parts);
+        else if (domain == "live") cbLive(cq, parts);
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {
@@ -11167,6 +11216,546 @@ std::string TdLibTelegramSender::getUserMention(int64_t user_id) {
     if (name.empty()) return std::to_string(user_id);
     if (!uname.empty()) return name + " (@" + uname + ")";
     return name;
+}
+
+
+// --- Live voice (unification step 3) ----------------------------------------
+// /live + /tem over the backend livevoice.* actions: Gemini Live
+// in the voice chat, arbiter vs music, 30 voice templates,
+// dual transport (live-token primary, API-key fallback). The
+// status card is rich_ui::liveVoiceStatusCard (LIVE badge only
+// when running); persona/transport picks are settingsCard tables
+// with styled buttons, selected clearly marked. Callback edits
+// use the classic equivalent (no rich-edit sender exists yet);
+// the content and keyboard are identical.
+
+namespace {
+
+std::string liveStr(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v ? v->asString() : "";
+}
+bool liveBool(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v && v->asBool();
+}
+int64_t liveInt(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v ? v->asInt() : 0;
+}
+std::string liveCb(const std::string& verb, int64_t chat_id,
+                   const std::string& arg = "") {
+    std::string out = "pl:live:" + verb + ":" + std::to_string(chat_id);
+    if (!arg.empty()) out += ":" + arg;
+    return out;
+}
+const char* kLiveUsage =
+    "<b>Live Voice</b>\n"
+    "• <code>/live join</code> — start AI voice in the voice chat\n"
+    "• <code>/live stop</code> — stop AI voice (music resumes)\n"
+    "• <code>/live status</code> — state, transport, voice, participants\n"
+    "• <code>/live persona [1-30 | voice name]</code> — pick a voice\n"
+    "• <code>/live persona custom &lt;text&gt;</code> — custom persona\n"
+    "• <code>/live transport [auto|token|apikey]</code> — transport pick\n"
+    "• <code>/tem [1-30]</code> — voice templates";
+
+}  // namespace
+
+IpcResult Dispatcher::liveCall(const std::string& action, int64_t chat_id,
+                               const Json& extra) {
+    Json body = Json::objectOf({{"chat_id", Json(chat_id)}});
+    if (extra.isObject())
+        for (const auto& [k, v] : extra.asObject()) body.set(k, v);
+    return ipc_.post(action, body, 30);
+}
+
+std::string Dispatcher::liveStatusHtml(const Json& data) {
+    bool running = liveBool(data, "running");
+    std::string out = running ? "<b>Live Voice — running</b>\n"
+                              : "<b>Live Voice — idle</b>\n";
+    auto line = [&](const std::string& label, const std::string& value) {
+        if (!value.empty())
+            out += "<b>" + label + ":</b> " + ui_texts::htmlEscape(value) +
+                   "\n";
+    };
+    line("State", liveStr(data, "state"));
+    if (!liveBool(data, "configured"))
+        out += "<b>Configured:</b> no — set GEMINI_LIVE_TOKEN_URL or "
+               "GEMINI_API_KEY on the backend\n";
+    std::string transport = liveStr(data, "transport_configured");
+    std::string active = liveStr(data, "transport_active");
+    line("Transport", active.empty() ? transport
+                                     : transport + " (active: " + active + ")");
+    line("Model", liveStr(data, "model"));
+    std::string voice = liveStr(data, "voice");
+    std::string label = liveStr(data, "template_label");
+    int64_t idx = liveInt(data, "template_index");
+    line("Voice", voice + (label.empty() ? "" : " (" + label + ")") +
+                      (idx > 0 ? " #" + std::to_string(idx) : "") +
+                      (liveBool(data, "persona_custom") ? ", custom persona"
+                                                        : ""));
+    std::string who;
+    if (const Json* parts = data.find("participants"))
+        for (const auto& p : parts->asArray()) {
+            if (!who.empty()) who += ", ";
+            who += p.asString();
+        }
+    line("In call", who.empty() ? "—" : who);
+    line("Speaker", liveStr(data, "speaker"));
+    line("Music", liveStr(data, "music_state"));
+    line("Last error", liveStr(data, "last_error"));
+    if (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
+InlineKeyboard Dispatcher::liveStatusKeyboard(int64_t chat_id, bool running) {
+    InlineKeyboard kb;
+    if (running) {
+        kb.push_back({InlineButton::callback("Stop Live",
+                                             liveCb("stop", chat_id),
+                                             ButtonStyle::Danger),
+                      InlineButton::callback("Refresh",
+                                             liveCb("status", chat_id),
+                                             ButtonStyle::Primary)});
+    } else {
+        kb.push_back({InlineButton::callback("Join Live",
+                                             liveCb("join", chat_id),
+                                             ButtonStyle::Success),
+                      InlineButton::callback("Refresh",
+                                             liveCb("status", chat_id),
+                                             ButtonStyle::Primary)});
+    }
+    kb.push_back({InlineButton::callback("Persona / Voice",
+                                         liveCb("persona", chat_id),
+                                         ButtonStyle::Primary),
+                  InlineButton::callback("Transport",
+                                         liveCb("transport", chat_id),
+                                         ButtonStyle::Default)});
+    return kb;
+}
+
+rich_ui::RichCard Dispatcher::liveStatusCard(int64_t chat_id,
+                                             const Json& data) {
+    std::vector<std::string> participants;
+    if (const Json* parts = data.find("participants"))
+        for (const auto& p : parts->asArray())
+            participants.push_back(p.asString());
+    std::string transport = liveStr(data, "transport_configured");
+    std::string active = liveStr(data, "transport_active");
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Transport",
+         active.empty() ? transport : transport + " (active: " + active + ")"},
+        {"Template",
+         liveStr(data, "template_label") + " #" +
+             std::to_string(liveInt(data, "template_index"))},
+        {"Speaker", liveStr(data, "speaker")},
+        {"Music", liveStr(data, "music_state")},
+        {"Configured", liveBool(data, "configured") ? "yes" : "no"},
+        {"Last error", liveStr(data, "last_error")},
+    };
+    rich_ui::RichCard card = rich_ui::liveVoiceStatusCard(
+        liveBool(data, "running"), participants, liveStr(data, "model"),
+        liveStr(data, "voice"), liveStatusHtml(data), rows);
+    card.keyboard = liveStatusKeyboard(chat_id, liveBool(data, "running"));
+    return card;
+}
+
+rich_ui::RichCard Dispatcher::livePersonaCard(int64_t chat_id,
+                                              const Json& data) {
+    std::string classic = "<b>Live Voice — Persona / Voice</b>\n";
+    classic += "<b>Current:</b> " +
+               ui_texts::htmlEscape(liveStr(data, "voice")) + " (" +
+               ui_texts::htmlEscape(liveStr(data, "template_label")) +
+               ") #" + std::to_string(liveInt(data, "template_index")) +
+               (liveBool(data, "persona_custom") ? ", custom persona" : "") +
+               "\n";
+    if (liveStr(data, "applies") == "next_join")
+        classic += "<i>Applies on the next /live join.</i>\n";
+    InlineKeyboard kb;
+    std::vector<InlineButton> row;
+    if (const Json* templates = data.find("templates")) {
+        for (const auto& t : templates->asArray()) {
+            int64_t idx = liveInt(t, "index");
+            std::string voice = liveStr(t, "voice");
+            bool selected = liveBool(t, "selected");
+            classic += std::to_string(idx) + ". " +
+                       ui_texts::htmlEscape(voice) + " (" +
+                       ui_texts::htmlEscape(liveStr(t, "label")) + ", " +
+                       ui_texts::htmlEscape(liveStr(t, "gender")) + ")" +
+                       (selected ? " ✓" : "") + "\n";
+            row.push_back(InlineButton::callback(
+                (selected ? "✓ " : "") + std::to_string(idx) + " " + voice,
+                liveCb("pick", chat_id, std::to_string(idx)),
+                selected ? ButtonStyle::Success : ButtonStyle::Default));
+            if (row.size() == 3) {
+                kb.push_back(row);
+                row.clear();
+            }
+        }
+    }
+    if (!row.empty()) kb.push_back(row);
+    kb.push_back({InlineButton::callback("Back to Live",
+                                         liveCb("status", chat_id),
+                                         ButtonStyle::Primary)});
+    if (!classic.empty() && classic.back() == '\n') classic.pop_back();
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Current", liveStr(data, "voice") + " (" +
+                        liveStr(data, "template_label") + ") #" +
+                        std::to_string(liveInt(data, "template_index"))},
+        {"Custom persona", liveBool(data, "persona_custom") ? "yes" : "no"},
+        {"Applies", liveStr(data, "applies") == "next_join"
+                        ? "next /live join"
+                        : "now"},
+    };
+    return rich_ui::settingsCard("Live Voice — Persona / Voice", rows,
+                                 "30 Gemini prebuilt voices, one shared "
+                                 "Hindi persona. Tap a voice to pick it.",
+                                 kb, classic);
+}
+
+rich_ui::RichCard Dispatcher::liveTransportCard(int64_t chat_id,
+                                                const Json& data) {
+    std::string pref = liveStr(data, "transport_configured");
+    std::string classic = "<b>Live Voice — Transport</b>\n";
+    classic += "<b>Preference:</b> " + ui_texts::htmlEscape(pref) + "\n";
+    classic += "<b>Active:</b> " +
+               ui_texts::htmlEscape(liveStr(data, "transport_active")) +
+               "\n";
+    classic += "<b>Live-token leg:</b> " +
+               std::string(liveBool(data, "token_configured")
+                               ? "configured"
+                               : "not configured (GEMINI_LIVE_TOKEN_URL)") +
+               "\n";
+    classic += "<b>API-key leg:</b> " +
+               std::string(liveBool(data, "apikey_configured")
+                               ? "configured"
+                               : "not configured (GEMINI_API_KEY)") +
+               "\n";
+    classic += "<b>Model:</b> " + ui_texts::htmlEscape(liveStr(data, "model")) +
+               "\n<i>Applies on the next /live join. A quota failure "
+               "retries the other transport once.</i>";
+    auto pick = [&](const std::string& label, const std::string& value) {
+        bool selected = pref == value;
+        return InlineButton::callback(
+            (selected ? "✓ " : "") + label, liveCb("tset", chat_id, value),
+            selected ? ButtonStyle::Success : ButtonStyle::Default);
+    };
+    InlineKeyboard kb = {
+        {pick("Auto", "auto"), pick("Live token", "token"),
+         pick("API key", "apikey")},
+        {InlineButton::callback("Back to Live", liveCb("status", chat_id),
+                                ButtonStyle::Primary)},
+    };
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Preference", pref},
+        {"Active", liveStr(data, "transport_active")},
+        {"Live-token leg",
+         liveBool(data, "token_configured") ? "configured" : "not configured"},
+        {"API-key leg",
+         liveBool(data, "apikey_configured") ? "configured" : "not configured"},
+        {"Model", liveStr(data, "model")},
+    };
+    return rich_ui::settingsCard(
+        "Live Voice — Transport", rows,
+        "Auto prefers the ephemeral live-token transport and falls "
+        "back to the API key. A quota failure retries the other "
+        "transport once.",
+        kb, classic);
+}
+
+bool Dispatcher::replyLiveStatus(const CommandContext& ctx, int64_t chat_id,
+                                 const IpcResult& r) {
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, liveStatusCard(chat_id, r.data));
+    return true;
+}
+
+bool Dispatcher::replyLivePersona(const CommandContext& ctx, int64_t chat_id) {
+    IpcResult r = liveCall("livevoice.persona", chat_id);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, livePersonaCard(chat_id, r.data));
+    return true;
+}
+
+bool Dispatcher::replyLiveTransport(const CommandContext& ctx,
+                                    int64_t chat_id, const IpcResult& r) {
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, liveTransportCard(chat_id, r.data));
+    return true;
+}
+
+void Dispatcher::onLive(const CommandContext& ctx) {
+    int64_t chat = vcTarget(ctx);
+    std::vector<std::string> words = splitArgs(ctx.args);
+    std::string verb = words.empty() ? "status" : lowerStr(words[0]);
+    if (verb == "status") {
+        replyLiveStatus(ctx, chat, liveCall("livevoice.status", chat));
+        return;
+    }
+    if (verb == "join" || verb == "start" || verb == "on") {
+        if (!canManageVc(ctx)) return;
+        replyLiveStatus(ctx, chat, liveCall("livevoice.join", chat));
+        return;
+    }
+    if (verb == "stop" || verb == "leave" || verb == "off") {
+        if (!canManageVc(ctx)) return;
+        replyLiveStatus(ctx, chat, liveCall("livevoice.leave", chat));
+        return;
+    }
+    if (verb == "persona" || verb == "voice" || verb == "tem") {
+        if (words.size() < 2) {
+            replyLivePersona(ctx, chat);
+            return;
+        }
+        if (!canManageVc(ctx)) return;
+        std::string arg = lowerStr(words[1]);
+        if (arg == "custom" || arg == "clear") {
+            std::string text;
+            if (arg == "custom") {
+                // Everything after "/live persona custom".
+                std::string raw = trim(ctx.args);
+                size_t pos = raw.find(words[1]);
+                text = pos == std::string::npos
+                           ? ""
+                           : trim(raw.substr(pos + words[1].size()));
+                if (text.empty()) {
+                    replyHtml(ctx, "Usage: <code>/live persona custom "
+                                   "&lt;text&gt;</code>");
+                    return;
+                }
+            }
+            IpcResult r = liveCall(
+                "livevoice.persona", chat,
+                Json::objectOf({{"persona", Json(text)}}));
+            if (!r.ok) {
+                replyError(ctx, r);
+                return;
+            }
+            replyRich(ctx, livePersonaCard(chat, r.data));
+            return;
+        }
+        // Number or voice name: resolve a name against the
+        // backend's template list (no second copy of the table).
+        int64_t index = 0;
+        try {
+            size_t used = 0;
+            index = std::stoll(words[1], &used);
+            if (used != words[1].size()) index = 0;
+        } catch (...) {
+            index = 0;
+        }
+        if (index == 0) {
+            IpcResult list = liveCall("livevoice.persona", chat);
+            if (!list.ok) {
+                replyError(ctx, list);
+                return;
+            }
+            if (const Json* templates = list.data.find("templates"))
+                for (const auto& t : templates->asArray())
+                    if (lowerStr(liveStr(t, "voice")) == arg ||
+                        lowerStr(liveStr(t, "label")) == arg) {
+                        index = liveInt(t, "index");
+                        break;
+                    }
+            if (index == 0) {
+                replyHtml(ctx, "Unknown voice <code>" +
+                                   ui_texts::htmlEscape(words[1]) +
+                                   "</code>. Use /tem to see the 30 voices.");
+                return;
+            }
+        }
+        IpcResult r = liveCall(
+            "livevoice.persona", chat,
+            Json::objectOf({{"template_index", Json(index)}}));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        replyRich(ctx, livePersonaCard(chat, r.data));
+        return;
+    }
+    if (verb == "transport") {
+        if (words.size() < 2) {
+            replyLiveTransport(ctx, chat,
+                               liveCall("livevoice.transport", chat));
+            return;
+        }
+        if (!canManageVc(ctx)) return;
+        std::string value = lowerStr(words[1]);
+        if (value == "api-key" || value == "api_key" || value == "key")
+            value = "apikey";
+        if (value != "auto" && value != "token" && value != "apikey") {
+            replyHtml(ctx, "Usage: <code>/live transport "
+                           "[auto|token|apikey]</code>");
+            return;
+        }
+        replyLiveTransport(
+            ctx, chat,
+            liveCall("livevoice.transport", chat,
+                     Json::objectOf({{"transport", Json(value)}})));
+        return;
+    }
+    replyHtml(ctx, kLiveUsage);
+}
+
+void Dispatcher::onTem(const CommandContext& ctx) {
+    // /tem is the Parlay template command: list, or pick by
+    // number/name. Same surface as /live persona.
+    CommandContext sub = ctx;
+    sub.args = "persona" + (trim(ctx.args).empty() ? "" : " " + trim(ctx.args));
+    onLive(sub);
+}
+
+void Dispatcher::cbLive(const TgCallbackQuery& cq,
+                        const std::vector<std::string>& parts) {
+    if (parts.size() < 4) {
+        answerCb(cq, "🖐️", false);
+        return;
+    }
+    const std::string& verb = parts[2];
+    int64_t chat = 0;
+    try {
+        chat = std::stoll(parts[3]);
+    } catch (...) {
+        answerCb(cq, "🖐️", false);
+        return;
+    }
+    bool mutation = verb == "join" || verb == "stop" || verb == "pick" ||
+                    verb == "tset";
+    if (mutation && !callbackCanControl(chat, cq.from.id)) {
+        answerCb(cq, "You aren't allowed to control live voice here.", true);
+        return;
+    }
+    auto render = [&](const rich_ui::RichCard& card, const std::string& toast) {
+        if (!editCbCard(cq, card.classic_html, card.keyboard)) {
+            std::string err;
+            tg_.sendMessageHtml(chat, card.classic_html, card.keyboard, 0,
+                                &err);
+        }
+        if (!toast.empty()) answerCb(cq, toast);
+    };
+    if (verb == "join" || verb == "stop" || verb == "status") {
+        std::string action = verb == "join"    ? "livevoice.join"
+                             : verb == "stop"  ? "livevoice.leave"
+                                               : "livevoice.status";
+        IpcResult r = liveCall(action, chat);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(liveStatusCard(chat, r.data),
+               verb == "join"    ? "Live voice joining"
+               : verb == "stop"  ? "Live voice stopped"
+                                 : "");
+        return;
+    }
+    if (verb == "persona" || verb == "pick") {
+        Json extra;
+        if (verb == "pick") {
+            if (parts.size() < 5) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            int64_t index = 0;
+            try {
+                index = std::stoll(parts[4]);
+            } catch (...) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            extra = Json::objectOf({{"template_index", Json(index)}});
+        }
+        IpcResult r = liveCall("livevoice.persona", chat, extra);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(livePersonaCard(chat, r.data),
+               verb == "pick"
+                   ? (liveStr(r.data, "applies") == "next_join"
+                          ? "Voice picked — applies on next /live join"
+                          : "Voice picked")
+                   : "");
+        return;
+    }
+    if (verb == "transport" || verb == "tset") {
+        Json extra;
+        if (verb == "tset") {
+            if (parts.size() < 5) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            extra = Json::objectOf({{"transport", Json(parts[4])}});
+        }
+        IpcResult r = liveCall("livevoice.transport", chat, extra);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(liveTransportCard(chat, r.data),
+               verb == "tset" ? "Transport picked — applies on next join"
+                              : "");
+        return;
+    }
+    answerCb(cq, "🖐️", false);
+}
+
+void Dispatcher::onAssistantUpdate(const Json& upd) {
+    const Json* type = upd.find("@type");
+    if (!type || type->asString() != "updateGroupCallParticipant") return;
+    const Json* gcid = upd.find("group_call_id");
+    const Json* participant = upd.find("participant");
+    if (!gcid || !participant) return;
+    auto chat_it = group_call_chats_.find(
+        static_cast<int32_t>(gcid->asInt()));
+    if (chat_it == group_call_chats_.end()) return;
+    int64_t chat = chat_it->second;
+    if (liveBool(*participant, "is_current_user")) return;
+    int64_t user_id = 0;
+    if (const Json* sender = participant->find("participant_id")) {
+        if (const Json* uid = sender->find("user_id"))
+            user_id = uid->asInt();
+        else if (const Json* cid = sender->find("chat_id"))
+            user_id = cid->asInt();
+    }
+    if (user_id == 0) return;
+    // TDLib: empty order = the participant left the call.
+    std::string action =
+        liveStr(*participant, "order").empty() ? "left" : "joined";
+    std::string name;
+    auto name_it = live_user_names_.find(user_id);
+    if (name_it != live_user_names_.end()) {
+        name = name_it->second;
+    } else if (user_id > 0) {
+        name = tg_.getUserMention(user_id);
+        // Strip a trailing " (@username)": the model context and
+        // roster want the plain display name.
+        size_t paren = name.rfind(" (@");
+        if (paren != std::string::npos && !name.empty() &&
+            name.back() == ')')
+            name = name.substr(0, paren);
+        live_user_names_[user_id] = name;
+    }
+    Json body = Json::objectOf({
+        {"user_id", Json(user_id)},
+        {"name", Json(name)},
+        {"audio_source_id", Json(liveInt(*participant, "audio_source_id"))},
+        {"action", Json(action)},
+        {"is_speaking", Json(liveBool(*participant, "is_speaking"))},
+    });
+    IpcResult r = liveCall("livevoice.participant", chat, body);
+    if (!r.ok)
+        std::cerr << "[live] participant feed chat " << chat
+                  << " failed: " << r.error_message << "\n";
 }
 
 }  // namespace parlay

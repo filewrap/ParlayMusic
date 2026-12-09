@@ -368,6 +368,14 @@ IpcClient::IpcClient(const Config& cfg, std::string socket_path)
     };
     for (const char* a : kGetStyle) deadlines_[a] = 10000;
     deadlines_["ping"] = 5000;
+    // Live voice (step 3): join may wait on VC join + provider
+    // open; reads/picks are quick.
+    deadlines_["livevoice.join"] = 60000;
+    deadlines_["livevoice.leave"] = 30000;
+    deadlines_["livevoice.status"] = 10000;
+    deadlines_["livevoice.persona"] = 10000;
+    deadlines_["livevoice.transport"] = 10000;
+    deadlines_["livevoice.participant"] = 10000;
 }
 
 IpcClient::~IpcClient() {

@@ -465,6 +465,13 @@ public:
     // this once per loop iteration; tests call it directly after
     // enqueueing.
     void processPendingWork();
+    // Assistant-session TDLib update (main thread). Only
+    // updateGroupCallParticipant is acted on: it feeds the
+    // backend's live-voice speaker detection
+    // (livevoice.participant) with the participant's SSRC,
+    // speaking flag and join/leave transition. Everything else
+    // is dropped — the assistant is not a command surface.
+    void onAssistantUpdate(const Json& upd);
 
     // Background loop: clean-mode sweeper only (the 5-second
     // loop/autoplay watcher and the core-follow pass are deleted —
@@ -945,6 +952,9 @@ private:
                  const std::vector<std::string>& parts);
     void cbSpotify(const TgCallbackQuery& cq,
                   const std::vector<std::string>& parts);
+    // Live-voice buttons (step 3): pl:live:<verb>:<chat>[:<arg>].
+    void cbLive(const TgCallbackQuery& cq,
+                const std::vector<std::string>& parts);
     // Run one player action for a chat (shared by /commands and
     // callbacks): pause/resume/replay/skip/stop/mute/unmute/seek±15/
     // autoplay/shuffle/refresh/voldec/volinc. Returns false + error
@@ -1031,6 +1041,31 @@ private:
     void onBass(const CommandContext& ctx);
     void onMute(const CommandContext& ctx);
     void onJoin(const CommandContext& ctx);
+    // Live voice (unification step 3): /live join|stop|status|
+    // persona|voice|transport and /tem [1-30] over the backend
+    // livevoice.* actions. Status is open to everyone; state
+    // changes go through canManageVc like /join and /mute.
+    void onLive(const CommandContext& ctx);
+    void onTem(const CommandContext& ctx);
+    // One livevoice.* IPC call for a chat (extra fields merged
+    // into the {chat_id} body).
+    IpcResult liveCall(const std::string& action, int64_t chat_id,
+                       const Json& extra = Json());
+    // Rich status card + classic equivalent + styled keyboard
+    // from a livevoice status object.
+    rich_ui::RichCard liveStatusCard(int64_t chat_id, const Json& data);
+    std::string liveStatusHtml(const Json& data);
+    InlineKeyboard liveStatusKeyboard(int64_t chat_id, bool running);
+    // Persona pick card (30 templates) / transport pick card.
+    rich_ui::RichCard livePersonaCard(int64_t chat_id, const Json& data);
+    rich_ui::RichCard liveTransportCard(int64_t chat_id, const Json& data);
+    // Render a status/persona/transport card as a fresh reply;
+    // false (error already replied) on backend failure.
+    bool replyLiveStatus(const CommandContext& ctx, int64_t chat_id,
+                         const IpcResult& r);
+    bool replyLivePersona(const CommandContext& ctx, int64_t chat_id);
+    bool replyLiveTransport(const CommandContext& ctx, int64_t chat_id,
+                            const IpcResult& r);
     // Play a replied-to (or captioned) Telegram file: download via
     // TDLib, then hand it to the backend with vc.play_file (§3.3).
     // The backend owns playback; the core never claims a play it
@@ -1266,6 +1301,15 @@ private:
     std::mutex joins_mu_;
     std::vector<PendingJoin> pending_joins_;
 
+    // group_call_id -> chat_id, recorded at joinVideoChat time
+    // so assistant updateGroupCallParticipant updates can be
+    // routed to the chat they belong to (live-voice speaker
+    // detection). Main thread only.
+    std::map<int32_t, int64_t> group_call_chats_;
+    // user_id -> display name cache for participant feed
+    // (getUserMention is a TDLib round-trip; speaking toggles
+    // must not pay it every time).
+    std::map<int64_t, std::string> live_user_names_;
     std::atomic<bool> bg_stop_{false};
     std::thread bg_thread_;
 };
