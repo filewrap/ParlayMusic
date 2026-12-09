@@ -945,6 +945,9 @@ private:
                  const std::vector<std::string>& parts);
     void cbSpotify(const TgCallbackQuery& cq,
                   const std::vector<std::string>& parts);
+    void cbMl(const TgCallbackQuery& cq,
+              const std::vector<std::string>& parts);
+    bool mlTargetTrack(const CommandContext& ctx, std::string& track_id);
     // Run one player action for a chat (shared by /commands and
     // callbacks): pause/resume/replay/skip/stop/mute/unmute/seek±15/
     // autoplay/shuffle/refresh/voldec/volinc. Returns false + error
@@ -1124,6 +1127,19 @@ private:
     void onChannelplay(const CommandContext& ctx);
     void onUserbot(const CommandContext& ctx);
     void onDownloadSettings(const CommandContext& ctx);
+    // Handlers: ML companion (step 6, ml.* via backend broker).
+    void onMood(const CommandContext& ctx);
+    void onNever(const CommandContext& ctx);
+    void onAnchor(const CommandContext& ctx);
+    void onAdventurous(const CommandContext& ctx);
+    void onWhy(const CommandContext& ctx);
+    void onDigest(const CommandContext& ctx);
+    void onJournal(const CommandContext& ctx);
+    void onFeelLike(const CommandContext& ctx);
+    void onListenTo(const CommandContext& ctx);
+    void sendMlRecs(int64_t chat_id, int64_t reply_to,
+                    const std::string& heading, const Json& data);
+    void onMlEvent(const std::string& event, const Json& data);
     // Handlers: named playlists (Parvati/TgMusicBot model, §17).
     void onCreatePlaylist(const CommandContext& ctx);
     void onDeletePlaylist(const CommandContext& ctx);
