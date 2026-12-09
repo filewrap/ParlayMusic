@@ -242,6 +242,16 @@ target_include_directories(ui_test PRIVATE src)
 target_compile_options(ui_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME ui_test COMMAND ui_test)
 
+# Rich tabak JSON tests: pure builders, no libtdjson needed.
+add_executable(rich_test
+    tests/rich_test.cpp
+    src/scram.cpp
+    src/json.cpp
+)
+target_include_directories(rich_test PRIVATE src)
+target_compile_options(rich_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME rich_test COMMAND rich_test)
+
 add_executable(scram_test
     tests/scram_test.cpp
     src/scram.cpp

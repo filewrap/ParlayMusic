@@ -629,7 +629,13 @@ int main() {
     // holds references to both (bot for sends, assistant for joins);
     // they authorize below, after the dispatcher exists.
     parlay::TdLibDualSession sessions;
-    parlay::TdLibTelegramSender tg(sessions.bot(), cfg.data_dir);
+    // Bot session sender: richMessageSourceHtml is bots-only, so
+    // this sender may use Html + Blocks. The assistant session
+    // never sends messages (VC signalling only); any future
+    // assistant sender must pass sender_is_bot=false, which gates
+    // it to richMessageSourceBlocks + classic fallback.
+    parlay::TdLibTelegramSender tg(sessions.bot(), cfg.data_dir,
+                                   /*sender_is_bot=*/true);
     parlay::RateLimiter limiter(cfg.rate_limit);
     parlay::Dispatcher dispatcher(cfg, tg, ipc, store,
                                   sessions.assistant(), limiter, "");

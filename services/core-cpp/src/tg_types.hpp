@@ -57,10 +57,35 @@ struct TgMessage {
     std::string reply_media_title;  // audio title / file name, when present
 };
 
+// TDLib buttonStyle{Default,Primary,Danger,Success,Link} (DESIGN-UNIFY
+// §4 step 1). Semantic mapping, applied to EVERY keyboard the bot emits
+// (tdButton / rich inlineButtonJson always emit a style — no plain
+// buttons): Primary = main action (play/pause/resume/pick),
+// Success = confirm/join/enable, Danger = stop/leave/delete/cancel,
+// Link = URL/share/copy, Default = everything else.
+enum class ButtonStyle { Default, Primary, Danger, Success, Link };
+
+inline const char* buttonStyleName(ButtonStyle s) {
+    switch (s) {
+        case ButtonStyle::Primary: return "buttonStylePrimary";
+        case ButtonStyle::Danger: return "buttonStyleDanger";
+        case ButtonStyle::Success: return "buttonStyleSuccess";
+        case ButtonStyle::Link: return "buttonStyleLink";
+        case ButtonStyle::Default: return "buttonStyleDefault";
+    }
+    return "buttonStyleDefault";
+}
+
 // One inline-keyboard button. Exactly one of callback_data / url /
 // switch_inline_query / copy_text is set; the others stay empty.
 // copy_text is a client-side copy button (NoxBeats Button.copy_text):
 // tapping it copies the text, it produces no callback query.
+// style/icon: style defaults to Default, which the emitter resolves
+// through semanticButtonStyle() below so legacy call sites still get
+// the semantic colour; an explicit non-Default style always wins.
+// icon_custom_emoji_id is the TDLib inlineKeyboardButton icon (0 =
+// none; no production button sets one yet — no custom-emoji ids are
+// configured, and inventing ids would render broken icons).
 struct InlineButton {
     std::string text;
     std::string callback_data;       // callback_data=...
@@ -69,42 +94,117 @@ struct InlineButton {
     std::string copy_text;           // copy_text=... (client-side copy)
     bool switch_current_chat = false;  // ..._current_chat variant
     bool has_switch = false;           // switch_inline_query is set
+    ButtonStyle style = ButtonStyle::Default;
+    int64_t icon_custom_emoji_id = 0;
 
+    InlineButton styled(ButtonStyle s, int64_t icon = 0) const {
+        InlineButton b = *this;
+        b.style = s;
+        if (icon != 0) b.icon_custom_emoji_id = icon;
+        return b;
+    }
     static InlineButton callback(const std::string& text,
-                                 const std::string& data) {
+                                 const std::string& data,
+                                 ButtonStyle style = ButtonStyle::Default) {
         InlineButton b;
         b.text = text;
         b.callback_data = data;
+        b.style = style;
         return b;
     }
-    static InlineButton link(const std::string& text, const std::string& u) {
+    static InlineButton link(const std::string& text, const std::string& u,
+                             ButtonStyle style = ButtonStyle::Link) {
         InlineButton b;
         b.text = text;
         b.url = u;
+        b.style = style;
         return b;
     }
     // Copy button: tapping it copies `copy` to the clipboard; no
     // callback query is produced, so no handler is needed for it.
     static InlineButton copy(const std::string& text,
-                             const std::string& copy) {
+                             const std::string& copy,
+                             ButtonStyle style = ButtonStyle::Link) {
         InlineButton b;
         b.text = text;
         b.copy_text = copy;
+        b.style = style;
         return b;
     }
     // switch_inline_query button; current_chat=true -> the
     // switch_inline_query_current_chat variant (stays in this chat).
     static InlineButton switchInline(const std::string& text,
                                      const std::string& query,
-                                     bool current_chat) {
+                                     bool current_chat,
+                                     ButtonStyle style = ButtonStyle::Default) {
         InlineButton b;
         b.text = text;
         b.switch_inline_query = query;
         b.switch_current_chat = current_chat;
         b.has_switch = true;
+        b.style = style;
         return b;
     }
 };
+
+// Semantic style for a button whose builder left style=Default.
+// Pure and total: every button the bot emits resolves to a style.
+// Matching is on whole callback segments / label words so e.g.
+// "pl:queue:del:..." is Danger but "pl:dl:go:..." is Success and a
+// track title containing "Stop" in a delete row stays Danger via its
+// callback, never via its label alone when a callback exists.
+inline ButtonStyle semanticButtonStyle(const InlineButton& b) {
+    if (b.style != ButtonStyle::Default) return b.style;
+    if (!b.url.empty() || !b.copy_text.empty()) return ButtonStyle::Link;
+    auto lower = [](std::string v) {
+        for (char& c : v)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return v;
+    };
+    auto hasSegment = [](const std::string& hay, const char* seg) {
+        std::string needle = std::string(":") + seg + ":";
+        return hay.find(needle) != std::string::npos ||
+               hay.rfind(std::string(":") + seg) ==
+                   hay.size() - std::string(seg).size() - 1;
+    };
+    std::string cb = lower(b.callback_data);
+    std::string label = lower(b.text);
+    if (!cb.empty()) {
+        for (const char* v : {"stop", "leave", "delete", "del", "remove",
+                              "cancel", "ban", "kick", "destroy", "clear",
+                              "dislike", "unmute-off"})
+            if (hasSegment(cb, v)) return ButtonStyle::Danger;
+        // Confirm-style verdicts: pl:del:yes / pl:lossy:yes delete.
+        if ((cb.rfind("pl:del:", 0) == 0 || cb.rfind("pl:lossy:", 0) == 0) &&
+            hasSegment(cb, "yes"))
+            return ButtonStyle::Danger;
+        for (const char* v : {"join", "confirm", "yes", "go", "retry",
+                              "enable", "add", "save", "like", "vote"})
+            if (hasSegment(cb, v)) return ButtonStyle::Success;
+        for (const char* v : {"play", "pause", "resume", "force", "start",
+                              "replay", "restart"})
+            if (hasSegment(cb, v)) return ButtonStyle::Primary;
+        // Search picks (pl:search:<n>:...) are the main action.
+        if (cb.rfind("pl:search:", 0) == 0 &&
+            cb.find(":page:") == std::string::npos)
+            return ButtonStyle::Primary;
+        if (cb == "pl:help:main" || cb == "pl:start")
+            return ButtonStyle::Primary;
+    }
+    // Label fallback (switch-inline buttons, no-callback buttons).
+    auto labelHas = [&label](const char* w) {
+        return label.find(w) != std::string::npos;
+    };
+    if (labelHas("share") || labelHas("copy")) return ButtonStyle::Link;
+    if (labelHas("stop") || labelHas("leave") || labelHas("delete") ||
+        labelHas("cancel") || labelHas("turn off"))
+        return ButtonStyle::Danger;
+    if (labelHas("join") || labelHas("turn on") || labelHas("confirm"))
+        return ButtonStyle::Success;
+    if (labelHas("play") || labelHas("pause") || labelHas("resume"))
+        return ButtonStyle::Primary;
+    return ButtonStyle::Default;
+}
 
 using InlineKeyboard = std::vector<std::vector<InlineButton>>;
 

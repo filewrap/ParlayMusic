@@ -1,0 +1,503 @@
+// rich_ui.hpp — production Rich Message cards (DESIGN-UNIFY §4).
+//
+// This is where the rich engine's previously-unused surface
+// (tables, details/collapsibles, styled button rows, media blocks,
+// badges) is wired into production UI:
+//   tables      — queue, search results, charts/stats, settings,
+//                 now-playing facts, room members, live-voice state
+//   details     — lyrics, help sections, settings notes
+//   button rows — room join/leave, recommendation play/queue
+//   media       — now-playing / recommendation photo blocks
+//   badges      — LIVE / QUEUED / ML PICK / ROOM (rich::rtBadge;
+//                 no schema badge type exists, none is invented)
+//
+// Every builder returns a RichCard: the blocks-source RichMessage
+// (valid for bot AND assistant senders), the classic HTML equivalent
+// for the rich->classic fallback, and the reply-markup keyboard
+// (styled via semanticButtonStyle at emission). Pure JSON building:
+// no TDLib, no network — tests/rich_test.cpp pins the JSON per
+// message type without libtdjson.
+//
+// Room / recommendation / live-voice cards are built here ahead of
+// their surfaces (unification steps 3/4/6 land those); the builders
+// and their JSON are pinned now so those steps are born rich.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "rich_message.hpp"
+#include "ui_texts.hpp"
+
+namespace parlay::rich_ui {
+
+struct RichCard {
+    rich::RichMessage message = rich::RichMessage::fromBlocks();
+    std::string classic_html;  // fallback equivalent (classic HTML)
+    InlineKeyboard keyboard;   // reply markup (may be empty)
+    bool ok = false;           // false: builder failed, use classic
+    std::string error;
+};
+
+using rich::RichMessage;
+
+namespace detail {
+
+inline RichMessage::TableCell cell(const std::string& text,
+                                   bool header = false) {
+    RichMessage::TableCell c;
+    c.text = rich::rtPlain(text);
+    c.is_header = header;
+    return c;
+}
+inline RichMessage::TableCell cellRt(Json text, bool header = false) {
+    RichMessage::TableCell c;
+    c.text = std::move(text);
+    c.is_header = header;
+    return c;
+}
+// ui_texts CardTrack fields are HTML-escaped; blocks take raw text.
+inline std::string raw(const std::string& escaped) {
+    return rich::htmlUnescape(escaped);
+}
+inline Json trackRt(const ui_texts::CardTrack& t) {
+    Json title = rich::rtPlain(raw(t.title));
+    if (!t.url.empty()) title = rich::rtUrl(title, t.url);
+    return title;
+}
+inline Json paraBlock(const Json& text) {
+    return Json::objectOf({
+        {"@type", Json("inputPageBlockParagraph")},
+        {"text", text},
+    });
+}
+inline bool addTable(RichCard& card, const std::string& caption,
+                     std::vector<std::vector<RichMessage::TableCell>> rows,
+                     bool striped = true) {
+    return card.message.table(
+        caption.empty() ? Json() : rich::rtPlain(caption), rows, true,
+        striped, true, &card.error);
+}
+inline bool addDetails(RichCard& card, const std::string& header,
+                       const std::vector<std::string>& paragraphs,
+                       bool open = false) {
+    std::vector<Json> blocks;
+    for (const auto& p : paragraphs)
+        if (!p.empty()) blocks.push_back(paraBlock(rich::rtPlain(p)));
+    if (blocks.empty()) blocks.push_back(paraBlock(rich::rtPlain("")));
+    return card.message.details(rich::rtBold(rich::rtPlain(header)),
+                                blocks, open, &card.error);
+}
+
+}  // namespace detail
+
+// --- Now playing ---------------------------------------------------------
+// Photo block (when a usable local/remote thumb exists) + LIVE badge
+// + facts table. Controls stay on the styled reply-markup keyboard
+// (playerKeyboard) so callback routing/edit-in-place is unchanged.
+inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
+                               const std::string& state_line,
+                               const std::string& thumb,
+                               bool paused, InlineKeyboard kb,
+                               const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = true;
+    if (!thumb.empty() && rich::isUsableInputFile(thumb))
+        built = card.message.photoBlock(thumb, rich::rtPlain(""), Json(),
+                                        false, &card.error);
+    if (built && !state_line.empty())
+        built = card.message.paragraph(
+            rich::rtPlain(rich::stripRichHtml(state_line)), &card.error);
+    if (built)
+        built = card.message.heading(
+            2,
+            paused ? rich::rtPlain("Now Playing — Paused")
+                   : rich::rtTexts({rich::rtPlain("Now Playing "),
+                                    rich::rtBadge(rich::kBadgeLive)}),
+            &card.error);
+    if (built)
+        built = detail::addTable(
+            card, "",
+            {{detail::cell("Track", true),
+              detail::cellRt(detail::trackRt(track))},
+             {detail::cell("Duration", true),
+              detail::cell(track.duration)},
+             {detail::cell("Requested by", true),
+              detail::cell(detail::raw(track.requester))}},
+            false);
+    card.ok = built;
+    return card;
+}
+
+// --- Queue ---------------------------------------------------------------
+// LIVE now-playing line + QUEUED badge + up-next table. Delete
+// buttons stay on the styled reply-markup keyboard (queueKeyboard).
+inline RichCard queueCard(const ui_texts::CardTrack& now,
+                          const std::vector<ui_texts::CardTrack>& up_next,
+                          std::size_t total_up_next, InlineKeyboard kb,
+                          const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = card.message.heading(
+        2,
+        rich::rtTexts({rich::rtPlain("Current Queue "),
+                       rich::rtBadge(rich::kBadgeQueued)}),
+        &card.error);
+    if (built)
+        built = card.message.paragraph(
+            rich::rtTexts({rich::rtBadge(rich::kBadgeLive),
+                           rich::rtPlain(" "),
+                           detail::trackRt(now),
+                           rich::rtPlain(" — " + now.duration + " — " +
+                                         detail::raw(now.requester))}),
+            &card.error);
+    if (built && up_next.empty())
+        built = card.message.paragraph(
+            rich::rtItalic(rich::rtPlain("No more songs in queue.")),
+            &card.error);
+    if (built && !up_next.empty()) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("#", true),
+                        detail::cell("Track", true),
+                        detail::cell("Duration", true),
+                        detail::cell("By", true)});
+        int i = 0;
+        for (const auto& t : up_next) {
+            rows.push_back({detail::cell(std::to_string(++i)),
+                            detail::cellRt(detail::trackRt(t)),
+                            detail::cell(t.duration),
+                            detail::cell(detail::raw(t.requester))});
+        }
+        built = detail::addTable(
+            card,
+            "Up Next • " + std::to_string(total_up_next) + " tracks",
+            std::move(rows));
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Search results --------------------------------------------------------
+struct SearchRow {
+    int n = 0;
+    std::string title;     // raw
+    std::string url;
+    std::string artists;   // raw
+    std::string duration;  // "" = unknown
+    bool is_live = false;
+};
+inline RichCard searchCard(const std::string& query,
+                           const std::vector<SearchRow>& rows, int page,
+                           int total_pages, InlineKeyboard kb,
+                           const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = card.message.heading(
+        2, rich::rtPlain("Search Results for " + query), &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> table;
+        table.push_back({detail::cell("#", true),
+                         detail::cell("Track", true),
+                         detail::cell("By", true),
+                         detail::cell("Duration", true)});
+        for (const auto& r : rows) {
+            Json title = rich::rtPlain(r.title);
+            if (!r.url.empty()) title = rich::rtUrl(title, r.url);
+            Json title_cell = r.is_live
+                                  ? rich::rtTexts(
+                                        {title, rich::rtPlain(" "),
+                                         rich::rtBadge(rich::kBadgeLive)})
+                                  : title;
+            table.push_back(
+                {detail::cell(std::to_string(r.n)),
+                 detail::cellRt(std::move(title_cell)),
+                 detail::cell(r.artists),
+                 detail::cell(r.is_live ? "Live"
+                                        : (r.duration.empty()
+                                               ? "N/A"
+                                               : r.duration))});
+        }
+        built = detail::addTable(card, "", std::move(table));
+    }
+    if (built)
+        built = card.message.footer(
+            rich::rtItalic(rich::rtPlain(
+                "Tap a number below to stream it." +
+                (total_pages > 1
+                     ? " Page " + std::to_string(page) + " of " +
+                           std::to_string(total_pages) + "."
+                     : ""))),
+            &card.error);
+    card.ok = built;
+    return card;
+}
+
+// --- Help ------------------------------------------------------------------
+// Heading + intro + one collapsible details section per topic group.
+inline RichCard helpCard(
+    const std::string& title, const std::string& intro,
+    const std::vector<std::pair<std::string, std::string>>& sections,
+    InlineKeyboard kb, const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = card.message.heading(1, rich::rtPlain(title), &card.error);
+    if (built && !intro.empty())
+        built = card.message.paragraph(rich::rtPlain(intro), &card.error);
+    for (const auto& [header, body] : sections) {
+        if (!built) break;
+        built = detail::addDetails(card, header, {body});
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Settings --------------------------------------------------------------
+// Facts table + collapsible note; toggles stay on the styled
+// reply-markup keyboard (settingsKeyboard).
+inline RichCard settingsCard(
+    const std::string& title,
+    const std::vector<std::pair<std::string, std::string>>& rows,
+    const std::string& note, InlineKeyboard kb,
+    const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = card.message.heading(2, rich::rtPlain(title), &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> table;
+        for (const auto& [k, v] : rows)
+            table.push_back({detail::cell(k, true), detail::cell(v)});
+        if (!table.empty())
+            built = detail::addTable(card, "", std::move(table), false);
+    }
+    if (built && !note.empty())
+        built = detail::addDetails(card, "About these settings", {note});
+    card.ok = built;
+    return card;
+}
+
+// --- Lyrics ------------------------------------------------------------------
+// Heading + collapsible details holding the lyric (one paragraph per
+// blank-line-separated stanza; single newlines preserved).
+inline RichCard lyricsCard(const std::string& title,
+                           const std::string& lyrics,
+                           const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2, rich::rtPlain(title + " #lyrics"), &card.error);
+    if (built) {
+        std::vector<std::string> stanzas;
+        std::string cur;
+        std::size_t i = 0;
+        while (i <= lyrics.size()) {
+            std::size_t nl = lyrics.find('\n', i);
+            std::string line = lyrics.substr(
+                i, nl == std::string::npos ? std::string::npos : nl - i);
+            if (line.empty()) {
+                if (!cur.empty()) {
+                    stanzas.push_back(cur);
+                    cur.clear();
+                }
+            } else {
+                if (!cur.empty()) cur += "\n";
+                cur += line;
+            }
+            if (nl == std::string::npos) break;
+            i = nl + 1;
+        }
+        if (!cur.empty()) stanzas.push_back(cur);
+        if (stanzas.empty()) stanzas.push_back(lyrics);
+        built = detail::addDetails(card, "Lyrics", stanzas, true);
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Charts / stats ----------------------------------------------------------
+// Generic ranked table (charts, /stats sections).
+inline RichCard chartCard(
+    const std::string& title,
+    const std::vector<std::pair<std::string, std::string>>& rows,
+    const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(2, rich::rtPlain(title), &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> table;
+        int i = 0;
+        for (const auto& [name, value] : rows)
+            table.push_back({detail::cell(std::to_string(++i)),
+                             detail::cell(name), detail::cell(value)});
+        if (!table.empty())
+            built = detail::addTable(card, "", std::move(table));
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Room card (step 4 surface; builder pinned now) -------------------------
+inline RichCard roomCard(const std::string& room_name,
+                         const std::vector<std::string>& members,
+                         const std::string& now_playing,
+                         const std::string& join_callback,
+                         const std::string& leave_callback,
+                         const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2,
+        rich::rtTexts({rich::rtPlain(room_name + " "),
+                       rich::rtBadge(rich::kBadgeRoom)}),
+        &card.error);
+    if (built && !now_playing.empty())
+        built = card.message.paragraph(
+            rich::rtTexts({rich::rtBadge(rich::kBadgeLive),
+                           rich::rtPlain(" " + now_playing)}),
+            &card.error);
+    if (built && !members.empty()) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("Listening now", true)});
+        for (const auto& m : members)
+            rows.push_back({detail::cell(m)});
+        built = detail::addTable(card, "", std::move(rows), false);
+    }
+    if (built && (!join_callback.empty() || !leave_callback.empty())) {
+        std::vector<rich::RichButton> row;
+        if (!join_callback.empty())
+            row.push_back(rich::RichButton::callback(
+                "Join room", join_callback, ButtonStyle::Success));
+        if (!leave_callback.empty())
+            row.push_back(rich::RichButton::callback(
+                "Leave room", leave_callback, ButtonStyle::Danger));
+        built = card.message.buttonRow(row, "", &card.error);
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Recommendation (steps 5/6 surface; builder pinned now) -----------------
+inline RichCard recommendationCard(const std::string& title,
+                                   const std::string& artist,
+                                   const std::string& reason,
+                                   const std::string& thumb,
+                                   const std::string& play_callback,
+                                   const std::string& queue_callback,
+                                   const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = true;
+    if (!thumb.empty() && rich::isUsableInputFile(thumb))
+        built = card.message.photoBlock(thumb, rich::rtPlain(""), Json(),
+                                        false, &card.error);
+    if (built)
+        built = card.message.heading(
+            2,
+            rich::rtTexts({rich::rtBadge(rich::kBadgeMlPick),
+                           rich::rtPlain(" " + title)}),
+            &card.error);
+    if (built && !artist.empty())
+        built = card.message.paragraph(rich::rtPlain(artist), &card.error);
+    if (built && !reason.empty())
+        built = detail::addDetails(card, "Why this pick", {reason});
+    if (built && (!play_callback.empty() || !queue_callback.empty())) {
+        std::vector<rich::RichButton> row;
+        if (!play_callback.empty())
+            row.push_back(rich::RichButton::callback(
+                "Play", play_callback, ButtonStyle::Primary));
+        if (!queue_callback.empty())
+            row.push_back(rich::RichButton::callback(
+                "Add to queue", queue_callback, ButtonStyle::Success));
+        built = card.message.buttonRow(row, "", &card.error);
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- Live-voice status (step 3 surface; builder pinned now) -----------------
+// State badge only where one-two words do the job (LIVE when running);
+// participants/model/voice stay plain table rows.
+inline RichCard liveVoiceStatusCard(
+    bool running, const std::vector<std::string>& participants,
+    const std::string& model, const std::string& voice,
+    const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2,
+        running ? rich::rtTexts({rich::rtPlain("Live Voice "),
+                                 rich::rtBadge(rich::kBadgeLive)})
+                : rich::rtPlain("Live Voice"),
+        &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("State", true),
+                        detail::cell(running ? "running" : "idle")});
+        std::string who;
+        for (const auto& p : participants) {
+            if (!who.empty()) who += ", ";
+            who += p;
+        }
+        rows.push_back({detail::cell("In call", true),
+                        detail::cell(who.empty() ? "—" : who)});
+        if (!model.empty())
+            rows.push_back({detail::cell("Model", true),
+                            detail::cell(model)});
+        if (!voice.empty())
+            rows.push_back({detail::cell("Voice", true),
+                            detail::cell(voice)});
+        built = detail::addTable(card, "", std::move(rows), false);
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- HTML + declared media (addMedia) -------------------------------------
+// Rich HTML source with one declared photo, referenced as
+// tg://photo?id=cover. FLAG: that reference convention is the
+// documented server-side one but unverified from this tree (see
+// rich_message.hpp header); the classic fallback carries the same
+// text + keyboard, so a wrong convention degrades to a text card,
+// never a lost message. Bot sender only (Html source).
+inline RichCard htmlPhotoCard(const std::string& html,
+                              const std::string& photo,
+                              InlineKeyboard kb,
+                              const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    card.message = rich::RichMessage::fromHtml(
+        "<img src=\"tg://photo?id=cover\">\n" + html);
+    std::string err;
+    Json content = rich::mediaPhotoContent(photo, false, &err);
+    card.ok = !content.isNull() &&
+              card.message.addMedia("cover", content, &err);
+    card.error = err;
+    return card;
+}
+
+// --- Errors -------------------------------------------------------------------
+// Plain reason + collapsible detail; never raw provider JSON.
+inline RichCard errorCard(const std::string& title,
+                          const std::string& reason,
+                          const std::string& detail_text,
+                          const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(2, rich::rtPlain(title), &card.error);
+    if (built && !reason.empty())
+        built = card.message.paragraph(rich::rtPlain(reason), &card.error);
+    if (built && !detail_text.empty())
+        built = detail::addDetails(card, "Details", {detail_text});
+    card.ok = built;
+    return card;
+}
+
+}  // namespace parlay::rich_ui

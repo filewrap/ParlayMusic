@@ -450,41 +450,44 @@ inline Json rtTexts(std::vector<Json> parts) {
 // Rich HTML is a server-side convention, not used here.
 struct RichButton {
     InlineButton button;
-    std::string style = "default";
+    ButtonStyle style = ButtonStyle::Default;
     static RichButton callback(const std::string& text,
                                const std::string& data,
-                               const std::string& style = "default") {
+                               ButtonStyle style = ButtonStyle::Default) {
         RichButton b;
-        b.button = InlineButton::callback(text, data);
+        b.button = InlineButton::callback(text, data, style);
         b.style = style;
         return b;
     }
     static RichButton link(const std::string& text, const std::string& url,
-                           const std::string& style = "default") {
+                           ButtonStyle style = ButtonStyle::Link) {
         RichButton b;
-        b.button = InlineButton::link(text, url);
+        b.button = InlineButton::link(text, url, style);
         b.style = style;
         return b;
     }
     static RichButton copy(const std::string& text,
                            const std::string& copy_text,
-                           const std::string& style = "default") {
+                           ButtonStyle style = ButtonStyle::Link) {
         RichButton b;
-        b.button = InlineButton::copy(text, copy_text);
+        b.button = InlineButton::copy(text, copy_text, style);
         b.style = style;
         return b;
     }
     static RichButton switchInline(const std::string& text,
                                    const std::string& query,
                                    bool current_chat,
-                                   const std::string& style = "default") {
+                                   ButtonStyle style = ButtonStyle::Default) {
         RichButton b;
-        b.button = InlineButton::switchInline(text, query, current_chat);
+        b.button = InlineButton::switchInline(text, query, current_chat, style);
         b.style = style;
         return b;
     }
 };
 
+inline Json buttonStyleJson(ButtonStyle style) {
+    return Json(buttonStyleName(style));
+}
 inline Json buttonStyleJson(const std::string& style) {
     std::string s = lowerAscii(style);
     if (s == "primary") return Json("buttonStylePrimary");
@@ -553,16 +556,20 @@ inline Json inlineButtonJson(const RichButton& b, std::string* error_out) {
                          "copy_text or switch_inline_query)";
         return Json();
     }
-    if (lowerAscii(b.style) == "link" && !is_callback) {
-        if (error_out)
-            *error_out = "rich button \"" + btn.text +
-                         "\": style \"link\" is callback-only";
-        return Json();
-    }
+    // Semantic resolution, same mapping as reply-markup keyboards.
+    // Schema constraint: buttonStyleLink is callback-only on
+    // inlineButton, so a Link-styled URL/copy/switch button (the
+    // keyboard mapping) downgrades to Default here rather than
+    // failing the whole card; the URL itself still reads as a link.
+    ButtonStyle style = b.style != ButtonStyle::Default
+                            ? b.style
+                            : semanticButtonStyle(btn);
+    if (style == ButtonStyle::Link && !is_callback)
+        style = ButtonStyle::Default;
     return Json::objectOf({
         {"@type", Json("inlineButton")},
         {"text", rtPlain(btn.text)},
-        {"style", Json::objectOf({{"@type", buttonStyleJson(b.style)}})},
+        {"style", Json::objectOf({{"@type", buttonStyleJson(style)}})},
         {"type", type},
     });
 }
@@ -1308,6 +1315,10 @@ public:
                              "RichText object";
             return false;
         }
+        // FLAG (step 0 schema vendoring): upstream master takes
+        // `blocks` here; the pinned 1.8.69-era emitter field is
+        // `text`. Kept as-is until the vendored schema decides —
+        // do not "fix" without that check (DESIGN-UNIFY §2.1).
         return appendBlock(Json::objectOf({
             {"@type", Json("inputPageBlockExpandableBlockQuote")},
             {"text", text},
@@ -1679,6 +1690,31 @@ public:
         });
     }
 
+    // Per-sender source rule (DESIGN-UNIFY §4.7):
+    // richMessageSourceHtml/Markdown are BOTS ONLY. The assistant
+    // (userbot) session must send richMessageSourceBlocks. This is
+    // the single gate: an HTML-source message addressed to a
+    // non-bot sender fails here with a precise error, and the
+    // sender falls back to classic text — it never emits Html on
+    // the assistant session.
+    const char* sourceTypeName() const {
+        return is_html_ ? "richMessageSourceHtml"
+                        : "richMessageSourceBlocks";
+    }
+    Json buildContentForSender(bool sender_is_bot,
+                               std::string* error_out) const {
+        if (is_html_ && !sender_is_bot) {
+            if (error_out)
+                *error_out =
+                    "rich message: richMessageSourceHtml is bots-only; "
+                    "the assistant (userbot) path must use "
+                    "richMessageSourceBlocks";
+            return Json();
+        }
+        return buildContent(error_out);
+    }
+    const std::string& htmlSource() const { return html_; }
+
 private:
     bool appendBlock(const Json& block, std::string* error_out) {
         if (is_html_) {
@@ -1703,5 +1739,254 @@ private:
     Json::Array blocks_;
     Json::Array media_;  // inputRichMessageMedia objects (HTML source)
 };
+
+
+// --- Badges (DESIGN-UNIFY §4.5) -----------------------------------------
+// No badge constructor exists in td_api (verified) — do not invent
+// one. A badge is a styled inline segment: marked + bold, padded so
+// it reads as a chip, optionally led by a custom emoji when an id is
+// configured (0 = none; no ids are configured today). Only where
+// one-two words do the job: LIVE / QUEUED / ML PICK / ROOM.
+inline Json rtBadge(const std::string& label,
+                    int64_t custom_emoji_id = 0) {
+    std::vector<Json> parts;
+    if (custom_emoji_id != 0)
+        parts.push_back(rtCustomEmoji(custom_emoji_id, label));
+    parts.push_back(rtMarked(rtBold(rtPlain(" " + label + " "))));
+    return rtTexts(std::move(parts));
+}
+inline std::string badgeHtml(const std::string& label) {
+    return "<mark><b> " + label + " </b></mark>";
+}
+inline const char* kBadgeLive = "LIVE";
+inline const char* kBadgeQueued = "QUEUED";
+inline const char* kBadgeMlPick = "ML PICK";
+inline const char* kBadgeRoom = "ROOM";
+
+// --- Plain text as rich blocks -------------------------------------------
+// The ~151 plain reply() sites: text becomes paragraph blocks
+// (blank-line separated; single newlines stay inside the paragraph).
+// Blocks source, so it is valid for BOTH the bot and the assistant
+// (userbot) sender. Raw text — no escaping needed or wanted.
+inline RichMessage plainTextMessage(const std::string& text) {
+    RichMessage m = RichMessage::fromBlocks();
+    std::string err;
+    std::string para;
+    auto flush = [&]() {
+        if (!para.empty()) {
+            m.paragraph(rtPlain(para), &err);
+            para.clear();
+        }
+    };
+    std::size_t i = 0;
+    while (i <= text.size()) {
+        std::size_t nl = text.find('\n', i);
+        std::string line = text.substr(
+            i, nl == std::string::npos ? std::string::npos : nl - i);
+        if (line.empty()) {
+            flush();
+        } else {
+            if (!para.empty()) para += "\n";
+            para += line;
+        }
+        if (nl == std::string::npos) break;
+        i = nl + 1;
+    }
+    flush();
+    if (m.blockCount() == 0) m.paragraph(rtPlain(""), &err);
+    return m;
+}
+
+// Decode the entities ui_texts::htmlEscape and the Rich HTML
+// dialect produce, for blocks-source text (rtPlain takes raw text).
+inline std::string htmlUnescape(std::string s) {
+    auto rep = [&s](const char* from, const char* to) {
+        std::string f = from;
+        std::size_t pos = 0;
+        while ((pos = s.find(f, pos)) != std::string::npos) {
+            s.replace(pos, f.size(), to);
+            pos += std::string(to).size();
+        }
+    };
+    rep("&lt;", "<");
+    rep("&gt;", ">");
+    rep("&quot;", "\"");
+    rep("&#39;", "'");
+    rep("&apos;", "'");
+    rep("&nbsp;", " ");
+    rep("&amp;", "&");  // last: &amp;lt; must stay literal &lt;
+    return s;
+}
+
+// Rich HTML -> classic HTML (parseTextEntities) for the rich->
+// classic fallback and for media captions, which cannot be Rich
+// Messages. Classic-safe tags (b/i/u/s/code/pre/a/blockquote incl.
+// expandable, tg-spoiler, tg-emoji) pass through; rich-only block
+// tags become line breaks / bold so layout survives approximately:
+// h1-h6 -> b, p/div/details/summary/figcaption/footer -> newline,
+// mark -> b, table rows -> lines, cells -> " · ", hr -> line,
+// lists -> lines. Unknown tags are dropped, their text kept.
+inline std::string downgradeRichHtmlForClassic(const std::string& html) {
+    std::string out;
+    out.reserve(html.size());
+    const std::size_t n = html.size();
+    std::size_t i = 0;
+    auto newline = [&out]() {
+        if (!out.empty() && out.back() != '\n') out += "\n";
+    };
+    while (i < n) {
+        if (html[i] != '<') {
+            out += html[i++];
+            continue;
+        }
+        std::size_t gt = html.find('>', i);
+        if (gt == std::string::npos) {
+            out += html.substr(i);
+            break;
+        }
+        std::string tag = html.substr(i + 1, gt - i - 1);
+        i = gt + 1;
+        bool closing = !tag.empty() && tag[0] == '/';
+        std::string name;
+        for (char c : tag) {
+            if (c == '/' && name.empty()) continue;
+            if (c == ' ' || c == '\t') break;
+            name += static_cast<char>(
+                std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' &&
+            name[1] <= '6') {
+            if (!closing) newline();
+            out += closing ? "</b>\n" : "<b>";
+        } else if (name == "b" || name == "strong" || name == "i" ||
+                   name == "em" || name == "u" || name == "ins" ||
+                   name == "s" || name == "strike" || name == "del" ||
+                   name == "code" || name == "pre" ||
+                   name == "tg-spoiler") {
+            out += "<" + tag + ">";
+        } else if (name == "a" || name == "tg-emoji" ||
+                   name == "blockquote") {
+            out += "<" + tag + ">";
+        } else if (name == "mark") {
+            out += closing ? "</b>" : "<b>";
+        } else if (name == "br" || name == "hr") {
+            newline();
+            if (name == "hr") out += "—\n";
+        } else if (name == "p" || name == "div" || name == "details" ||
+                   name == "summary" || name == "figcaption" ||
+                   name == "figure" || name == "footer" ||
+                   name == "aside" || name == "li" || name == "tr" ||
+                   name == "ul" || name == "ol" || name == "table" ||
+                   name == "caption") {
+            newline();
+        } else if (name == "td" || name == "th") {
+            if (!closing && !out.empty() && out.back() != '\n')
+                out += " · ";
+        }
+        // anything else: drop the tag, keep inner text
+    }
+    return out;
+}
+
+// Rich HTML -> plain text (assistant fallback / stripped captions).
+inline std::string stripRichHtml(const std::string& html) {
+    std::string classic = downgradeRichHtmlForClassic(html);
+    std::string out;
+    bool in_tag = false;
+    for (char c : classic) {
+        if (c == '<') in_tag = true;
+        else if (c == '>') in_tag = false;
+        else if (!in_tag) out += c;
+    }
+    return htmlUnescape(out);
+}
+
+// True when the HTML uses markup classic captions cannot carry
+// (headings, details, tables, mark, lists) — the trigger for the
+// rich-media-block equivalent instead of a classic caption.
+inline bool hasRichOnlyMarkup(const std::string& html) {
+    std::string low = lowerAscii(html);
+    for (const char* t : {"<h1", "<h2", "<h3", "<h4", "<h5", "<h6",
+                          "<details", "<table", "<mark", "<ul", "<ol",
+                          "<figure", "<tg-button"})
+        if (low.find(t) != std::string::npos) return true;
+    return false;
+}
+
+
+// --- Reply-markup inline keyboard (pure JSON) ------------------------------
+// One InlineButton -> inlineKeyboardButton with semantic style
+// (always emitted: no plain buttons) and icon when configured.
+// FLAG (step 0 schema): style/icon_custom_emoji_id field names are
+// upstream td_api; verify against the vendored pinned schema.
+inline Json inlineKeyboardButtonJson(const InlineButton& b) {
+    Json type;
+    if (!b.callback_data.empty()) {
+        type = Json::objectOf({
+            {"@type", Json("inlineKeyboardButtonTypeCallback")},
+            {"data", Json(scram::base64Encode(b.callback_data))},
+        });
+    } else if (!b.copy_text.empty()) {
+        type = Json::objectOf({
+            {"@type", Json("inlineKeyboardButtonTypeCopyText")},
+            {"text", Json(b.copy_text)},
+        });
+    } else if (!b.url.empty()) {
+        type = Json::objectOf({
+            {"@type", Json("inlineKeyboardButtonTypeUrl")},
+            {"url", Json(b.url)},
+        });
+    } else if (b.has_switch) {
+        Json target =
+            b.switch_current_chat
+                ? Json::objectOf({{"@type", Json("targetChatCurrent")}})
+                : Json::objectOf({
+                      {"@type", Json("targetChatChosen")},
+                      {"types",
+                       Json::objectOf({
+                           {"@type", Json("targetChatTypes")},
+                           {"allow_user_chats", Json(true)},
+                           {"allow_bot_chats", Json(true)},
+                           {"allow_group_chats", Json(true)},
+                           {"allow_channel_chats", Json(true)},
+                       })},
+                  });
+        type = Json::objectOf({
+            {"@type", Json("inlineKeyboardButtonTypeSwitchInline")},
+            {"query", Json(b.switch_inline_query)},
+            {"target_chat", target},
+        });
+    } else {
+        type = Json::objectOf({
+            {"@type", Json("inlineKeyboardButtonTypeCallback")},
+            {"data", Json("")},
+        });
+    }
+    Json btn = Json::objectOf({
+        {"@type", Json("inlineKeyboardButton")},
+        {"text", Json(b.text)},
+        {"style", Json::objectOf(
+                      {{"@type",
+                        Json(buttonStyleName(semanticButtonStyle(b)))}})},
+        {"type", type},
+    });
+    if (b.icon_custom_emoji_id != 0)
+        btn.set("icon_custom_emoji_id", Json(b.icon_custom_emoji_id));
+    return btn;
+}
+inline Json inlineKeyboardMarkupJson(const InlineKeyboard& kb) {
+    if (kb.empty()) return Json(nullptr);
+    Json::Array rows;
+    for (const auto& row : kb) {
+        Json::Array buttons;
+        for (const auto& b : row)
+            buttons.push_back(inlineKeyboardButtonJson(b));
+        rows.push_back(Json(buttons));
+    }
+    return Json::objectOf({
+        {"@type", Json("replyMarkupInlineKeyboard")},
+        {"rows", Json(rows)},
+    });
+}
 
 }  // namespace parlay::rich

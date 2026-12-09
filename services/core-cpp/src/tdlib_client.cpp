@@ -10,6 +10,10 @@
 // getOption/setLogVerbosityLevel works fully offline.
 #include "tdlib_client.hpp"
 
+#include <iostream>
+
+#include "rich_message.hpp"  // rich sends + per-sender gate
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -692,8 +696,44 @@ Json localError(int64_t code, const std::string& message) {
 Json TdLibClient::sendMessage(int64_t chat_id, const std::string& text,
                               int64_t reply_to_message_id,
                               const std::string& parse_mode) {
+    // Rich first (DESIGN-UNIFY §4): plain text = Blocks (valid for
+    // bot AND assistant), HTML = Html source on the bot session
+    // only — the assistant path never emits richMessageSourceHtml
+    // (bots-only), it falls through to classic below. Markdown
+    // stays classic (richMessageSourceMarkdown is also bots-only
+    // and no production caller uses it). Rich failure logs and
+    // resends classic.
+    if (parse_mode.empty() || (parse_mode == "HTML" && isBot())) {
+        rich::RichMessage msg =
+            parse_mode.empty() ? rich::plainTextMessage(text)
+                               : rich::RichMessage::fromHtml(text);
+        std::string rerr;
+        Json content = msg.buildContentForSender(isBot(), &rerr);
+        if (!content.isNull()) {
+            Json req = Json::objectOf({
+                {"@type", Json("sendMessage")},
+                {"chat_id", Json(chat_id)},
+                {"input_message_content", content},
+            });
+            if (reply_to_message_id != 0) {
+                req.set("reply_to", Json::objectOf({
+                    {"@type", Json("inputMessageReplyToMessage")},
+                    {"message_id", Json(reply_to_message_id)},
+                }));
+            }
+            Json resp = call(req, 30.0);
+            if (!resp.isNull() && !isError(resp)) return resp;
+            std::cerr << "[rich] TdLibClient rich send failed in chat "
+                      << chat_id << ": "
+                      << (resp.isNull() ? "timeout" : errorMessage(resp))
+                      << "; resending classic\n";
+        }
+    }
     std::string err;
-    Json content = inputMessageText(text, parse_mode, err);
+    std::string classic_text =
+        parse_mode == "HTML" ? rich::downgradeRichHtmlForClassic(text)
+                             : text;
+    Json content = inputMessageText(classic_text, parse_mode, err);
     if (content.isNull()) return localError(400, err);
     Json req = Json::objectOf({
         {"@type", Json("sendMessage")},
@@ -733,8 +773,32 @@ int64_t TdLibClient::sendMessageId(int64_t chat_id, const std::string& text,
 Json TdLibClient::editMessage(int64_t chat_id, int64_t message_id,
                               const std::string& text,
                               const std::string& parse_mode) {
+    if (parse_mode.empty() || (parse_mode == "HTML" && isBot())) {
+        rich::RichMessage msg =
+            parse_mode.empty() ? rich::plainTextMessage(text)
+                               : rich::RichMessage::fromHtml(text);
+        std::string rerr;
+        Json content = msg.buildContentForSender(isBot(), &rerr);
+        if (!content.isNull()) {
+            Json req = Json::objectOf({
+                {"@type", Json("editMessageText")},
+                {"chat_id", Json(chat_id)},
+                {"message_id", Json(message_id)},
+                {"input_message_content", content},
+            });
+            Json resp = call(req, 30.0);
+            if (!resp.isNull() && !isError(resp)) return resp;
+            std::cerr << "[rich] TdLibClient rich edit failed in chat "
+                      << chat_id << ": "
+                      << (resp.isNull() ? "timeout" : errorMessage(resp))
+                      << "; retrying classic\n";
+        }
+    }
     std::string err;
-    Json content = inputMessageText(text, parse_mode, err);
+    std::string classic_text =
+        parse_mode == "HTML" ? rich::downgradeRichHtmlForClassic(text)
+                             : text;
+    Json content = inputMessageText(classic_text, parse_mode, err);
     if (content.isNull()) return localError(400, err);
     Json req = Json::objectOf({
         {"@type", Json("editMessageText")},
