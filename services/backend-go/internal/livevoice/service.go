@@ -424,15 +424,28 @@ func (s *Service) MusicAcquire(chatID int64) {
 	if arbiter == nil || music == nil || ai == nil || !ai.Engaged() {
 		return
 	}
+	// Music frozen behind the AI at Join (room clock + feed
+	// paused) must unfreeze when it preempts: Acquire alone
+	// only pauses the AI, it never resumes the acquirer.
+	wasPaused := sameProducer(arbiter.PausedProducer(), music)
 	if err := arbiter.Acquire(music); err != nil {
 		log.Printf("livevoice: chat %d music preempt: %v", chatID, err)
 		return
+	}
+	if wasPaused {
+		if err := music.Resume(); err != nil {
+			log.Printf("livevoice: chat %d music resume on preempt: %v", chatID, err)
+		}
 	}
 	s.emitState(chatID)
 }
 
 // MusicRelease hands the output back when music stops or the
-// queue drains: the paused AI resumes. No-op otherwise.
+// queue drains: the paused AI resumes. If a music track is
+// still loaded (release while loaded, not a stop/drain), it is
+// frozen and parked behind the AI so Leave resumes it instead
+// of forgetting it or leaving it playing under the AI.
+// No-op otherwise.
 func (s *Service) MusicRelease(chatID int64) {
 	sess := s.session(chatID)
 	s.mu.Lock()
@@ -444,6 +457,15 @@ func (s *Service) MusicRelease(chatID int64) {
 	if err := arbiter.Release(music); err != nil {
 		log.Printf("livevoice: chat %d music release: %v", chatID, err)
 		return
+	}
+	holder := arbiter.Holder()
+	if holder != nil && holder.Name() == "ai" &&
+		s.opts.Call != nil && s.opts.Call.MusicLoaded(chatID) {
+		if err := music.Pause(); err != nil {
+			log.Printf("livevoice: chat %d music pause on release: %v", chatID, err)
+		} else {
+			arbiter.ParkPaused(music)
+		}
 	}
 	s.emitState(chatID)
 }

@@ -7,7 +7,9 @@
 // RequestJoin over UDS and a real Telegram group call), so every
 // path that ensures a call fails with the test joinFunc's canned
 // error, and every path that binds audio with no call record
-// skips the bind. The join-success, feed-bind, and live-advance
+// fails the bind (a feed end with no call ends the session —
+// the room never stands Playing with no feed behind it). The
+// join-success, feed-bind, and live-advance
 // paths are therefore NOT covered here; they are flagged as
 // unmeasured in phase3/wave2-a-room.md. The room transitions
 // underneath them are covered by internal/room tests, and the
@@ -863,26 +865,33 @@ func TestFeedEndAdvance(t *testing.T) {
 		return model.Track{}, nil
 	})
 	e.h.setFeeding(testChatID, trackA.ID)
-	// The feeder's EOF: advance to B, fire TrackAdvanced +
-	// TrackStarted (in that order), clear the feeding record (no
-	// call record exists, so no feed is bound for B).
+	// The feeder's EOF advances A -> B, but this env has no call
+	// record (a real feed end implies the call existed; here it
+	// is gone), so B cannot bind. The advance must NOT park B as
+	// Playing with no feed behind it (the ghost track) and must
+	// NOT drain the queue into the dead call: it ends the
+	// session — VoiceError for the failed bind, then
+	// TrackEnded(call_ended) + QueueEmpty, room idle, feeding
+	// record cleared. (The bind-success advance to B needs a
+	// live call and is covered by the room tests + live test.)
 	e.h.onFeedEnd(testChatID, nil)
 	e.waitSnapshot(t, func(snap model.NowPlaying, ok bool) bool {
-		return ok && snap.Track != nil && snap.Track.ID == trackB.ID
-	}, "current track B after feed end")
+		return !ok || (snap.Track == nil && len(snap.Queue) == 0)
+	}, "session ended after feed end with no call")
 	if _, ok := e.h.getFeeding(testChatID); ok {
 		t.Fatalf("feed-end advance left a stale feeding record")
 	}
 	env := e.readEvent(t)
-	if env["event"] != "TrackAdvanced" {
-		t.Fatalf("feed-end first event: %v, want TrackAdvanced", env)
-	}
-	if env["data"].(map[string]any)["previous_track_id"] != trackA.ID {
-		t.Fatalf("feed-end TrackAdvanced data: %v", env["data"])
+	if env["event"] != "VoiceError" || env["data"].(map[string]any)["code"] != "stream_error" {
+		t.Fatalf("feed-end first event: %v, want VoiceError stream_error", env)
 	}
 	env = e.readEvent(t)
-	if env["event"] != "TrackStarted" {
-		t.Fatalf("feed-end second event: %v, want TrackStarted", env)
+	if env["event"] != "TrackEnded" || env["data"].(map[string]any)["reason"] != "call_ended" {
+		t.Fatalf("feed-end second event: %v, want TrackEnded call_ended", env)
+	}
+	env = e.readEvent(t)
+	if env["event"] != "QueueEmpty" {
+		t.Fatalf("feed-end third event: %v, want QueueEmpty", env)
 	}
 	e.expectNoEvent(t)
 }

@@ -482,18 +482,28 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        CHECK(kb.size() == 4 && kb[0].size() == 5 && kb[1].size() == 4,
-              "settingsQualityKeyboard: bitrate row (5) + frame row (4) "
-              "+ reset + back");
-        CHECK(kb[0][3].callback_data == "pl:set:quality:br:256" &&
-                  kb[0][3].text == "256 kbps (current)" &&
-                  kb[0][0].text == "128 kbps",
+        // 6 rows: voice-profile presets (3) + bitrates (5) +
+        // frames (4) + DSP toggle + reset + back.
+        CHECK(kb.size() == 6 && kb[0].size() == 3 && kb[1].size() == 5 &&
+                  kb[2].size() == 4,
+              "settingsQualityKeyboard: preset row (3) + bitrate row (5) "
+              "+ frame row (4) + dsp + reset + back");
+        CHECK(kb[0][1].callback_data == "pl:set:quality:preset:high_256k" &&
+                  kb[0][1].text == "High 256 kbps (current)" &&
+                  kb[0][0].text == "Ultra 320 kbps",
+              "settingsQualityKeyboard: preset buttons, current marked");
+        CHECK(kb[1][3].callback_data == "pl:set:quality:br:256" &&
+                  kb[1][3].text == "256 kbps (current)" &&
+                  kb[1][0].text == "128 kbps",
               "settingsQualityKeyboard: bitrate buttons, current marked");
-        CHECK(kb[1][2].callback_data == "pl:set:quality:fr:40" &&
-                  kb[1][2].text == "40 ms (current)",
+        CHECK(kb[2][2].callback_data == "pl:set:quality:fr:40" &&
+                  kb[2][2].text == "40 ms (current)",
               "settingsQualityKeyboard: frame buttons, current marked");
-        CHECK(kb[2][0].callback_data == "pl:set:quality:reset" &&
-                  kb[3][0].callback_data == "pl:set:main",
+        CHECK(kb[3][0].callback_data == "pl:set:quality:dsp:0" &&
+                  contains(kb[3][0].text, "DSP: On"),
+              "settingsQualityKeyboard: dsp toggle offers off while on");
+        CHECK(kb[4][0].callback_data == "pl:set:quality:reset" &&
+                  kb[5][0].callback_data == "pl:set:main",
               "settingsQualityKeyboard: reset + back to settings");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",

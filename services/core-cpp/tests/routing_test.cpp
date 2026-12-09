@@ -968,8 +968,8 @@ int main(int argc, char** argv) {
             }
             at = close + 1;
         }
-        CHECK(commands.size() == 121,
-              "121 registered command names in source (got " +
+        CHECK(commands.size() == 135,
+              "135 registered command names in source (got " +
                   std::to_string(commands.size()) + ")");
         for (const auto& c : commands)
             CHECK(has_command(c), "table contains command: /" + c);

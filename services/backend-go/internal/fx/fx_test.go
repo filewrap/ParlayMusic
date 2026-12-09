@@ -242,8 +242,11 @@ func TestApplyDoesNotClobberLiveRoom(t *testing.T) {
 	if stored.FXPreset != "bass-boost" || stored.FXParams["gain"] != 6 {
 		t.Fatalf("store room fx after Pause = %q %v (fx clobbered by Manager persist)", stored.FXPreset, stored.FXParams)
 	}
-	if stored.Current == nil || stored.Current.ID != "yt:a" {
-		t.Fatalf("store room current after Pause = %+v (fx clobbered the live track)", stored.Current)
+	// One-list model: the live track is queue[0] (legacy
+	// Current is never written); it must survive the persist.
+	queue, err := st.GetQueue(-100)
+	if err != nil || !stored.Playing || len(queue) != 1 || queue[0].Track.ID != "yt:a" {
+		t.Fatalf("store room after Pause = %+v queue=%+v err=%v (fx clobbered the live track)", stored, queue, err)
 	}
 }
 

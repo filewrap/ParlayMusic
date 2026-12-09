@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,25 @@ func requireLive(t *testing.T) {
 	}
 }
 
+// requireYtDlpDaemon skips when the daemon's python cannot
+// import yt_dlp (bare-metal checkout without the venv): the
+// daemon is an external dependency, like ffmpeg in the dsp
+// tests. Install: python3 -m venv scripts/yt-dlp-venv &&
+// scripts/yt-dlp-venv/bin/pip install yt-dlp (or set
+// PARLAY_YTDLP_PYTHON to a python that has yt_dlp).
+func requireYtDlpDaemon(t *testing.T) {
+	t.Helper()
+	python, err := findYtDlpPython()
+	if err != nil {
+		t.Skipf("yt-dlp daemon unavailable: %v", err)
+	}
+	if err := exec.Command(python, "-c", "import yt_dlp").Run(); err != nil {
+		t.Skipf("yt_dlp not importable by %s (create scripts/yt-dlp-venv with yt-dlp, or set PARLAY_YTDLP_PYTHON): %v", python, err)
+	}
+}
+
 func TestYtDlpDaemonPingVersion(t *testing.T) {
+	requireYtDlpDaemon(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	client := NewYtDlpClient()
@@ -45,6 +64,7 @@ func TestYtDlpDaemonPingVersion(t *testing.T) {
 // startup and the next Extract failed with "write failed: broken
 // pipe". The daemon must outlive the context that started it.
 func TestYtDlpDaemonSurvivesCallerContextExpiry(t *testing.T) {
+	requireYtDlpDaemon(t)
 	client := NewYtDlpClient()
 	defer client.Close()
 	// Start the daemon with a context that expires in 3 s (the
@@ -69,6 +89,7 @@ func TestYtDlpDaemonSurvivesCallerContextExpiry(t *testing.T) {
 }
 
 func TestYtDlpDaemonBadURLFailsHonestly(t *testing.T) {
+	requireYtDlpDaemon(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	client := NewYtDlpClient()

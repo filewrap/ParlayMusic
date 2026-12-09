@@ -7801,7 +7801,7 @@ rich_ui::RichCard cleanupCard(const Json& d, bool dry_run) {
         const Json* v = d.find(k);
         return std::to_string(v ? v->asInt() : 0);
     };
-    std::string classic = "<b>Download cleanup</b>\n";
+    std::string classic = "<b>Download Cleanup</b>\n";
     classic += dry_run ? "Preview only — nothing deleted.\n" : "";
     classic += "Removed: " + num("removed") + " files (" + num("bytes") +
                " bytes)\nKept: " + num("kept") +
