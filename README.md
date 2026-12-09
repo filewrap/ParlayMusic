@@ -28,7 +28,7 @@ Or build from the repo (main, Phase 6):
 git clone https://github.com/filewrap/ParlayMusic.git && cd ParlayMusic
 cp .env.example .env   # fill in BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
 cp parlay.toml.example parlay.toml   # optional: defaults apply without it
-python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install yt-dlp
+python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install 'yt-dlp==2026.12.06'
 
 # backend first (it creates the UDS socket the core connects to)
 cd services/backend-go && go build -tags parlaydsp -o parlay-backend ./cmd/backend && ./parlay-backend &
@@ -107,7 +107,7 @@ Per the user's order, licensing is not re-raised as a task.
 ```bash
 cp .env.example .env   # fill in BOT_TOKEN, API_ID, API_HASH, OWNER_ID, PARLAY_TOKEN
 cp parlay.toml.example parlay.toml   # optional: defaults apply without it
-python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install yt-dlp
+python3 -m venv scripts/yt-dlp-venv && scripts/yt-dlp-venv/bin/pip install 'yt-dlp==2026.12.06'
 cd services/backend-go && go build -o parlay-backend ./cmd/backend && ./parlay-backend &
 cd ../core-cpp && cmake -B build && cmake --build build && ./build/parlay-core
 ```

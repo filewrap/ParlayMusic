@@ -418,6 +418,37 @@
       },
       "service": "backend-go:netease"
     },
+    "po.status": {
+      "from": "Parlay unification step 2 (PO-token health, docs/PO-TOKEN.md): the /status rich card's PO-token row",
+      "method": "UDS po.status",
+      "request": {},
+      "response": {
+        "sidecar_url": "string (PARLAY_POT_URL in use; bare metal http://127.0.0.1:4416, compose http://bgutil:4416)",
+        "sidecar_reachable": "boolean (GET /ping probe, 3s bound; false degrades to tokenless resolves, never an action error)",
+        "sidecar_error": "string (only when unreachable)",
+        "cached_tokens": "integer (unexpired per-video tokens in the backend cache)",
+        "token_ttl_sec": "integer (21600 = 6h)",
+        "newest_token_age_sec": "integer (age of the most recently minted cached token; -1 when none cached)",
+        "oldest_token_age_sec": "integer (age of the oldest cached token; -1 when none cached)",
+        "last_mint_at": "string RFC3339 (omitted when nothing minted yet this process)",
+        "last_mint_age_sec": "integer (-1 when nothing minted yet)",
+        "last_mint_video_id": "string (omitted when nothing minted yet)",
+        "mint_successes": "integer (this process)",
+        "mint_failures": "integer (this process)",
+        "last_mint_error": "string (omitted when no mint has failed)",
+        "last_mint_error_at": "string RFC3339 (omitted when no mint has failed)",
+        "last_403_at": "string RFC3339 (omitted when no 403/LOGIN_REQUIRED seen yet)",
+        "last_403_age_sec": "integer (-1 when none seen yet)",
+        "last_403_video_id": "string (omitted when none seen yet)",
+        "last_403_path": "string (android_vr|mweb_daemon; omitted when none seen yet)",
+        "last_403_kind": "string (http_403|login_required; omitted when none seen yet)",
+        "forbidden_count": "integer (403/LOGIN_REQUIRED sightings on token-carrying paths, this process)",
+        "acceptance": "string (unverified_in_code — ANDROID_VR/mweb token acceptance is proven only by scripts/verify-po-token.sh on a real host)",
+        "visitor_data": "string (not_sent — no visitorData is sent on either path)"
+      },
+      "service": "backend-go:handlers (resolver registry pot client)",
+      "ported": "Unification step 2; core /status consumption documented in docs/PO-TOKEN.md, core UI owned by the rich-messages step"
+    },
     "quality.get": {
       "from": "Opus quality surface (2026-11-05): effective-config read for /quality and the settings-panel quality section",
       "method": "UDS quality.get",

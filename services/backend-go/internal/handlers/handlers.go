@@ -199,6 +199,7 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.radio":         h.vcRadio,
 		"vc.play_file":     h.vcPlayFile,
 		"vc.card":          h.vcCard,
+		"po.status":        h.poStatus,
 	} {
 		s.Register(action, fn)
 	}

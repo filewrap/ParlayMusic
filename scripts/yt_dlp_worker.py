@@ -31,11 +31,11 @@ Methods:
               {"file_path": ...}
 
 po_token (optional, both methods) is a yt-dlp PO token in --po-token
-form, "web.player+<token>", minted by the bgutil POT sidecar and
+form, "mweb.player+<token>", minted by the bgutil POT sidecar and
 handed over by the Go backend (internal/pot). It is passed to
 yt-dlp as the Python-API equivalent of
---extractor-args "youtube:po_token=web.player+<token>":
-{"extractor_args": {"youtube": {"po_token": ["web.player+<token>"]}}}
+--extractor-args "youtube:po_token=mweb.player+<token>":
+{"extractor_args": {"youtube": {"po_token": ["mweb.player+<token>"]}}}
 — the shape YoutubeIE._get_config_po_token reads via
 _configuration_arg('po_token', ..., ie_key=YoutubeIE) in
 yt_dlp/extractor/youtube/_video.py. The token is attached ONLY to
@@ -113,9 +113,10 @@ def _ydl_for_po_token(po_token):
     Built per call, not warm: the warm instance is shared and its
     opts are fixed at construction, while a token is bound to one
     video id. The token is the --po-token CLI value
-    ("web.player+<token>"); YoutubeIE._get_config_po_token reads it
+    ("mweb.player+<token>"); YoutubeIE._get_config_po_token reads it
     from extractor_args.youtube.po_token (a list) and presents it on
-    the web client's player request. The token VALUE is never
+    the mweb client's player request (player_client is forced to
+    ["mweb"] in _base_opts, matching the mweb.player+ prefix). The token VALUE is never
     logged.
     """
     opts = _base_opts()

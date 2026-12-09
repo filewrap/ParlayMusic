@@ -44,7 +44,7 @@ cp parlay.toml.example parlay.toml   # optional: defaults apply without it
 
 # yt-dlp daemon venv (the backend starts the daemon from this venv at boot)
 python3 -m venv scripts/yt-dlp-venv
-scripts/yt-dlp-venv/bin/pip install -U yt-dlp
+scripts/yt-dlp-venv/bin/pip install 'yt-dlp==2026.12.06'
 
 # build both processes
 cd services/backend-go && go build -o parlay-backend ./cmd/backend && cd ../..
