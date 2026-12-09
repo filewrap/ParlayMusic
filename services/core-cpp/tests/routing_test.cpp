@@ -623,6 +623,8 @@ int main(int argc, char** argv) {
         {"pl:restart:bot:<chat_id>", cbRestart("bot", kChat), false},
         {"pl:restart:replay:<chat_id>", cbRestart("replay", kChat)},
         {"pl:dlset:of", "pl:dlset:of"},
+        {"pl:cleanup:dry", "pl:cleanup:dry"},
+        {"pl:cleanup:run", "pl:cleanup:run"},
         {"pl:dlset:uy", "pl:dlset:uy"},
         {"pl:dlset:pt", "pl:dlset:pt"},
         {"pl:dlset:back", "pl:dlset:back"},

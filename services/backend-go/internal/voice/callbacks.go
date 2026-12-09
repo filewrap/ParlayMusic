@@ -114,7 +114,7 @@ func handleVoiceConnectionChange(handle *C.ntg_instance, chatID C.int64_t, info 
 // thread and must not block.
 //
 //export handleVoiceFrames
-func handleVoiceFrames(handle *C.ntg_instance, chatID C.int64_t, mode C.ntg_stream_mode, _ C.ntg_stream_device, frames *C.ntg_frame, framesLen C.size_t, _ unsafe.Pointer) {
+func handleVoiceFrames(handle *C.ntg_instance, chatID C.int64_t, mode C.ntg_stream_mode, device C.ntg_stream_device, frames *C.ntg_frame, framesLen C.size_t, userData unsafe.Pointer) {
 	if mode != C.NTG_STREAM_MODE_PLAYBACK || frames == nil || framesLen == 0 {
 		return
 	}

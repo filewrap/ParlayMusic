@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/pushgate"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
@@ -47,12 +48,15 @@ type Broker struct {
 	server *uds.Server
 	ml     MLClient
 	now    func() time.Time
+	// gate is the shared recommendation-push cooldown (step 7),
+	// arbitrated with ML RecReady in the ml broker.
+	gate *pushgate.Gate
 }
 
 // NewBroker builds a broker over the shared store, the core UDS
 // server (delivery events out), and an ml-python client.
 func NewBroker(st *store.Store, srv *uds.Server, ml MLClient) *Broker {
-	return &Broker{store: st, server: srv, ml: ml, now: time.Now}
+	return &Broker{store: st, server: srv, ml: ml, now: time.Now, gate: pushgate.Shared()}
 }
 
 var (
@@ -677,6 +681,15 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 	if !eligible {
 		// Parlay bot.deliver returning False: ML disables the user.
 		b.forwardDeliveryResult(delivery.DeliveryID, false, true)
+		return
+	}
+	if !b.gate.TryPush(userID, "compass") {
+		// ML already pushed inside the shared cooldown (step 7).
+		// Report ok/not-blocked so ML does not disable the user;
+		// exposures were already recorded ML-side, next hour
+		// re-ranks.
+		log.Printf("compass: delivery for %d suppressed by shared push cooldown", userID)
+		b.forwardDeliveryResult(delivery.DeliveryID, true, false)
 		return
 	}
 	items, err := b.withFeedbackTokens(userID, delivery.Items)

@@ -1243,6 +1243,16 @@ private:
     void onAuthlist(const CommandContext& ctx);
     void onAdmincache(const CommandContext& ctx);
     void onRmcache(const CommandContext& ctx);
+    void onCleanup(const CommandContext& ctx);
+    void cbCleanup(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    // Post download.prefs to the backend (step 7 wiring: the
+    // /download-settings UI previously kept prefs only in the
+    // core store, so downloads never saw them). False = backend
+    // refused/unreachable; caller must not claim success.
+    bool syncDownloadPrefs(int64_t user_id, const std::string& format,
+                           bool use_youtube, const std::string& tpl,
+                           std::string& error);
     void onScan(const CommandContext& ctx);
     void onShareScan(const CommandContext& ctx);
     void onBlacklist(const CommandContext& ctx);

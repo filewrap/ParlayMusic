@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { client, parseResponse, quietHour, roomCandidate } from "./api";
+import { client, parseResponse, quietHour, roomCandidate, trackQuery } from "./api";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -30,5 +30,17 @@ describe("backend wire compatibility", () => {
     expect(quietHour("22:00")).toBe(22);
     expect(quietHour("08:30")).toBe(8);
     expect(quietHour("")).toBeNull();
+  });
+});
+
+describe("exact-id queue query", () => {
+  it("prefers youtube_id over source_url and title", () => {
+    expect(trackQuery({ id: "x", title: "Song", source_url: "https://example.com/s", youtube_id: "dQw4w9WgXcQ" }))
+      .toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  });
+  it("falls back to source_url, then id, then title", () => {
+    expect(trackQuery({ id: "x", title: "Song", source_url: "https://example.com/s" })).toBe("https://example.com/s");
+    expect(trackQuery({ id: "netease:1", title: "Song", source_url: "" })).toBe("netease:1");
+    expect(trackQuery({ id: "", title: "Song", source_url: "" })).toBe("Song");
   });
 });

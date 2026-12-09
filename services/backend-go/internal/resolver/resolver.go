@@ -171,6 +171,8 @@ func NewRegistry() *Registry {
 	}
 	r.ytdlp = NewYtDlpClient()
 	yt := NewYouTubeResolver(r.ytdlp)
+	pub := NewPublicResolver()
+	yt.public = pub
 	js := NewJioSaavnResolver()
 	dz := NewDeezerResolver()
 	ne := NewNetEaseResolver()
@@ -184,7 +186,7 @@ func NewRegistry() *Registry {
 	r.navidrome = nv
 	r.soulseek = sl
 	r.netease = ne
-	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd} {
+	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd, pub} {
 		r.resolvers[res.Source()] = res
 	}
 	for src, dl := range map[Source]Downloader{
@@ -196,6 +198,7 @@ func NewRegistry() *Registry {
 		SourceTikTok:    tt,
 		SourceNavidrome: nv,
 		SourceSoulseek:  sl,
+		SourcePublic:    pub,
 	} {
 		r.downloaders[src] = dl
 	}
@@ -365,6 +368,9 @@ func ClassifyQuery(query string) Source {
 		{"soulseek:", SourceSoulseek},
 		{"spotify:", SourceSpotify},
 		{"youtube:", SourceYouTube},
+		{"public:", SourcePublic},
+		{"invidious:", SourcePublic},
+		{"piped:", SourcePublic},
 	} {
 		if strings.HasPrefix(lower, p.prefix) {
 			return p.src

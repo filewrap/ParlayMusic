@@ -389,6 +389,11 @@ public:
     mutable std::string library_scan_response;
     mutable std::string library_sharescan_response;
     mutable std::string cache_clear_response;
+    // Step 7 scripted answers: download.prefs / download.cleanup /
+    // library.stats (empty = fall through to the 404 below).
+    mutable std::string download_prefs_response;
+    mutable std::string download_cleanup_response;
+    mutable std::string library_stats_response;
     mutable std::string last_post_body;
     // Every POST body, in order (last_post_body keeps the latest).
     mutable std::vector<std::string> post_bodies;
@@ -560,6 +565,27 @@ public:
             r.ok = true;
             r.http_status = 200;
             r.data = parlay::Json::parse(cache_clear_response);
+            return r;
+        }
+        if (action == "download.prefs" &&
+            !download_prefs_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(download_prefs_response);
+            return r;
+        }
+        if (action == "download.cleanup" &&
+            !download_cleanup_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(download_cleanup_response);
+            return r;
+        }
+        if (action == "library.stats" &&
+            !library_stats_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(library_stats_response);
             return r;
         }
         if (action == "fx" && !fx_response.empty()) {
@@ -4072,6 +4098,63 @@ int main() {
               "pkg1 blacklist: non-blacklisted non-owner still runs /id");
     }
 
+
+    // --- Step 7: download.prefs wiring, /cleanup, /status counts ---
+    {
+        // /download-settings format pick posts download.prefs to the
+        // backend (previously core-store only, downloads never saw it).
+        Rig rig;
+        rig.ipc.download_prefs_response =
+            R"({"user_id":111,"format":"flac","use_youtube":true,"path_template":"{artist} - {title}.{ext}"})";
+        rig.d.handleCallback(makeCq("pl:dlset:fmt:flac", -1001, 111));
+        CHECK(has_post(rig, "download.prefs"),
+              "step7 dlset: download.prefs issued to the backend");
+        parlay::Json b = parlay::Json::parse(last_post_body(rig));
+        CHECK(b.find("format") && b.find("format")->asString() == "flac" &&
+                  b.find("user_id") && b.find("user_id")->asInt() == 111,
+              "step7 dlset: prefs body carries user + format");
+    }
+    {
+        // Backend refusal: honest alert, local copy unchanged.
+        Rig rig;
+        rig.d.handleCallback(makeCq("pl:dlset:fmt:flac", -1001, 111));
+        CHECK(has_post(rig, "download.prefs"),
+              "step7 dlset refusal: download.prefs attempted");
+        CHECK(!rig.store.get("dlset:111").has_value(),
+              "step7 dlset refusal: local prefs not saved on refusal");
+    }
+    {
+        Rig rig;
+        rig.d.handleMessage(makeMsg(-1001, 112, "/cleanup"));
+        CHECK(rig.tg.replies.empty() && rig.ipc.posts.empty(),
+              "step7 cleanup: non-sudo denied silently, no post");
+    }
+    {
+        Rig rig;
+        rig.store.sadd("sudoers", "111");
+        rig.ipc.download_cleanup_response =
+            R"({"removed":3,"bytes":12345,"kept":7,"dry_run":true,"idle_hours":2})";
+        rig.d.handleMessage(makeMsg(-1001, 111, "/cleanup preview"));
+        CHECK(has_post(rig, "download.cleanup"),
+              "step7 cleanup: download.cleanup issued");
+        parlay::Json b = parlay::Json::parse(last_post_body(rig));
+        CHECK(b.find("dry_run") && b.find("dry_run")->asBool(),
+              "step7 cleanup preview: dry_run carried");
+        CHECK(!rig.tg.replies.empty() &&
+                  contains(rig.tg.replies[0], "Download Cleanup"),
+              "step7 cleanup: rich/classic card replied");
+    }
+    {
+        Rig rig;
+        rig.ipc.library_stats_response =
+            R"({"cached_songs":42,"cached_bytes":999})";
+        rig.d.handleMessage(makeMsg(111, 111, "/status"));
+        CHECK(has_post(rig, "library.stats"),
+              "step7 status: library.stats issued");
+        CHECK(!rig.tg.replies.empty() &&
+                  contains(rig.tg.replies[0], "database: 42"),
+              "step7 status: real cached count shown");
+    }
     // --- P2. /mix, /volume, /recognize, s-aliases (Package 2) -------------
     const std::string mix_tracks =
         R"({"tracks":[{"id":"yt:mix1","title":"Mix Song One","artist":"Mix Artist","source":"youtube","url":"https://www.youtube.com/watch?v=mix1","duration_sec":200,"duration_str":"3:20"},{"id":"yt:mix2","title":"Mix Song Two","artist":"Mix Artist","source":"youtube","url":"https://www.youtube.com/watch?v=mix2","duration_sec":180,"duration_str":"3:00"}],"source_track":{"id":"yt:seed","title":"Seed Song","source":"youtube"}})";

@@ -134,7 +134,7 @@ uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
 in-flight responses. See §6.
 
-## §4. Action table — all 117 contract actions
+## §4. Action table — all 119 contract actions
 
 Payload/response shapes are exactly `contracts/ipc.json`
 `actions/<name>` (request / response objects, `Track` /
@@ -273,6 +273,8 @@ keep working.
 | 115 | `ml.digest` | `user_id` | `text` | 30 s |
 | 116 | `ml.journal` | `user_id` | `days` | 30 s |
 | 117 | `ml.resolve` | `token` | `track`, `session_id`, `why_text` | 30 s |
+| 118 | `download.cleanup` | `dry_run?` | `removed`, `bytes`, `kept`, `dry_run`, `idle_hours` | 30 s |
+| 119 | `library.stats` | — | `cached_songs`, `cached_bytes` | 10 s |
 
 \* `listenroom.action` group playback confirms against the VC
 runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
@@ -283,7 +285,7 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 117): `ping`, empty payload,
+Protocol-level action (NOT one of the 119): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
 
 Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
@@ -292,8 +294,10 @@ broker + membership/activity intake — documented in
 `contracts/ipc.json` at step 5, table rows added at the step 4
 merge; 30 s = the core `vcCall` budget); rows 93–106 are step 4
 listenroom.* (listen-room authority); rows 107–117 are step 6
-ml.* (Parlay-ML companion, §4.4). 70 + 6 + 16 + 14 + 11 = 117
-contract actions, 118 registered incl. ping.
+ml.* (Parlay-ML companion, §4.4); rows 118–119 are step 7
+source-recheck actions (idle-download cleanup, library stats).
+70 + 6 + 16 + 14 + 11 + 2 = 119 contract actions, 120 registered
+incl. ping.
 
 Live status (rows 71–73, 75; unification step 3, Gemini Live
 voice): `chat_id`, `running`, `state`

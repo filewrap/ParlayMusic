@@ -143,3 +143,15 @@ export function quietHour(value: string): number | null {
   const hour = Number(match[1]);
   return hour >= 0 && hour <= 23 ? hour : null;
 }
+
+// Exact-id queue query (ParvatiMusic Mini App re-check, step 7):
+// a tapped search/pick result must queue THAT track, never a
+// fresh title search that can land on a different upload. Prefer
+// the YouTube id, then the canonical source URL, then the track
+// id; title search is the last resort only.
+export function trackQuery(track: Track): string {
+  if (track.youtube_id) return `https://www.youtube.com/watch?v=${track.youtube_id}`;
+  if (track.source_url) return track.source_url;
+  if (track.id) return track.id;
+  return track.title;
+}

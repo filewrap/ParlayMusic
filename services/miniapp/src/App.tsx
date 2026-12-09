@@ -39,7 +39,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { ApiError, authenticate, client, quietHour, roomCandidate, websocketUrl } from "./lib/api";
+import { ApiError, authenticate, client, quietHour, roomCandidate, trackQuery, websocketUrl } from "./lib/api";
 import { authoritativePosition, formatTime } from "./lib/timeline";
 import type { Auth, ConnectionState, Presence, Snapshot, Track } from "./lib/types";
 import YouTubePlayerView from "./components/YouTubePlayer";
@@ -649,7 +649,7 @@ export default function App() {
                   setError(errorText(e)),
                 )
               }
-              add={(track) => act("queue_add", { query: track.source_url || track.title })}
+              add={(track) => act("queue_add", { query: trackQuery(track) })}
               reset={() => api?.compassReset().catch((e) => setError(errorText(e)))}
               remove={() => api?.compassDelete().catch((e) => setError(errorText(e)))}
             />
@@ -721,7 +721,7 @@ function QueuePanel({
               key={track.id}
               className="chip"
               disabled={disabled || !snapshot.permissions.queue}
-              onClick={() => act("queue_add", { query: track.source_url || track.title })}
+              onClick={() => act("queue_add", { query: trackQuery(track) })}
             >
               + {track.title}
             </button>
