@@ -1,5 +1,11 @@
 # Parlay — Phase 7
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 Date: 2026-11-03. Branch: `main` (pushed, see below). Base: Phase 6 +
 v0.2.0 release (`02bdcda`).
 

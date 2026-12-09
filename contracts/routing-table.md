@@ -5,7 +5,7 @@ Sources (all read, not assumed): `services/core-cpp/src/ui_texts.hpp`
 (callback builders `cb*`, `kCb*` consts, every `*Keyboard` builder),
 `services/core-cpp/src/dispatcher.cpp` (`Dispatcher::handleCallback` +
 all 18 `cb*` sub-handlers, `registerCommands`, `handleMessage`,
-`handleInlineQuery`), `contracts/ipc.json` v0.3.1 (66 actions),
+`handleInlineQuery`), `contracts/ipc.json` (117 actions at step 8; table rows below predate steps 3–6 additions — see COMMANDS.md for /live, /room, /compass, ML companion rows),
 `UI_INVENTORY.md` / `phase9/` (inventory cross-check).
 ## How to read this table
 

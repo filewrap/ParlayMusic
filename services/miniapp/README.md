@@ -27,8 +27,8 @@ WebSocket with one-time tickets — no polling for room state.
 | Join / snapshot / actions | `POST /api/rooms/{id}/join`, `GET /api/rooms/{id}`, `POST /api/rooms/{id}/actions` |
 | Search | `GET /api/search?q=` |
 | WS ticket + socket | `POST /api/ws-ticket`, `GET /api/rooms/{id}/ws?ticket=` |
-| ML picks (placeholder until Compass lands) | `GET /api/ml/picks` |
-| Compass preferences/feedback/reset/delete | `/api/compass*` (501 until step 5) |
+| ML picks | `GET /api/ml/picks` |
+| Compass preferences/feedback/reset/delete | `/api/compass*` |
 
 Personal rooms play through the synchronized YouTube player
 (authoritative server timeline, consent-gated local playback).
@@ -58,8 +58,8 @@ npm run dev                 # vite dev server (?api= overrides origin)
 
 ## Honest state
 
-- Compass/ML picks are wired to the API but return
-  `not_configured` / 501 until the Compass step lands — no
-  fake picks are shown.
+- Compass/ML picks are wired through backend-go to ml-python
+  (steps 5–6); when ml-python is down they answer unavailable —
+  no fake picks are shown.
 - Group-room playback drives the VC through the backend
   bridge; live VC proof needs a real group voice chat.
