@@ -17,16 +17,17 @@ import (
 	"parlay/backend-go/internal/voice"
 )
 
-// allContractActions is the full 92-action surface: the 56 IPC
+// allContractActions is the full 106-action surface: the 56 IPC
 // actions of FINAL-ARCHITECTURE.md §10.1 plus the 9 OD-3 actions
 // of phase3/actions-inventory.md §9 (E1–E7, E9, E12) plus
 // quality.get (the Opus quality surface: effective-config read
 // for /quality and the settings-panel quality section) plus
 // vc.play_next, download.cancel_chat, vc.card (rows 67–69) plus
-// po.status (row 70, PO-token health) plus the 16 step-5
-// compass.*/membership.*/activity.* actions plus the 6
-// livevoice.* actions (Gemini Live voice, unification step 3).
-// It mirrors contracts/uds-protocol.md §4 exactly; if
+// po.status (row 70, PO-token health) plus the 6 livevoice.*
+// actions (rows 71–76, Gemini Live voice, unification step 3)
+// plus the 16 step-5 compass.*/membership.*/activity.* actions
+// (rows 77–92) plus the 14 step-4 listenroom.* actions (rows
+// 93–106). It mirrors contracts/uds-protocol.md §4 exactly; if
 // the protocol table grows, this list must grow with it.
 var allContractActions = []string{
 	// 56 contract actions (§10.1).
@@ -58,16 +59,23 @@ var allContractActions = []string{
 	// Rows 67–70 (play-next, per-chat download cancel, card
 	// report, PO-token health).
 	"vc.play_next", "download.cancel_chat", "vc.card", "po.status",
-	// Step 5: Compass broker + membership/activity (16 actions).
+	// Rows 77–92: Compass broker + membership/activity (16 actions).
 	"compass.prefs", "compass.status", "compass.suggestions",
 	"compass.feedback", "compass.reset", "compass.delete",
 	"compass.consent", "compass.event", "compass.delivery_result",
 	"membership.event", "membership.list",
 	"activity.update", "activity.get", "activity.list",
 	"activity.transport", "activity.reset",
-	// Step 3: Gemini Live voice (6 actions).
+	// Rows 71–76: Gemini Live voice (6 actions).
 	"livevoice.join", "livevoice.leave", "livevoice.status",
 	"livevoice.persona", "livevoice.transport", "livevoice.participant",
+	// Rows 93–106 (step 4 listen rooms, 14 actions).
+	"listenroom.create", "listenroom.ensure_group", "listenroom.end_group",
+	"listenroom.set_recovering", "listenroom.publish_playback",
+	"listenroom.join", "listenroom.state", "listenroom.action",
+	"listenroom.list", "listenroom.membership",
+	"listenroom.callback_create", "listenroom.callback_get",
+	"listenroom.callback_result", "listenroom.dm_consent",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -79,8 +87,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 92 {
-		t.Fatalf("allContractActions has %d entries, want 92 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 106 {
+		t.Fatalf("allContractActions has %d entries, want 106 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -117,10 +125,10 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 
 	registerAll(server, deps)
 
-	// Exactly 92 contract actions + the protocol-level ping.
+	// Exactly 106 contract actions + the protocol-level ping.
 	actions := server.Actions()
-	if len(actions) != 93 {
-		t.Fatalf("registered %d actions, want 93 (92 contract + ping): %v", len(actions), actions)
+	if len(actions) != 107 {
+		t.Fatalf("registered %d actions, want 107 (106 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {
@@ -137,7 +145,7 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 	}
 	for _, a := range actions {
 		if !want[a] {
-			t.Errorf("unexpected registered action %q (not in the 92-action contract list)", a)
+			t.Errorf("unexpected registered action %q (not in the 106-action contract list)", a)
 		}
 	}
 }

@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -48,6 +49,7 @@ import (
 	"parlay/backend-go/internal/handlers"
 	"parlay/backend-go/internal/httpapi"
 	"parlay/backend-go/internal/library"
+	"parlay/backend-go/internal/listenroom"
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/netease"
 	"parlay/backend-go/internal/quality"
@@ -210,6 +212,9 @@ func run() error {
 	}
 
 	deps := app.New(st, cfg, reg, voiceMgr, server, rooms, lyr)
+	deps.ListenRoom = makeListenRoom(server, deps)
+	deps.ListenRoom.Start()
+	defer deps.ListenRoom.Stop()
 
 	registerAll(server, deps)
 
@@ -220,6 +225,23 @@ func run() error {
 	// disables it; a bind failure is logged loudly but does not
 	// take the voice path down with it.
 	httpSrv := httpapi.New(server, rooms, library.SharedIndex(), cfg.ResolveMiniAppDir())
+	// Step 4 gateway: initData-authenticated /api/* (rooms, search,
+	// WS presence, Compass via the step-5 broker; /api/ml/picks
+	// stays not_configured until the step 6 Parlay-ML merge). Origins: explicit
+	// allowlist, else the Mini App URL origin, else same-origin.
+	origins := cfg.Backend.AllowedOrigins
+	if len(origins) == 0 && cfg.Backend.MiniAppURL != "" {
+		if u, err := url.Parse(cfg.Backend.MiniAppURL); err == nil && u.Host != "" {
+			origins = []string{u.Scheme + "://" + u.Host}
+		}
+	}
+	if err := httpSrv.EnableListenRoom(deps.ListenRoom, cfg.Backend.BotToken, origins, roomSearch(server), compassGateway{server: server}); err != nil {
+		log.Printf("backend-go: WARNING listen-room gateway not enabled (%v)", err)
+	} else if cfg.Backend.BotToken == "" {
+		log.Printf("backend-go: WARNING listen-room gateway disabled (BOT_TOKEN unset); /api/* answers 503")
+	} else {
+		log.Printf("backend-go: listen-room gateway enabled (origins %v)", origins)
+	}
 	if cfg.Backend.HTTPAddr != "" {
 		go func() {
 			if err := httpSrv.Start(cfg.Backend.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -275,4 +297,9 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	quality.Register(server, deps)
 	// Step 5: Compass broker + membership/activity intake.
 	compass.Register(server, deps.Store, deps.Config.Backend.DataDir)
+	// Step 4: listen-room authority (14 listenroom.* actions).
+	if deps.ListenRoom == nil {
+		deps.ListenRoom = makeListenRoom(server, deps)
+	}
+	listenroom.Register(server, deps.ListenRoom)
 }

@@ -266,6 +266,25 @@ type BackendConfig struct {
 	// answers / with an honest 503 naming the missing build.
 	// Env override PARLAY_MINIAPP_DIR.
 	MiniAppDir string `toml:"miniapp_dir"`
+	// Step 4 listen rooms / Mini App gateway. BotToken is env-only
+	// in production (BOT_TOKEN, the same credential the core uses;
+	// the gateway needs it to validate Telegram initData HMAC).
+	// Empty disables the authenticated gateway endpoints (they
+	// answer 503) — rooms never run unauthenticated, mirroring
+	// Parlay where rooms+gateway are disabled without BOT_TOKEN.
+	BotToken string `toml:"-"`
+	// MiniAppURL is the public HTTPS Mini App URL (PARLAY_MINI_APP_URL);
+	// its origin seeds AllowedOrigins when that is unset.
+	MiniAppURL string `toml:"mini_app_url"`
+	// AllowedOrigins is the exact-origin CORS/WS allowlist
+	// (PARLAY_ALLOWED_ORIGINS, comma-separated HTTPS origins;
+	// loopback http allowed for dev). Empty = derive from
+	// MiniAppURL; both empty = same-origin only (no Origin header
+	// required to match, CORS never emitted).
+	AllowedOrigins []string `toml:"allowed_origins"`
+	// BotUsername (PARLAY_BOT_USERNAME, no @) builds
+	// https://t.me/<bot>?startapp=<room> room links.
+	BotUsername string `toml:"bot_username"`
 }
 
 // IPCConfig is the core-owned [ipc] table (Q6, Phase 4): the UDS
@@ -700,4 +719,15 @@ func applyEnv(c *Config) {
 	setStr("AUDD_API_TOKEN", &c.Backend.AuddAPIToken)
 	setStr("PARLAY_HTTP_ADDR", &c.Backend.HTTPAddr)
 	setStr("PARLAY_MINIAPP_DIR", &c.Backend.MiniAppDir)
+	setStr("BOT_TOKEN", &c.Backend.BotToken)
+	setStr("PARLAY_MINI_APP_URL", &c.Backend.MiniAppURL)
+	setStr("PARLAY_BOT_USERNAME", &c.Backend.BotUsername)
+	if v, ok := os.LookupEnv("PARLAY_ALLOWED_ORIGINS"); ok && strings.TrimSpace(v) != "" {
+		c.Backend.AllowedOrigins = nil
+		for _, o := range strings.Split(v, ",") {
+			if o = strings.TrimSpace(o); o != "" {
+				c.Backend.AllowedOrigins = append(c.Backend.AllowedOrigins, o)
+			}
+		}
+	}
 }

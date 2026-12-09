@@ -8,6 +8,9 @@
 #             image required a prebuilt libparlay_dsp.so in the
 #             checkout (target/ is gitignored — same fresh-clone
 #             break, now fixed here).
+#   miniapp   React Mini App (services/miniapp) built with npm ci;
+#             dist/ is copied into the runtime image and served by
+#             the backend (PARLAY_MINIAPP_DIR=/app/miniapp/dist).
 #   build     Go 1.26 + cgo against both libraries above.
 #   runtime   slim Debian + ffmpeg + the yt-dlp daemon venv.
 #
@@ -55,6 +58,19 @@ WORKDIR /src
 COPY services/parlay-dsp ./services/parlay-dsp
 RUN cd services/parlay-dsp && cargo build --release --locked
 
+FROM node:24-bookworm-slim AS miniapp
+ARG http_proxy
+ARG https_proxy
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG no_proxy
+ARG NO_PROXY
+WORKDIR /src/services/miniapp
+COPY services/miniapp/package.json services/miniapp/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY services/miniapp ./
+RUN npm run build
+
 FROM golang:1.26-bookworm AS build
 ARG http_proxy
 ARG https_proxy
@@ -93,9 +109,11 @@ COPY --from=build /src/refs/ntgcalls/shared-output/lib/libntgcalls.so /app/lib/l
 # directly (hand-rolled FFI — symphonia 0.5 has no Opus codec).
 COPY --from=build /src/services/parlay-dsp/target/release/libparlay_dsp.so /app/lib/libparlay_dsp.so
 COPY scripts/yt_dlp_worker.py /app/scripts/yt_dlp_worker.py
+COPY --from=miniapp /src/services/miniapp/dist /app/miniapp/dist
 RUN python3 -m venv /app/scripts/yt-dlp-venv \
     && /app/scripts/yt-dlp-venv/bin/pip install -q 'yt-dlp==2026.12.06'
 ENV PARLAY_DATA_DIR=/data
+ENV PARLAY_MINIAPP_DIR=/app/miniapp/dist
 ENV LD_LIBRARY_PATH=/app/lib
 HEALTHCHECK --interval=5s --timeout=5s --retries=12 --start-period=10s \
   CMD test -S /data/parlay-backend.sock || exit 1

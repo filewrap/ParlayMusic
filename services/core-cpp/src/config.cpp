@@ -395,6 +395,7 @@ void applyLegacyEnv(Config& c) {
     c.ping_img = envStr("PING_IMG");
     c.default_thumbnail = envStr("PARLAY_DEFAULT_THUMBNAIL");
     c.updates_url = envStr("PARLAY_UPDATES_URL");
+    c.mini_app_url = envStr("PARLAY_MINI_APP_URL");
     c.support_url = envStr("PARLAY_SUPPORT_URL");
     if (c.support_url.empty() && !c.support_chat.empty()) {
         std::string sc = c.support_chat;

@@ -218,6 +218,7 @@ struct Config {
     // behaviour (text card when the track has no thumbnail).
     std::string default_thumbnail;  // PARLAY_DEFAULT_THUMBNAIL
     std::string updates_url;    // PARLAY_UPDATES_URL (updates channel)
+    std::string mini_app_url;   // PARLAY_MINI_APP_URL (step 4 Mini App; room links)
     std::string support_url;    // PARLAY_SUPPORT_URL (falls back to
                                 // https://t.me/<SUPPORT_CHAT>)
     std::string source_url;     // PARLAY_SOURCE_URL (repo, e.g.

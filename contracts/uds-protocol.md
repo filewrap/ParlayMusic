@@ -134,7 +134,7 @@ uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
 in-flight responses. See §6.
 
-## §4. Action table — all 68 contract actions
+## §4. Action table — all 106 contract actions
 
 Payload/response shapes are exactly `contracts/ipc.json`
 `actions/<name>` (request / response objects, `Track` /
@@ -232,6 +232,39 @@ keep working.
 | 74 | `livevoice.persona` | `chat_id`; POST only: `template_index` (1–30), `persona` (custom text, `""` clears) | `chat_id`, `template_index`, `template_label`, `voice`, `gender`, `persona_custom`, `templates` ([{index,label,voice,gender,selected}] ×30), `applies` (now\|next_join) | 10 s |
 | 75 | `livevoice.transport` | `chat_id`; POST only: `transport` (auto\|token\|apikey) | live status | 10 s |
 | 76 | `livevoice.participant` | `chat_id`, `user_id`, `name`, `audio_source_id`, `action` (joined\|left\|updated), `is_speaking` | `chat_id`, `participants`, `speaker` | 10 s |
+| 77 | `compass.prefs` | `user_id`, `op`, `count`, `enabled`, `quiet_start`, `quiet_end`, `timezone`, `is_private` | `preference`, `op` | 30 s |
+| 78 | `compass.status` | `user_id` | `model_version`, `preference`, `consent` | 30 s |
+| 79 | `compass.suggestions` | `user_id`, `limit` | `items` | 30 s |
+| 80 | `compass.feedback` | `user_id`, `token`, `track_id`, `positive`, `event_id` | `accepted` | 30 s |
+| 81 | `compass.reset` | `user_id` | `ok` | 30 s |
+| 82 | `compass.delete` | `user_id` | `ok` | 30 s |
+| 83 | `compass.consent` | `user_id`, `eligible` | `ok`, `eligible` | 30 s |
+| 84 | `compass.event` | `user_id`, `track_id`, `event_type`, `event_id`, `context`, `track` | `accepted` | 30 s |
+| 85 | `compass.delivery_result` | `delivery_id`, `user_id`, `ok`, `blocked` | `ok`, `forwarded` | 30 s |
+| 86 | `membership.event` | `account_id`, `action`, `chat_id`, `chat_title`, `adder_id`, `adder_name`, `at` | `audit` | 30 s |
+| 87 | `membership.list` | `limit` | `audit` | 30 s |
+| 88 | `activity.update` | `account_id`, `chat_id`, `call_id`, `access_hash`, `call_state`, `membership`, `transport`, `version`, `unavailable_reason` | `activity`, `status_text`, `notify_unavailable` | 30 s |
+| 89 | `activity.get` | `account_id`, `chat_id` | `found`, `activity`, `status_text` | 30 s |
+| 90 | `activity.list` | `account_id` | `activity` | 30 s |
+| 91 | `activity.transport` | `account_id`, `chat_id`, `connected` | `activity`, `status_text`, `notify_unavailable` | 30 s |
+| 92 | `activity.reset` | `account_id` | `ok` | 30 s |
+| 93 | `listenroom.create` | `owner_id`, `invited_id?`, `duration?` | `room` (ListenRoomSnapshot), `room_url` | 10 s |
+| 94 | `listenroom.ensure_group` | `chat_id`, `call_id`, `owner_id`, `member`, `authority` | `room`, `room_url` | 10 s |
+| 95 | `listenroom.end_group` | `chat_id`, `reason` | `ok` | 10 s |
+| 96 | `listenroom.set_recovering` | `chat_id`, `reason` | `ok` | 10 s |
+| 97 | `listenroom.publish_playback` | `chat_id`, `playback` | `ok` | 10 s |
+| 98 | `listenroom.join` | `room_id`, `user`, `password?`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 99 | `listenroom.state` | `room_id`, `user_id`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 100 | `listenroom.action` | `room_id`, `user_id`, `action_id`, `expected_revision`, `action`, `payload` | `room` or `status:pending`, `room_url` | 95 s* |
+| 101 | `listenroom.list` | `user_id` | `rooms` | 10 s |
+| 102 | `listenroom.membership` | `user_id`, `chat_id`, `member`, `authority`, `ttl_sec?` | `ok` | 10 s |
+| 103 | `listenroom.callback_create` | `owner_id`, `kind`, `payload` | `token`, `callback_data` | 10 s |
+| 104 | `listenroom.callback_get` | `token`, `user_id` | `callback` | 10 s |
+| 105 | `listenroom.callback_result` | `token`, `result` | `result` | 10 s |
+| 106 | `listenroom.dm_consent` | `user_id`, `eligible?` | `eligible` | 10 s |
+
+\* `listenroom.action` group playback confirms against the VC
+runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
 
 \* Download actions: the old HTTP call sites passed an explicit
 120 s timeout for `download.*` POSTs. That explicit value still
@@ -239,8 +272,15 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 76): `ping`, empty payload,
+Protocol-level action (NOT one of the 106): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
+
+Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
+77–92 are step 5 compass.*/membership.*/activity.* (Compass
+broker + membership/activity intake — documented in
+`contracts/ipc.json` at step 5, table rows added at the step 4
+merge; 30 s = the core `vcCall` budget); rows 93–106 are step 4
+listenroom.* (listen-room authority). 70 + 6 + 16 + 14 = 106.
 
 Live status (rows 71–73, 75; unification step 3, Gemini Live
 voice): `chat_id`, `running`, `state`
