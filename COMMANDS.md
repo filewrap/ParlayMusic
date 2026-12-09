@@ -93,6 +93,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/new` | `<station>` | admin | `radio.start` (group only) |
 | `/destroy` | — | admin | `radio.stop` (group only) |
 | `/manage` | — | admin | `radio.status` card (group only; no listener counts — the backend reports 0 always, no listener accounting exists, so the card omits them) |
+| `/room` | `[5m-24h]` | E | listen room (step 4): DM creates a personal room (reply invites that user), group ensures the group room; rich room card + Open room Mini App link + owner pause/resume/skip callbacks (`listenroom.*`) |
+| `/rooms` | — | E | list caller's active listen rooms with Open buttons (`listenroom.list`) |
 | `/share` | `<song>` | E | `share.create` → anonymous link; core keeps creator→token mapping for `/start share_<token>` and My Link |
 | `/engine` | `[anything]` | admin | retired — answers that there is one unified backend and no engine to switch (arguments ignored) |
 

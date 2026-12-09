@@ -1007,6 +1007,18 @@ private:
 
     // Handlers: playback / queue.
     void onStart(const CommandContext& ctx);
+    // Step 4 listen rooms (Parlay bot.py companion surface).
+    void onRoom(const CommandContext& ctx);
+    void onRooms(const CommandContext& ctx);
+    void cbListenRoom(const TgCallbackQuery& cq, const std::string& token);
+    std::string listenRoomCallback(int64_t owner_id, const std::string& kind,
+                                   const Json& payload);
+    std::string roomUrlFor(const Json& data, const std::string& room_id);
+    void sendRoomCard(const CommandContext& ctx, const Json& data);
+    // Live TDLib membership/authority for a group user; also caches
+    // the fact in the backend for Mini App gateway checks.
+    void verifiedGroupFacts(int64_t chat_id, int64_t user_id, bool& member,
+                            bool& authority);
     void onHelp(const CommandContext& ctx);
     void onPlay(const CommandContext& ctx);
     void onMix(const CommandContext& ctx);

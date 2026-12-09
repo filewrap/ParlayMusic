@@ -374,6 +374,11 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onReplay(c); });
     add({"player"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onPlayer(c); });
+    // Listen rooms (step 4): personal in DM, group room in groups.
+    add({"room"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onRoom(c); });
+    add({"rooms"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onRooms(c); });
     add({"lyrics", "lyric"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onLyrics(c); });
     add({"recognize"}, Scope::Any, Perm::Everyone,
@@ -2632,6 +2637,30 @@ void Dispatcher::processPendingWork() {
 
 // Main-thread handling of one dequeued backend event.
 void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
+    if (event == "ListenRoomReentry") {
+        // Backend asks the room owner to approve a kicked member's
+        // re-entry: DM with the owner-bound approve button.
+        const Json* owner = data.find("owner_id");
+        const Json* user = data.find("user_id");
+        const Json* cb = data.find("callback_data");
+        const Json* url = data.find("room_url");
+        int64_t owner_id = owner ? owner->asInt() : 0;
+        if (owner_id == 0) return;
+        std::string text = "User " +
+            std::to_string(user ? user->asInt() : 0) +
+            " requests re-entry to your room.";
+        InlineKeyboard kb;
+        if (cb && !cb->asString().empty())
+            kb.push_back({InlineButton::callback("Approve re-entry",
+                                                 cb->asString(),
+                                                 ButtonStyle::Success)});
+        if (url && !url->asString().empty())
+            kb.push_back({InlineButton::link("Open room", url->asString(),
+                                             ButtonStyle::Primary)});
+        std::string err;
+        tg_.sendMessageHtml(owner_id, text, kb, 0, &err);
+        return;
+    }
     const Json* chat = data.find("chat_id");
     int64_t chat_id = chat ? chat->asInt() : 0;
     if (chat_id == 0) return;
@@ -3048,6 +3077,12 @@ void Dispatcher::onStart(const CommandContext& ctx) {
         return;
     }
     if (isPrivate(ctx)) {
+        // Starting the bot in DM = consent for room companion DMs
+        // (re-entry approvals); failure never breaks /start.
+        ipc_.post("listenroom.dm_consent",
+                  Json::objectOf({{"user_id", Json(uid)},
+                                  {"eligible", Json(true)}}),
+                  10);
         if (!store_.sismember("users", std::to_string(uid))) {
             store_.sadd("users", std::to_string(uid));
             logToLogger("New user: " + std::to_string(uid));
@@ -7875,6 +7910,12 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         answerCb(cq, "🖐️", false);
         return;
     }
+    // Parlay companion callbacks: opaque owner-bound p:<token>.
+    if (cq.data.rfind("p:", 0) == 0 && cq.data.size() > 2) {
+        if (cq.chat_id < 0) noteLastChat(cq.from.id, cq.chat_id);
+        cbListenRoom(cq, cq.data.substr(2));
+        return;
+    }
     std::vector<std::string> parts = splitCb(cq.data);
     if (parts.size() < 2 || parts[0] != "pl") {
         answerCb(cq, "🖐️", false);
@@ -8156,6 +8197,33 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
         tg_.answerInlineQuery(iq.id, Json(Json::Array{}), cache_time, "",
                               "", &err);
     };
+    if (lowerStr(trim(iq.query)) == "room") {
+        // Confirm-to-create: only the initiating user can confirm;
+        // activation is idempotent in the backend callback record.
+        std::string cb = listenRoomCallback(
+            iq.from.id, "activate_room",
+            Json::objectOf({{"duration", Json(int64_t{7200})}}));
+        if (cb.empty()) {
+            answer_empty(0);
+            return;
+        }
+        Json art = inlineArticleResult(
+            "room", "Create a Parlay room",
+            "Confirm to create one personal room",
+            "Parlay room preview. Only the initiating user can "
+            "confirm creation.",
+            "");
+        Json button = Json::objectOf({{"text", Json("Confirm room")},
+                                      {"callback_data", Json(cb)}});
+        Json row = Json(Json::Array{button});
+        art.set("reply_markup",
+                Json::objectOf({{"inline_keyboard",
+                                 Json(Json::Array{row})}}));
+        std::string err;
+        tg_.answerInlineQuery(iq.id, Json(Json::Array{art}), 0, "", "",
+                              &err);
+        return;
+    }
     std::string arg;
     std::string mode = inlineModeOf(iq.query, arg);
     if (mode == "hint") {
@@ -11167,6 +11235,455 @@ std::string TdLibTelegramSender::getUserMention(int64_t user_id) {
     if (name.empty()) return std::to_string(user_id);
     if (!uname.empty()) return name + " (@" + uname + ")";
     return name;
+}
+
+// --- Step 4: listen rooms companion surface (Parlay bot.py) --------------
+// /room [duration] creates a personal room (reply invites that user);
+// in a group it opens/ensures the group room bound to the voice
+// chat. /rooms lists the caller's rooms. Buttons are opaque
+// owner-bound p:<token> callbacks (activate_room / control /
+// reentry, plus join_room / leave_room for the rich room card);
+// inline query "room" offers a confirm-to-create article. The
+// backend (listenroom.*) is the authority; the core only verifies
+// Telegram facts live and renders rich cards.
+
+namespace {
+
+bool parseRoomDuration(const std::string& text, int64_t& seconds_out) {
+    // Parlay parse_duration: one value in s/m/h, 5m..24h.
+    if (text.empty()) {
+        seconds_out = 7200;
+        return true;
+    }
+    char unit = text.back();
+    int64_t mult = 0;
+    if (unit == 's' || unit == 'S') mult = 1;
+    else if (unit == 'm' || unit == 'M') mult = 60;
+    else if (unit == 'h' || unit == 'H') mult = 3600;
+    else return false;
+    std::string digits = text.substr(0, text.size() - 1);
+    if (digits.empty()) return false;
+    for (char c : digits)
+        if (c < '0' || c > '9') return false;
+    int64_t amount = 0;
+    try {
+        amount = std::stoll(digits);
+    } catch (...) {
+        return false;
+    }
+    seconds_out = amount * mult;
+    return seconds_out >= 300 && seconds_out <= 86400;
+}
+
+std::string roomDurationText(int64_t seconds) {
+    if (seconds % 3600 == 0) return std::to_string(seconds / 3600) + " hour(s)";
+    if (seconds % 60 == 0) return std::to_string(seconds / 60) + " minute(s)";
+    return std::to_string(seconds) + " second(s)";
+}
+
+const Json* jsonField(const Json& obj, const std::string& key) {
+    return obj.find(key);
+}
+std::string jsonStr(const Json& obj, const std::string& key) {
+    const Json* v = obj.find(key);
+    return v ? v->asString() : "";
+}
+int64_t jsonInt(const Json& obj, const std::string& key) {
+    const Json* v = obj.find(key);
+    return v ? v->asInt() : 0;
+}
+
+}  // namespace
+
+std::string Dispatcher::listenRoomCallback(int64_t owner_id,
+                                           const std::string& kind,
+                                           const Json& payload) {
+    Json body = Json::objectOf({{"owner_id", Json(owner_id)},
+                                {"kind", Json(kind)},
+                                {"payload", payload}});
+    IpcResult r = ipc_.post("listenroom.callback_create", body, 10);
+    if (!r.ok) return "";
+    return jsonStr(r.data, "callback_data");
+}
+
+std::string Dispatcher::roomUrlFor(const Json& data,
+                                   const std::string& room_id) {
+    std::string url = jsonStr(data, "room_url");
+    if (!url.empty()) return url;
+    if (!bot_username_.empty())
+        return "https://t.me/" + bot_username_ + "?startapp=" + room_id;
+    if (!cfg_.mini_app_url.empty()) {
+        std::string base = cfg_.mini_app_url;
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        return base + "?room=" + room_id;
+    }
+    return "";
+}
+
+void Dispatcher::verifiedGroupFacts(int64_t chat_id, int64_t user_id,
+                                    bool& member, bool& authority) {
+    std::string status = tg_.getChatMemberStatus(chat_id, user_id);
+    member = status == "creator" || status == "administrator" ||
+             status == "member" || status == "restricted";
+    authority = status == "creator" || isOwner(user_id) || isSudo(user_id) ||
+                (member && isChatAdmin(chat_id, user_id));
+    // Cache for Mini App gateway checks (fail-closed when stale).
+    Json body = Json::objectOf({{"user_id", Json(user_id)},
+                                {"chat_id", Json(chat_id)},
+                                {"member", Json(member)},
+                                {"authority", Json(authority)},
+                                {"ttl_sec", Json(int64_t{600})}});
+    ipc_.post("listenroom.membership", body, 10);
+}
+
+void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
+    const Json* room = jsonField(data, "room");
+    if (!room) {
+        replyHtml(ctx, "Room is ready.");
+        return;
+    }
+    std::string room_id = jsonStr(*room, "id");
+    std::string kind = jsonStr(*room, "kind");
+    std::vector<std::string> members;
+    if (const Json* list = jsonField(*room, "members")) {
+        for (const auto& m : list->asArray()) {
+            std::string name = jsonStr(m, "first_name");
+            std::string role = jsonStr(m, "role");
+            if (!name.empty())
+                members.push_back(name + (role.empty() ? "" : " (" + role + ")"));
+        }
+    }
+    std::string now_playing;
+    if (const Json* pb = jsonField(*room, "playback")) {
+        if (const Json* track = jsonField(*pb, "track")) {
+            if (track->find("title")) now_playing = jsonStr(*track, "title");
+        }
+    }
+    std::string name = kind == "group" ? "Group Room" : "Personal Room";
+    std::string classic = "<b>" + ui_texts::htmlEscape(name) + "</b>";
+    if (!now_playing.empty())
+        classic += "\nNow playing: " + ui_texts::htmlEscape(now_playing);
+    classic += "\nListening now: " + std::to_string(members.size());
+    // Join/leave block buttons act as the presser (owner 0 = any
+    // verified human; the backend still gates admission).
+    Json join_payload = Json::objectOf({{"room_id", Json(room_id)}});
+    std::string join_cb = listenRoomCallback(0, "join_room", join_payload);
+    std::string leave_cb = listenRoomCallback(0, "leave_room", join_payload);
+    rich_ui::RichCard card = rich_ui::roomCard(
+        name, members, now_playing, join_cb, leave_cb, classic);
+    InlineKeyboard kb;
+    std::string url = roomUrlFor(data, room_id);
+    if (!url.empty())
+        kb.push_back({InlineButton::link("Open room", url, ButtonStyle::Success)});
+    // Owner-bound playback controls (Parlay _control_buttons).
+    const Json* perms = jsonField(*room, "permissions");
+    bool can_control = perms && perms->find("control") &&
+                       perms->find("control")->asBool();
+    if (can_control) {
+        std::vector<InlineButton> row;
+        const std::pair<const char*, const char*> verbs[] = {
+            {"⏸ Pause", "pause"}, {"▶ Resume", "resume"}, {"⏭ Skip", "skip"}};
+        for (const auto& [label, verb] : verbs) {
+            Json payload = Json::objectOf({{"room_id", Json(room_id)},
+                                           {"verb", Json(verb)}});
+            std::string cb =
+                listenRoomCallback(ctx.message.from.id, "control", payload);
+            if (!cb.empty())
+                row.push_back(InlineButton::callback(
+                    label, cb,
+                    std::string(verb) == "skip" ? ButtonStyle::Primary
+                                                : ButtonStyle::Default));
+        }
+        if (!row.empty()) kb.push_back(row);
+    }
+    card.keyboard = kb;
+    replyRich(ctx, card);
+}
+
+void Dispatcher::onRoom(const CommandContext& ctx) {
+    int64_t uid = ctx.message.from.id;
+    if (isGroup(ctx)) {
+        bool member = false, authority = false;
+        verifiedGroupFacts(ctx.message.chat.id, uid, member, authority);
+        if (!member) {
+            replyHtml(ctx, "Telegram group membership is required for the group room.");
+            return;
+        }
+        std::string err;
+        int32_t call_id = groupCallId(ctx.message.chat.id, err);
+        Json body = Json::objectOf(
+            {{"chat_id", Json(ctx.message.chat.id)},
+             {"call_id", Json(int64_t{call_id > 0 ? call_id : 0})},
+             {"owner_id", Json(uid)},
+             {"member", Json(member)},
+             {"authority", Json(authority)}});
+        IpcResult r = ipc_.post("listenroom.ensure_group", body, 15);
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        sendRoomCard(ctx, r.data);
+        return;
+    }
+    std::vector<std::string> parts = splitArgs(ctx.args);
+    if (parts.size() > 1) {
+        replyHtml(ctx, "Usage: /room [5m-24h]");
+        return;
+    }
+    int64_t duration = 7200;
+    if (!parseRoomDuration(parts.empty() ? "" : parts[0], duration)) {
+        replyHtml(ctx, "Duration must be from 5 minutes to 24 hours (such as 30m).");
+        return;
+    }
+    Json body = Json::objectOf({{"owner_id", Json(uid)},
+                                {"duration", Json(duration)}});
+    if (ctx.message.has_reply_to && ctx.message.reply_from_id > 0 &&
+        ctx.message.reply_from_id != uid) {
+        body.set("invited_id", Json(ctx.message.reply_from_id));
+    }
+    IpcResult r = ipc_.post("listenroom.create", body, 15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* room = jsonField(r.data, "room");
+    std::string room_id = room ? jsonStr(*room, "id") : "";
+    std::string url = roomUrlFor(r.data, room_id);
+    std::string text = "Room ready for " + roomDurationText(duration) + ".";
+    if (!url.empty()) {
+        InlineKeyboard kb = {
+            {InlineButton::link("Open room", url, ButtonStyle::Success)}};
+        replyKb(ctx, text, kb);
+    } else {
+        sendRoomCard(ctx, r.data);
+    }
+}
+
+void Dispatcher::onRooms(const CommandContext& ctx) {
+    Json body = Json::objectOf({{"user_id", Json(ctx.message.from.id)}});
+    IpcResult r = ipc_.post("listenroom.list", body, 15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* rooms = jsonField(r.data, "rooms");
+    if (!rooms || rooms->size() == 0) {
+        replyHtml(ctx, "No active rooms. Create one with /room.");
+        return;
+    }
+    std::string text = "<b>Your rooms</b>";
+    InlineKeyboard kb;
+    for (const auto& room : rooms->asArray()) {
+        std::string kind = jsonStr(room, "kind");
+        const Json* members = jsonField(room, "members");
+        size_t count = members ? members->size() : 0;
+        text += "\n• " + kind + " room — " + std::to_string(count) +
+                " listening";
+        std::string url = roomUrlFor(r.data, jsonStr(room, "id"));
+        if (!url.empty())
+            kb.push_back({InlineButton::link(
+                "Open " + kind + " room", url, ButtonStyle::Success)});
+    }
+    replyKb(ctx, text, kb);
+}
+
+void Dispatcher::cbListenRoom(const TgCallbackQuery& cq,
+                              const std::string& token) {
+    Json get_body = Json::objectOf({{"token", Json(token)},
+                                    {"user_id", Json(cq.from.id)}});
+    IpcResult got = ipc_.post("listenroom.callback_get", get_body, 10);
+    if (!got.ok) {
+        answerCb(cq,
+                 got.error_code == "unauthorized"
+                     ? "This action belongs to another user."
+                     : "This action expired.",
+                 true);
+        return;
+    }
+    const Json* record = jsonField(got.data, "callback");
+    if (!record) {
+        answerCb(cq, "This action expired.", true);
+        return;
+    }
+    std::string kind = jsonStr(*record, "kind");
+    int64_t owner_id = jsonInt(*record, "owner_id");
+    const Json* payload = jsonField(*record, "payload");
+    Json payload_obj = payload ? *payload : Json::objectOf({});
+    const Json* result = jsonField(*record, "result");
+
+    auto save_result = [&](const Json& value) {
+        Json body = Json::objectOf({{"token", Json(token)},
+                                    {"result", value}});
+        return ipc_.post("listenroom.callback_result", body, 10);
+    };
+    auto edit_ready = [&](const std::string& room_id) {
+        std::string url = roomUrlFor(Json::objectOf({}), room_id);
+        InlineKeyboard kb;
+        if (!url.empty())
+            kb.push_back(
+                {InlineButton::link("Open room", url, ButtonStyle::Success)});
+        if (cq.has_message && cq.chat_id != 0 && cq.message_id != 0) {
+            std::string err;
+            tg_.editMessageText(cq.chat_id, cq.message_id,
+                                "Parlay room ready.", kb, &err);
+        }
+        answerCb(cq, url.empty() ? "Room ready." : "Room ready — tap Open room.");
+    };
+
+    try {
+        if (kind == "activate_room") {
+            std::string room_id;
+            if (result && result->find("room_id")) {
+                room_id = jsonStr(*result, "room_id");
+            } else {
+                int64_t duration = jsonInt(payload_obj, "duration");
+                if (duration <= 0) duration = 7200;
+                Json body = Json::objectOf({{"owner_id", Json(owner_id)},
+                                            {"duration", Json(duration)}});
+                IpcResult r = ipc_.post("listenroom.create", body, 15);
+                if (!r.ok) {
+                    answerCb(cq, r.error_message, true);
+                    return;
+                }
+                const Json* room = jsonField(r.data, "room");
+                room_id = room ? jsonStr(*room, "id") : "";
+                IpcResult saved = save_result(
+                    Json::objectOf({{"room_id", Json(room_id)}}));
+                if (saved.ok) {
+                    const Json* saved_result = jsonField(saved.data, "result");
+                    if (saved_result && saved_result->find("room_id"))
+                        room_id = jsonStr(*saved_result, "room_id");
+                }
+            }
+            edit_ready(room_id);
+            return;
+        }
+        if (kind == "control") {
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            std::string verb = jsonStr(payload_obj, "verb");
+            bool member = true, authority = false;
+            if (cq.chat_id < 0)
+                verifiedGroupFacts(cq.chat_id, cq.from.id, member, authority);
+            Json state_body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult state = ipc_.post("listenroom.state", state_body, 15);
+            if (!state.ok) {
+                answerCb(cq, state.error_message, true);
+                return;
+            }
+            const Json* room = jsonField(state.data, "room");
+            int64_t revision = room ? jsonInt(*room, "revision") : 0;
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"action_id", Json("bot-control:" + token)},
+                 {"expected_revision", Json(revision)},
+                 {"action", Json(verb)},
+                 {"payload", Json::objectOf({})},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult r = ipc_.post("listenroom.action", body, 95);
+            if (!r.ok) {
+                answerCb(cq, r.error_message, true);
+                return;
+            }
+            std::string label = verb;
+            if (!label.empty()) label[0] = std::toupper(label[0]);
+            answerCb(cq, label + " sent.");
+            return;
+        }
+        if (kind == "reentry") {
+            if (result && result->find("room_id")) {
+                edit_ready(jsonStr(*result, "room_id"));
+                return;
+            }
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"action_id", Json("bot-reentry:" + token)},
+                 {"expected_revision",
+                  Json(jsonInt(payload_obj, "expected_revision"))},
+                 {"action", Json("approve_reentry")},
+                 {"payload", Json::objectOf(
+                                 {{"user_id",
+                                   Json(jsonInt(payload_obj, "user_id"))}})}});
+            IpcResult r = ipc_.post("listenroom.action", body, 15);
+            if (!r.ok) {
+                answerCb(cq, r.error_message, true);
+                return;
+            }
+            save_result(Json::objectOf({{"room_id", Json(room_id)}}));
+            if (cq.has_message && cq.chat_id != 0 && cq.message_id != 0) {
+                std::string url = roomUrlFor(r.data, room_id);
+                InlineKeyboard kb;
+                if (!url.empty())
+                    kb.push_back({InlineButton::link("Open room", url,
+                                                     ButtonStyle::Success)});
+                std::string err;
+                tg_.editMessageText(cq.chat_id, cq.message_id,
+                                    "Re-entry approved.", kb, &err);
+            }
+            answerCb(cq, "Re-entry approved.");
+            return;
+        }
+        if (kind == "join_room" || kind == "leave_room") {
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            bool member = true, authority = false;
+            if (cq.chat_id < 0)
+                verifiedGroupFacts(cq.chat_id, cq.from.id, member, authority);
+            if (kind == "join_room") {
+                Json user = Json::objectOf(
+                    {{"id", Json(cq.from.id)},
+                     {"first_name", Json(cq.from.first_name)}});
+                Json body = Json::objectOf({{"room_id", Json(room_id)},
+                                            {"user", user},
+                                            {"member", Json(member)},
+                                            {"authority", Json(authority)}});
+                IpcResult r = ipc_.post("listenroom.join", body, 15);
+                answerCb(cq, r.ok ? "Joined the room — tap Open room."
+                                  : r.error_message,
+                         !r.ok);
+                return;
+            }
+            Json state_body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(cq.from.id)},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult state = ipc_.post("listenroom.state", state_body, 15);
+            if (!state.ok) {
+                answerCb(cq, state.error_message, true);
+                return;
+            }
+            const Json* room = jsonField(state.data, "room");
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(cq.from.id)},
+                 {"action_id", Json("bot-leave:" + token + ":" +
+                                    std::to_string(cq.from.id))},
+                 {"expected_revision",
+                  Json(room ? jsonInt(*room, "revision") : int64_t{0})},
+                 {"action", Json("leave")},
+                 {"payload", Json::objectOf({})},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult r = ipc_.post("listenroom.action", body, 15);
+            answerCb(cq, r.ok ? "Left the room." : r.error_message, !r.ok);
+            return;
+        }
+        if (kind == "compass_feedback") {
+            answerCb(cq, "Compass is not configured yet.", true);
+            return;
+        }
+        answerCb(cq, "Unsupported action.", true);
+    } catch (const std::exception& e) {
+        std::cerr << "[cb] listenroom handler threw: " << e.what() << "\n";
+        answerCb(cq, "Room action failed.", true);
+    }
 }
 
 }  // namespace parlay
