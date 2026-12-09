@@ -40,12 +40,49 @@ var (
 	bucketDownloads = []byte("downloads")
 	bucketDLPrefs   = []byte("dlprefs")
 	bucketLibrary   = []byte("library")
+	// Step 4 (listen rooms): authoritative room records, idempotent
+	// action log, Mini App sessions, one-time WS tickets, opaque
+	// companion-bot callbacks, DM consent, and core-verified group
+	// membership cache (Parlay rooms/ + bot.py tables -> bbolt).
+	bucketListenRooms       = []byte("listenrooms")
+	bucketListenRoomActions = []byte("listenroom_actions")
+	bucketMiniAppSessions   = []byte("miniapp_sessions")
+	bucketWSTickets         = []byte("ws_tickets")
+	bucketListenCallbacks   = []byte("listenroom_callbacks")
+	bucketDMConsent         = []byte("bot_dm_consent")
+	bucketMembershipCache   = []byte("listenroom_membership")
 )
 
 var topBuckets = [][]byte{
 	bucketRooms, bucketQueue, bucketVotes, bucketShares,
 	bucketSpotify, bucketSettings, bucketRadio,
 	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
+	bucketListenRooms, bucketListenRoomActions, bucketMiniAppSessions,
+	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
+	bucketMembershipCache,
+}
+
+// Listen-room bucket names for the generic KV surface below. The
+// listenroom package owns the record shapes; the store owns only
+// bucket creation and durability.
+const (
+	BucketListenRooms       = "listenrooms"
+	BucketListenRoomActions = "listenroom_actions"
+	BucketMiniAppSessions   = "miniapp_sessions"
+	BucketWSTickets         = "ws_tickets"
+	BucketListenCallbacks   = "listenroom_callbacks"
+	BucketDMConsent         = "bot_dm_consent"
+	BucketMembershipCache   = "listenroom_membership"
+)
+
+var kvBuckets = map[string][]byte{
+	BucketListenRooms:       bucketListenRooms,
+	BucketListenRoomActions: bucketListenRoomActions,
+	BucketMiniAppSessions:   bucketMiniAppSessions,
+	BucketWSTickets:         bucketWSTickets,
+	BucketListenCallbacks:   bucketListenCallbacks,
+	BucketDMConsent:         bucketDMConsent,
+	BucketMembershipCache:   bucketMembershipCache,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.
@@ -640,4 +677,74 @@ func (s *Store) ClearLibrary() error {
 		_, err := tx.CreateBucket(bucketLibrary)
 		return err
 	})
+}
+
+// --- generic KV (listenroom buckets) ----------------------------------
+// Raw JSON values keyed by caller-chosen strings. Only the named
+// listen-room buckets are reachable this way; every other bucket
+// keeps its typed accessors. Callers serialize compound
+// read-modify-write sequences themselves (listenroom.Service holds
+// one mutex for all room mutations, stronger than Parlay's
+// per-room locks).
+
+func kvBucket(name string) ([]byte, error) {
+	b, ok := kvBuckets[name]
+	if !ok {
+		return nil, fmt.Errorf("store: unknown kv bucket %q", name)
+	}
+	return b, nil
+}
+
+// KVPut stores raw under key in a listen-room bucket.
+func (s *Store) KVPut(bucket, key string, raw []byte) error {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).Put([]byte(key), raw)
+	})
+}
+
+// KVGet returns the raw value for key, or found=false.
+func (s *Store) KVGet(bucket, key string) ([]byte, bool, error) {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return nil, false, err
+	}
+	var out []byte
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		if v := tx.Bucket(name).Get([]byte(key)); v != nil {
+			out = append([]byte(nil), v...)
+		}
+		return nil
+	})
+	return out, out != nil, err
+}
+
+// KVDelete removes key (missing key is not an error).
+func (s *Store) KVDelete(bucket, key string) error {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).Delete([]byte(key))
+	})
+}
+
+// KVList returns every key/value in a listen-room bucket.
+func (s *Store) KVList(bucket string) (map[string][]byte, error) {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]byte{}
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).ForEach(func(k, v []byte) error {
+			out[string(k)] = append([]byte(nil), v...)
+			return nil
+		})
+	})
+	return out, err
 }

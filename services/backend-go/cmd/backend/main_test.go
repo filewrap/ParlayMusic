@@ -17,14 +17,14 @@ import (
 	"parlay/backend-go/internal/voice"
 )
 
-// allContractActions is the full 70-action surface: the 56 IPC
+// allContractActions is the full 84-action surface: the 56 IPC
 // actions of FINAL-ARCHITECTURE.md §10.1 plus the 9 OD-3 actions
 // of phase3/actions-inventory.md §9 (E1–E7, E9, E12) plus
 // quality.get (the Opus quality surface: effective-config read
 // for /quality and the settings-panel quality section) plus
 // vc.play_next, download.cancel_chat, vc.card (rows 67–69) plus
 // po.status (row 70, PO-token health). It mirrors
-// contracts/uds-protocol.md §4 rows 1–70 exactly; if
+// contracts/uds-protocol.md §4 rows 1–84 exactly; if
 // the protocol table grows, this list must grow with it.
 var allContractActions = []string{
 	// 56 contract actions (§10.1).
@@ -56,6 +56,13 @@ var allContractActions = []string{
 	// Rows 67–70 (play-next, per-chat download cancel, card
 	// report, PO-token health).
 	"vc.play_next", "download.cancel_chat", "vc.card", "po.status",
+	// Rows 71–84 (step 4 listen rooms).
+	"listenroom.create", "listenroom.ensure_group", "listenroom.end_group",
+	"listenroom.set_recovering", "listenroom.publish_playback",
+	"listenroom.join", "listenroom.state", "listenroom.action",
+	"listenroom.list", "listenroom.membership",
+	"listenroom.callback_create", "listenroom.callback_get",
+	"listenroom.callback_result", "listenroom.dm_consent",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -67,8 +74,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 70 {
-		t.Fatalf("allContractActions has %d entries, want 70 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 84 {
+		t.Fatalf("allContractActions has %d entries, want 84 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -105,10 +112,10 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 
 	registerAll(server, deps)
 
-	// Exactly 70 contract actions + the protocol-level ping.
+	// Exactly 84 contract actions + the protocol-level ping.
 	actions := server.Actions()
-	if len(actions) != 71 {
-		t.Fatalf("registered %d actions, want 71 (70 contract + ping): %v", len(actions), actions)
+	if len(actions) != 85 {
+		t.Fatalf("registered %d actions, want 85 (84 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {
@@ -125,7 +132,7 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 	}
 	for _, a := range actions {
 		if !want[a] {
-			t.Errorf("unexpected registered action %q (not in the 70-action contract list)", a)
+			t.Errorf("unexpected registered action %q (not in the 84-action contract list)", a)
 		}
 	}
 }

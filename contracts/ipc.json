@@ -12,7 +12,9 @@
         "recognized": "boolean",
         "track": "Track (when recognized)",
         "name": "string",
-        "artists": ["string"],
+        "artists": [
+          "string"
+        ],
         "album": "string",
         "source": "string (spotify|deezer|audd)"
       },
@@ -28,7 +30,9 @@
       },
       "response": {
         "cleared": "boolean",
-        "names": ["string"]
+        "names": [
+          "string"
+        ]
       },
       "service": "backend-go:library",
       "ported": "Phase 3 Wave 2 (OD-3)"
@@ -93,7 +97,9 @@
       "response": {
         "cancelled": "boolean (true when at least one run was live)",
         "chat_id": "ChatId",
-        "run_ids": ["string (backend ids of the cancelled runs)"]
+        "run_ids": [
+          "string (backend ids of the cancelled runs)"
+        ]
       },
       "service": "backend-go:download"
     },
@@ -369,7 +375,9 @@
         "requested_by": "UserId"
       },
       "response": {
-        "tracks": ["Track"],
+        "tracks": [
+          "Track"
+        ],
         "source_track": "Track"
       },
       "service": "backend-go:download",
@@ -1054,6 +1062,214 @@
         "now_playing": "NowPlaying"
       },
       "service": "backend-go:handlers"
+    },
+    "listenroom.create": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.create",
+      "request": {
+        "owner_id": "integer",
+        "invited_id": "integer? (invite-only personal room)",
+        "duration": "integer seconds 300..86400, default 7200"
+      },
+      "response": {
+        "room": "ListenRoomSnapshot {id,kind:personal|group,owner_id,chat_id,revision,state:active|recovering|ended,expires_at,settings{capacity,password_required,owner_lock,queue_all,theme,tv_size},members[{user_id,first_name,photo_url?,role,avatar?,outfit?}],pending_reentry (authority only),playback{track,status,position_seconds,server_time,queue},permissions{manage_settings,queue,control,moderate,close}}",
+        "room_url": "string (t.me startapp or mini_app_url?room=; empty when unconfigured)"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.ensure_group": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.ensure_group",
+      "request": {
+        "chat_id": "ChatId",
+        "call_id": "integer (group call id)",
+        "owner_id": "integer",
+        "member": "boolean (core-verified live via TDLib)",
+        "authority": "boolean (group owner/operator, core-verified)"
+      },
+      "response": {
+        "room": "ListenRoomSnapshot {id,kind:personal|group,owner_id,chat_id,revision,state:active|recovering|ended,expires_at,settings{capacity,password_required,owner_lock,queue_all,theme,tv_size},members[{user_id,first_name,photo_url?,role,avatar?,outfit?}],pending_reentry (authority only),playback{track,status,position_seconds,server_time,queue},permissions{manage_settings,queue,control,moderate,close}}",
+        "room_url": "string"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.end_group": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.end_group",
+      "request": {
+        "chat_id": "ChatId",
+        "reason": "string"
+      },
+      "response": {
+        "ok": "boolean"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.set_recovering": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.set_recovering",
+      "request": {
+        "chat_id": "ChatId",
+        "reason": "string"
+      },
+      "response": {
+        "ok": "boolean (actions then answer room_recovering 409 until publish_playback)"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.publish_playback": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.publish_playback",
+      "request": {
+        "chat_id": "ChatId",
+        "playback": "{track,status,position_seconds,queue} actual VC snapshot"
+      },
+      "response": {
+        "ok": "boolean (marks room active)"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.join": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.join",
+      "request": {
+        "room_id": "string",
+        "user": "{id,first_name,photo_url?}",
+        "password": "string?",
+        "member": "boolean? core-verified",
+        "authority": "boolean? core-verified"
+      },
+      "response": {
+        "room": "ListenRoomSnapshot {id,kind:personal|group,owner_id,chat_id,revision,state:active|recovering|ended,expires_at,settings{capacity,password_required,owner_lock,queue_all,theme,tv_size},members[{user_id,first_name,photo_url?,role,avatar?,outfit?}],pending_reentry (authority only),playback{track,status,position_seconds,server_time,queue},permissions{manage_settings,queue,control,moderate,close}}",
+        "room_url": "string"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.state": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.state",
+      "request": {
+        "room_id": "string",
+        "user_id": "integer",
+        "member": "boolean? core-verified",
+        "authority": "boolean? core-verified"
+      },
+      "response": {
+        "room": "ListenRoomSnapshot {id,kind:personal|group,owner_id,chat_id,revision,state:active|recovering|ended,expires_at,settings{capacity,password_required,owner_lock,queue_all,theme,tv_size},members[{user_id,first_name,photo_url?,role,avatar?,outfit?}],pending_reentry (authority only),playback{track,status,position_seconds,server_time,queue},permissions{manage_settings,queue,control,moderate,close}}",
+        "room_url": "string"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.action": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.action",
+      "request": {
+        "room_id": "string",
+        "user_id": "integer",
+        "action_id": "string 1..128 (idempotent)",
+        "expected_revision": "integer (optimistic concurrency; stale -> stale_revision)",
+        "action": "settings|queue_add|force_play|pause|resume|skip|kick|moderator|request_reentry|approve_reentry|leave|close|appearance",
+        "payload": "object (per action)",
+        "member": "boolean? core-verified",
+        "authority": "boolean? core-verified"
+      },
+      "response": {
+        "room": "ListenRoomSnapshot {id,kind:personal|group,owner_id,chat_id,revision,state:active|recovering|ended,expires_at,settings{capacity,password_required,owner_lock,queue_all,theme,tv_size},members[{user_id,first_name,photo_url?,role,avatar?,outfit?}],pending_reentry (authority only),playback{track,status,position_seconds,server_time,queue},permissions{manage_settings,queue,control,moderate,close}} (or {status:pending} for request_reentry)",
+        "room_url": "string"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.list": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.list",
+      "request": {
+        "user_id": "integer"
+      },
+      "response": {
+        "rooms": [
+          "ListenRoomSnapshot (active rooms the user is a member of)"
+        ]
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.membership": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.membership",
+      "request": {
+        "user_id": "integer",
+        "chat_id": "ChatId",
+        "member": "boolean",
+        "authority": "boolean",
+        "ttl_sec": "integer, default 600"
+      },
+      "response": {
+        "ok": "boolean (cached for gateway group checks; fail-closed when absent/expired)"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.callback_create": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.callback_create",
+      "request": {
+        "owner_id": "integer",
+        "kind": "activate_room|control|compass_feedback|reentry",
+        "payload": "object"
+      },
+      "response": {
+        "token": "string",
+        "callback_data": "string p:<token> (<=64 bytes, owner-bound)"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.callback_get": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.callback_get",
+      "request": {
+        "token": "string",
+        "user_id": "integer (must equal owner)"
+      },
+      "response": {
+        "callback": "{owner_id,kind,payload,result?}"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.callback_result": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.callback_result",
+      "request": {
+        "token": "string",
+        "result": "object (first result wins, idempotent)"
+      },
+      "response": {
+        "result": "object"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
+    },
+    "listenroom.dm_consent": {
+      "from": "Parlay unification step 4 (listen rooms): Parlay rooms/service.py + bot.py companion surface",
+      "method": "UDS listenroom.dm_consent",
+      "request": {
+        "user_id": "integer",
+        "eligible": "boolean? (set when present)"
+      },
+      "response": {
+        "eligible": "boolean"
+      },
+      "service": "backend-go:listenroom",
+      "ported": "Unification step 4"
     }
   },
   "description": "Single contract for all Parlay actions. UDS + JSON: the core calls each action by name over one persistent Unix domain socket (data/parlay-backend.sock); there are no HTTP routes and no per-service endpoints. Error envelope everywhere: {ok:false, error:{code, message}}. Success: {ok:true, data:{...}}.",
@@ -1268,5 +1484,5 @@
       "type": "integer"
     }
   },
-  "version": "0.3.1"
+  "version": "0.4.0"
 }

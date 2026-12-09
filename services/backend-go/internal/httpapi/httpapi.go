@@ -8,16 +8,13 @@
 // the same handler, the same per-chat lock, and the same voice
 // coupling, and answer the same honest errors.
 //
-// AUTH GAP (documented, not hidden): there is no Telegram WebApp
-// initData validation anywhere in-tree — the bot token lives in
-// the core, not the backend, and no helper for it exists — so
-// this server must NOT be exposed directly to the internet. The
-// default listen address is loopback-only (127.0.0.1:8081); a
-// non-loopback address is accepted only behind a reverse proxy
-// the operator trusts, and Start logs a loud warning in that
-// case. Real initData validation (HMAC over the bot token) is a
-// live-test item for the VPS deployment, not something this
-// package fakes with a home-grown scheme.
+// AUTH: the listen-room gateway (gateway.go, step 4) validates
+// Telegram WebApp initData HMAC with BOT_TOKEN and serves only
+// authenticated /api/* routes. The legacy chat-scoped /api/v1
+// endpoints still carry no initData check, so the server as a
+// whole stays loopback-by-default (127.0.0.1:8081) behind a
+// trusted reverse proxy for public Mini App serving; Start logs
+// a loud warning on a non-loopback bind.
 package httpapi
 
 import (
@@ -46,8 +43,9 @@ type Server struct {
 	index    *library.Index
 	miniApp  string // built Mini App bundle dir; "" = none found
 
-	mux  *http.ServeMux
-	http *http.Server
+	mux     *http.ServeMux
+	http    *http.Server
+	gateway *gatewayState
 }
 
 // New builds the server. dispatch is the UDS server the gui.* /
@@ -88,7 +86,7 @@ func (s *Server) Start(addr string) error {
 	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 			if host != "localhost" {
-				log.Printf("httpapi: WARNING listening on non-loopback %s with NO Telegram WebApp initData validation in-tree; put this behind a trusted reverse proxy", addr)
+				log.Printf("httpapi: WARNING listening on non-loopback %s; /api/* gateway is initData-authenticated but legacy /api/v1 is not — put this behind a trusted reverse proxy", addr)
 			}
 		}
 	}

@@ -226,6 +226,23 @@ keep working.
 | 68 | `download.cancel_chat` | `chat_id` | `cancelled`, `chat_id`, `run_ids` | 10 s |
 | 69 | `vc.card` | `chat_id`, `track_id`, `message_id` | `now_playing` | 30 s |
 | 70 | `po.status` | — | `sidecar_url`, `sidecar_reachable`, `cached_tokens`, `newest_token_age_sec`, `oldest_token_age_sec`, `last_mint_at`, `last_mint_age_sec`, `last_403_at`, `last_403_age_sec`, `last_403_path`, `last_403_kind`, `forbidden_count`, `mint_successes`, `mint_failures`, `acceptance`, `visitor_data` | 10 s |
+| 71 | `listenroom.create` | `owner_id`, `invited_id?`, `duration?` | `room` (ListenRoomSnapshot), `room_url` | 10 s |
+| 72 | `listenroom.ensure_group` | `chat_id`, `call_id`, `owner_id`, `member`, `authority` | `room`, `room_url` | 10 s |
+| 73 | `listenroom.end_group` | `chat_id`, `reason` | `ok` | 10 s |
+| 74 | `listenroom.set_recovering` | `chat_id`, `reason` | `ok` | 10 s |
+| 75 | `listenroom.publish_playback` | `chat_id`, `playback` | `ok` | 10 s |
+| 76 | `listenroom.join` | `room_id`, `user`, `password?`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 77 | `listenroom.state` | `room_id`, `user_id`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 78 | `listenroom.action` | `room_id`, `user_id`, `action_id`, `expected_revision`, `action`, `payload` | `room` or `status:pending`, `room_url` | 95 s* |
+| 79 | `listenroom.list` | `user_id` | `rooms` | 10 s |
+| 80 | `listenroom.membership` | `user_id`, `chat_id`, `member`, `authority`, `ttl_sec?` | `ok` | 10 s |
+| 81 | `listenroom.callback_create` | `owner_id`, `kind`, `payload` | `token`, `callback_data` | 10 s |
+| 82 | `listenroom.callback_get` | `token`, `user_id` | `callback` | 10 s |
+| 83 | `listenroom.callback_result` | `token`, `result` | `result` | 10 s |
+| 84 | `listenroom.dm_consent` | `user_id`, `eligible?` | `eligible` | 10 s |
+
+\* `listenroom.action` group playback confirms against the VC
+runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
 
 \* Download actions: the old HTTP call sites passed an explicit
 120 s timeout for `download.*` POSTs. That explicit value still
