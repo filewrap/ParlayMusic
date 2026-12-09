@@ -141,7 +141,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/id` | — | E | this chat's id |
 | `/keyboard` | `[on\|off]` | E | persistent reply keyboard |
 | `/about` | — | E | about card |
-| `/status` | — | E | cached-song status (core keeps no song cache — counts are 0) |
+| `/status` | — | E | cached-song status (core keeps no song cache — counts are 0); in a group, also the assistant VC activity card (call/membership/transport) |
+| `/compass` | `on\|off\|reset\|delete\|count [1-10]\|suggestions` | E | Compass recommendations (step 5): opt-in hourly picks DM'd as a rich card with styled -/+ feedback; `on` needs DM + prior `/start`; inline query `compass` lists picks |
 | `/repo` | — | E | source-code link button |
 | `/json` | — | E | raw update JSON |
 | `/bug` | `<text>` | E | report |

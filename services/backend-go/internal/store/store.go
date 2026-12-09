@@ -9,7 +9,10 @@
 // watch, dislikes, skipcheck), settings, radio, cache (resolved
 // stream URLs + metadata, TTL-aware), downloads (finished download
 // runs), dlprefs (per-user download prefs), library (cached-file
-// index). Values are JSON encodings of the model structs, so the
+// index), plus the step-5 Compass/membership/activity buckets
+// (compass_consent, compass_callbacks, feedback_outbox,
+// membership_audit, vc_activity — see compass_store.go). Values are
+// JSON encodings of the model structs, so the
 // on-disk form stays readable and the store never needs a schema version.
 package store
 
@@ -40,12 +43,23 @@ var (
 	bucketDownloads = []byte("downloads")
 	bucketDLPrefs   = []byte("dlprefs")
 	bucketLibrary   = []byte("library")
+	// Step 5 (Compass + membership/activity): Parlay's bot-state
+	// SQLite (consent + opaque callbacks), the shared feedback
+	// outbox feeding Compass and Parlay-ML, the membership audit
+	// log (was a JSONL file), and VC activity state (was SQLite).
+	bucketCompassConsent   = []byte("compass_consent")
+	bucketCompassCallbacks = []byte("compass_callbacks")
+	bucketFeedbackOutbox   = []byte("feedback_outbox")
+	bucketMembershipAudit  = []byte("membership_audit")
+	bucketVCActivity       = []byte("vc_activity")
 )
 
 var topBuckets = [][]byte{
 	bucketRooms, bucketQueue, bucketVotes, bucketShares,
 	bucketSpotify, bucketSettings, bucketRadio,
 	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
+	bucketCompassConsent, bucketCompassCallbacks, bucketFeedbackOutbox,
+	bucketMembershipAudit, bucketVCActivity,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

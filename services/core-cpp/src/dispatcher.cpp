@@ -431,6 +431,9 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onNow(c); });
     add({"repo"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onRepo(c); });
+    // Step 5: Compass (Parlay companion command).
+    add({"compass"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onCompass(c); });
     add({"download-settings"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onDownloadSettings(c); });
     // Settings / chat settings / autoplay / channel play.
@@ -2635,6 +2638,10 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
     const Json* chat = data.find("chat_id");
     int64_t chat_id = chat ? chat->asInt() : 0;
     if (chat_id == 0) return;
+    if (event == "CompassDelivery") {
+        onCompassDelivery(data);
+        return;
+    }
     if (event == "PlayProgress") {
         // Progress for an in-flight /play (resolved / thumbnail /
         // joining): edit that play's status message in place.
@@ -3048,6 +3055,12 @@ void Dispatcher::onStart(const CommandContext& ctx) {
         return;
     }
     if (isPrivate(ctx)) {
+        // Step 5: /start in DM is private-delivery consent for
+        // Compass (Parlay bot_dm_consent). Best-effort: a down
+        // backend must not break /start; /compass on re-checks.
+        vcCall(ctx, "compass.consent",
+               Json::objectOf({{"user_id", Json(uid)},
+                               {"eligible", Json(true)}}));
         if (!store_.sismember("users", std::to_string(uid))) {
             store_.sadd("users", std::to_string(uid));
             logToLogger("New user: " + std::to_string(uid));
@@ -7545,13 +7558,50 @@ void Dispatcher::onAbout(const CommandContext& ctx) {
 
 void Dispatcher::onStatus(const CommandContext& ctx) {
     // Music163bot's /status counts cached songs; the core keeps no
-    // song cache, so the counts are honestly zero.
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kStatusText,
-                                 {{"total", "0"},
-                                  {"chat", std::to_string(ctx.message.chat.id)},
-                                  {"chatCount", "0"},
-                                  {"userID", std::to_string(ctx.message.from.id)},
-                                  {"userCount", "0"}}));
+    // song cache, so the counts are honestly zero. Step 5 adds the
+    // VC activity line (Parlay _cmd_status -> activity.status_text)
+    // as a rich card in groups.
+    std::string classic = ui_texts::fmt(
+        ui_texts::kStatusText,
+        {{"total", "0"},
+         {"chat", std::to_string(ctx.message.chat.id)},
+         {"chatCount", "0"},
+         {"userID", std::to_string(ctx.message.from.id)},
+         {"userCount", "0"}});
+    if (!isGroup(ctx) || assistant_id_ == 0) {
+        replyHtml(ctx, classic);
+        return;
+    }
+    IpcResult r = vcCall(ctx, "activity.get",
+                         Json::objectOf({{"account_id", Json(assistant_id_)},
+                                         {"chat_id", Json(ctx.message.chat.id)}}));
+    if (!r.ok) {
+        replyHtml(ctx, classic);
+        return;
+    }
+    std::string status_text = "No activity recorded for this chat.";
+    if (const Json* st = r.data.find("status_text"))
+        status_text = st->asString();
+    bool call_active = false;
+    std::vector<std::pair<std::string, std::string>> rows;
+    if (const Json* row = r.data.find("activity")) {
+        auto field = [&](const char* key) {
+            const Json* v = row->find(key);
+            return v ? v->asString() : std::string();
+        };
+        call_active = field("call_state") == "active";
+        rows.push_back({"Call", field("call_state")});
+        rows.push_back({"Account", field("membership")});
+        const Json* transport = row->find("transport");
+        rows.push_back({"Transport", transport && transport->asBool()
+                                         ? "connected"
+                                         : "disconnected"});
+        if (const Json* cid = row->find("call_id"); cid && cid->asInt() != 0)
+            rows.push_back({"Call id", std::to_string(cid->asInt())});
+    }
+    replyRich(ctx, rich_ui::activityCard(call_active, status_text, rows,
+                                         classic + "\n" +
+                                             ui_texts::htmlEscape(status_text)));
 }
 
 void Dispatcher::onNow(const CommandContext& ctx) {
@@ -7854,6 +7904,433 @@ void Dispatcher::onStreamStatus(const CommandContext& ctx) {
                         ").\n" + ui_texts::htmlEscape(tail));
 }
 
+// --- Step 5: Compass + membership/activity --------------------------------
+// Ported from Parlay bot.py (companion /compass + feedback callbacks
+// + hourly delivery), membership/ (watcher/notifier/audit) and
+// activity.py (VC activity state). The backend broker
+// (internal/compass) owns consent, callback tokens, the audit and
+// activity buckets, and the ml-python connection; core is the only
+// Telegram talker and every surface here is a rich card.
+
+namespace {
+// Membership classification (Parlay watcher user_added/user_joined
+// vs user_left/user_kicked, in TDLib status terms).
+bool statusInChat(const std::string& status) {
+    return status == "creator" || status == "administrator" ||
+           status == "member" || status == "restricted";
+}
+}  // namespace
+
+void Dispatcher::setAssistantId(int64_t id) {
+    assistant_id_ = id;
+    if (id == 0) return;
+    // Connected transport never survives a restart (Parlay
+    // ActivityTracker.start clears transport for the account).
+    CommandContext fake;
+    vcCall(fake, "activity.reset",
+           Json::objectOf({{"account_id", Json(id)}}));
+}
+
+rich_ui::RichCard Dispatcher::compassCardFromItems(const std::string& title,
+                                                  const Json& items) {
+    std::vector<rich_ui::CompassItem> parsed;
+    std::string classic = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+    if (items.isArray()) {
+        int n = 0;
+        for (const auto& item : items.asArray()) {
+            rich_ui::CompassItem ci;
+            if (const Json* v = item.find("title")) ci.title = v->asString();
+            if (const Json* v = item.find("artist")) ci.artist = v->asString();
+            if (const Json* v = item.find("reason")) ci.reason = v->asString();
+            if (const Json* v = item.find("source_url"))
+                ci.source_url = v->asString();
+            if (const Json* v = item.find("plus_token"))
+                if (!v->asString().empty())
+                    ci.plus_callback = "pl:compass:fb:" + v->asString();
+            if (const Json* v = item.find("minus_token"))
+                if (!v->asString().empty())
+                    ci.minus_callback = "pl:compass:fb:" + v->asString();
+            classic += "\n" + std::to_string(++n) + ". " +
+                       ui_texts::htmlEscape(ci.title);
+            parsed.push_back(std::move(ci));
+        }
+    }
+    return rich_ui::compassCard(title, parsed, classic);
+}
+
+void Dispatcher::onCompass(const CommandContext& ctx) {
+    // Parlay bot._command_compass, verbatim semantics and messages.
+    const std::string usage =
+        "Usage: /compass on|off|reset|delete|count [1-10]|suggestions";
+    auto parts = splitArgs(lowerStr(trim(ctx.args)));
+    int64_t uid = ctx.message.from.id;
+    if (parts.empty()) {
+        // Usage plus the caller's current state (status is additive;
+        // the usage line itself is Parlay's).
+        CommandContext fake = ctx;
+        IpcResult r = vcCall(fake, "compass.status",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        std::vector<std::pair<std::string, std::string>> rows;
+        if (r.ok) {
+            if (const Json* pref = r.data.find("preference");
+                pref && !pref->isNull()) {
+                auto flag = [](const Json* v) {
+                    return v && v->asBool() ? "yes" : "no";
+                };
+                rows.push_back({"Enabled", flag(pref->find("enabled"))});
+                if (const Json* c = pref->find("recommendation_count"))
+                    rows.push_back({"Picks per delivery",
+                                    std::to_string(c->asInt())});
+                rows.push_back({"Paused", flag(pref->find("paused"))});
+            } else {
+                rows.push_back({"Enabled", "no (never turned on)"});
+            }
+            if (const Json* mv = r.data.find("model_version"))
+                rows.push_back({"Model", mv->asString()});
+        }
+        replyRich(ctx, rich_ui::settingsCard("Compass", rows, usage,
+                                             InlineKeyboard{},
+                                             ui_texts::htmlEscape(usage)));
+        return;
+    }
+    const std::string& command = parts[0];
+    auto prefs_call = [&](const Json& body, const std::string& done) {
+        IpcResult r = vcCall(ctx, "compass.prefs", body);
+        if (!r.ok) {
+            // Broker bad_request messages are the user-facing
+            // Parlay strings (private-chat / consent / count).
+            if (r.error_code == "bad_request")
+                reply(ctx, r.error_message);
+            else
+                replyError(ctx, r);
+            return;
+        }
+        replyRich(ctx, rich_ui::settingsCard(
+                           "Compass", {{"State", done}}, "",
+                           InlineKeyboard{}, ui_texts::htmlEscape(done)));
+    };
+    if ((command == "on" || command == "off") && parts.size() == 1) {
+        prefs_call(Json::objectOf({{"user_id", Json(uid)},
+                                   {"op", Json(command)},
+                                   {"is_private", Json(isPrivate(ctx))}}),
+                   "Compass is " + command + ".");
+    } else if (command == "count" && parts.size() == 2 &&
+               parts[1].find_first_not_of("0123456789") ==
+                   std::string::npos) {
+        int count = std::stoi(parts[1]);
+        if (count < 1 || count > 10) {
+            reply(ctx, "Compass count must be from 1 to 10.");
+            return;
+        }
+        prefs_call(Json::objectOf({{"user_id", Json(uid)},
+                                   {"op", Json("count")},
+                                   {"count", Json(count)}}),
+                   "Compass will send " + std::to_string(count) +
+                       " recommendation(s).");
+    } else if (command == "reset" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.reset",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) replyError(ctx, r);
+        else reply(ctx, "Compass history controls were reset.");
+    } else if (command == "delete" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.delete",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) replyError(ctx, r);
+        else reply(ctx, "Compass data was deleted.");
+    } else if (command == "suggestions" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.suggestions",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        const Json* items = r.data.find("items");
+        if (!items || !items->isArray() || items->size() == 0) {
+            reply(ctx, "No Compass suggestions are available.");
+            return;
+        }
+        replyRich(ctx, compassCardFromItems("Compass suggestions", *items));
+    } else {
+        reply(ctx, usage);
+    }
+}
+
+void Dispatcher::cbCompass(const TgCallbackQuery& cq,
+                           const std::vector<std::string>& parts) {
+    // pl:compass:fb:<token> — Parlay bot._feedback: owner-bound,
+    // idempotent, "Feedback saved." either way once accepted.
+    if (parts.size() != 4 || parts[2] != "fb" || parts[3].empty()) {
+        answerCb(cq, "This action expired.", true);
+        return;
+    }
+    CommandContext fake;
+    fake.message.chat.id = cq.chat_id;
+    fake.message.from = cq.from;
+    IpcResult r = vcCall(fake, "compass.feedback",
+                         Json::objectOf({{"user_id", Json(cq.from.id)},
+                                         {"token", Json(parts[3])}}));
+    if (!r.ok) {
+        answerCb(cq, r.error_message.empty() ? "Feedback could not be saved."
+                                             : r.error_message,
+                 true);
+        return;
+    }
+    answerCb(cq, "Feedback saved.");
+}
+
+void Dispatcher::onCompassDelivery(const Json& data) {
+    // Hourly picks from ml-python via the broker (the one push
+    // surface): DM the rich card, then report the verdict so a
+    // blocked user is disabled (Parlay bot.deliver False path).
+    const Json* uid = data.find("user_id");
+    const Json* did = data.find("delivery_id");
+    const Json* items = data.find("items");
+    int64_t user_id = uid ? uid->asInt() : 0;
+    std::string delivery_id = did ? did->asString() : "";
+    if (user_id == 0 || delivery_id.empty() || !items) return;
+    std::string title = "Your hourly Compass picks";
+    if (const Json* t = data.find("title"))
+        if (!t->asString().empty()) title = t->asString();
+    rich_ui::RichCard card = compassCardFromItems(title, *items);
+    std::string err;
+    int64_t sent = -1;
+    if (card.ok) {
+        sent = tg_.sendRichMessage(user_id, card.message, card.keyboard, 0,
+                                   &err, card.classic_html);
+    } else {
+        sent = tg_.sendMessageHtml(user_id, card.classic_html, card.keyboard,
+                                   0, &err);
+    }
+    bool ok = sent > 0;
+    if (!ok)
+        std::cerr << "[compass] delivery DM to " << user_id
+                  << " failed: " << err << "\n";
+    CommandContext fake;
+    vcCall(fake, "compass.delivery_result",
+           Json::objectOf({{"delivery_id", Json(delivery_id)},
+                           {"user_id", Json(user_id)},
+                           {"ok", Json(ok)},
+                           {"blocked", Json(!ok)}}));
+}
+
+void Dispatcher::handleInlineCompass(const TgInlineQuery& iq) {
+    // Inline "compass": the caller's suggestions as articles, each
+    // with styled +/- callback buttons (owner-bound tokens). This
+    // is the Compass inline surface; Parlay's inline "room" query
+    // belongs to the listen-rooms step.
+    CommandContext fake;
+    fake.message.from = iq.from;
+    IpcResult r = vcCall(fake, "compass.suggestions",
+                         Json::objectOf({{"user_id", Json(iq.from.id)}}));
+    std::string err;
+    const Json* items = r.ok ? r.data.find("items") : nullptr;
+    if (!items || !items->isArray() || items->size() == 0) {
+        Json results = Json(Json::Array{inlineArticleResult(
+            "compass-none", "No Compass suggestions",
+            "Turn Compass on with /compass on in the bot DM",
+            "No Compass suggestions are available.", "")});
+        tg_.answerInlineQuery(iq.id, results, 0, "", "", &err);
+        return;
+    }
+    Json::Array out;
+    int n = 0;
+    for (const auto& item : items->asArray()) {
+        ++n;
+        std::string title =
+            item.find("title") ? item.find("title")->asString() : "Untitled";
+        std::string reason =
+            item.find("reason") ? item.find("reason")->asString() : "";
+        std::string url = item.find("source_url")
+                              ? item.find("source_url")->asString()
+                              : "";
+        std::string msg = title + (url.empty() ? "" : "\n" + url);
+        Json result = inlineArticleResult(
+            "compass-" + std::to_string(n), title, reason, msg, "");
+        Json::Array row;
+        auto button = [&](const char* label, const char* field) {
+            const Json* tok = item.find(field);
+            if (tok && !tok->asString().empty())
+                row.push_back(Json::objectOf(
+                    {{"text", Json(label)},
+                     {"callback_data",
+                      Json("pl:compass:fb:" + tok->asString())}}));
+        };
+        button(("- " + std::to_string(n)).c_str(), "minus_token");
+        button(("+ " + std::to_string(n)).c_str(), "plus_token");
+        if (!row.empty())
+            result.set("reply_markup",
+                       Json::objectOf({{"inline_keyboard",
+                                        Json(Json::Array{Json(row)})}}));
+        out.push_back(result);
+    }
+    tg_.answerInlineQuery(iq.id, Json(out), 0, "", "", &err);
+}
+
+bool Dispatcher::handleMembershipUpdate(const TgChatMemberUpdate& upd,
+                                        int64_t account_id) {
+    bool was_in = statusInChat(upd.old_status);
+    bool now_in = statusInChat(upd.new_status);
+    if (was_in == now_in) return false;  // promotion/demotion etc.
+    std::string action = now_in ? "added" : "removed";
+    CommandContext fake;
+    fake.message.chat.id = upd.chat_id;
+    Json body = Json::objectOf({
+        {"account_id", Json(account_id)},
+        {"action", Json(action)},
+        {"chat_id", Json(upd.chat_id)},
+        {"chat_title", Json(upd.chat_title)},
+    });
+    if (now_in && upd.actor_user_id != 0) {
+        body.set("adder_id", Json(upd.actor_user_id));
+        body.set("adder_name", Json(upd.actor_name));
+    }
+    IpcResult r = vcCall(fake, "membership.event", body);
+    if (!r.ok) {
+        std::cerr << "[membership] audit append failed for chat "
+                  << upd.chat_id << ": " << r.error_message << "\n";
+        return false;
+    }
+    if (account_id != 0 && account_id == assistant_id_) {
+        // Owner notice through core (Parlay MembershipNotifier):
+        // private rich card, never into the triggering chat.
+        if (cfg_.owner_id != 0) {
+            std::string chat_disp =
+                upd.chat_title.empty()
+                    ? "chat " + std::to_string(upd.chat_id)
+                    : upd.chat_title + " (" + std::to_string(upd.chat_id) +
+                          ")";
+            std::string classic;
+            if (now_in && upd.actor_user_id != 0) {
+                std::string who =
+                    upd.actor_name.empty()
+                        ? "user " + std::to_string(upd.actor_user_id)
+                        : upd.actor_name + " (" +
+                              std::to_string(upd.actor_user_id) + ")";
+                classic = "Your account was added to " +
+                          ui_texts::htmlEscape(chat_disp) + " by " +
+                          ui_texts::htmlEscape(who) + ".";
+            } else if (now_in) {
+                classic = "Your account was added to " +
+                          ui_texts::htmlEscape(chat_disp) +
+                          ", but the adder could not be determined.";
+            } else {
+                classic = "Your account left or was removed from " +
+                          ui_texts::htmlEscape(chat_disp) + ".";
+            }
+            rich_ui::RichCard card = rich_ui::membershipCard(
+                action, upd.chat_title, upd.chat_id, upd.actor_name,
+                now_in ? upd.actor_user_id : 0, classic);
+            std::string err;
+            int64_t sent =
+                card.ok ? tg_.sendRichMessage(cfg_.owner_id, card.message,
+                                              card.keyboard, 0, &err,
+                                              card.classic_html)
+                        : tg_.sendMessageHtml(cfg_.owner_id, classic,
+                                              InlineKeyboard{}, 0, &err);
+            if (sent < 0)
+                std::cerr << "[membership] owner notify failed: " << err
+                          << "\n";
+        }
+        if (!now_in) {
+            // Parlay activity membership_removed.
+            vcCall(fake, "activity.update",
+                   Json::objectOf(
+                       {{"account_id", Json(account_id)},
+                        {"chat_id", Json(upd.chat_id)},
+                        {"membership", Json("left")},
+                        {"transport", Json(false)},
+                        {"unavailable_reason", Json("membership_removed")}}));
+        }
+    }
+    return true;
+}
+
+namespace {
+// Find the chat tracking a group call via activity.list (Parlay
+// _find_by_call). 0 when unknown.
+int64_t chatForCall(Dispatcher& self, int64_t account_id, int64_t call_id,
+                    const std::function<IpcResult(const std::string&,
+                                                  const Json&)>& call) {
+    (void)self;
+    if (call_id == 0) return 0;
+    IpcResult r = call("activity.list",
+                       Json::objectOf({{"account_id", Json(account_id)}}));
+    if (!r.ok) return 0;
+    const Json* rows = r.data.find("activity");
+    if (!rows || !rows->isArray()) return 0;
+    for (const auto& row : rows->asArray()) {
+        const Json* cid = row.find("call_id");
+        const Json* chat = row.find("chat_id");
+        if (cid && chat && cid->asInt() == call_id) return chat->asInt();
+    }
+    return 0;
+}
+}  // namespace
+
+void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
+    if (assistant_id_ == 0) return;
+    CommandContext fake;
+    auto call = [&](const std::string& action, const Json& body) {
+        return vcCall(fake, action, body);
+    };
+    int64_t chat_id = upd.chat_id;
+    if (chat_id == 0)
+        chat_id = chatForCall(*this, assistant_id_, upd.group_call_id, call);
+    if (chat_id == 0) return;  // discovery names the chat later
+    fake.message.chat.id = chat_id;
+    // Previous state decides call_discarded (Parlay: only when the
+    // call was active before).
+    bool was_active = false;
+    IpcResult prev = vcCall(fake, "activity.get",
+                            Json::objectOf({{"account_id", Json(assistant_id_)},
+                                            {"chat_id", Json(chat_id)}}));
+    if (prev.ok) {
+        if (const Json* row = prev.data.find("activity"))
+            if (const Json* st = row->find("call_state"))
+                was_active = st->asString() == "active";
+    }
+    Json body = Json::objectOf({
+        {"account_id", Json(assistant_id_)},
+        {"chat_id", Json(chat_id)},
+        {"call_id", Json(upd.group_call_id)},
+        {"call_state", Json(upd.is_active ? "active" : "inactive")},
+    });
+    if (!upd.is_active) {
+        body.set("membership", Json("left"));
+        body.set("transport", Json(false));
+        if (was_active)
+            body.set("unavailable_reason", Json("call_discarded"));
+    } else if (upd.joined_known) {
+        body.set("membership", Json(upd.is_joined ? "joined" : "left"));
+        if (upd.is_joined) body.set("unavailable_reason", Json(""));
+    }
+    vcCall(fake, "activity.update", body);
+}
+
+void Dispatcher::handleGroupCallParticipant(
+    const TgGroupCallParticipantUpdate& upd) {
+    if (assistant_id_ == 0 || !upd.is_current_user) return;
+    CommandContext fake;
+    auto call = [&](const std::string& action, const Json& body) {
+        return vcCall(fake, action, body);
+    };
+    int64_t chat_id =
+        chatForCall(*this, assistant_id_, upd.group_call_id, call);
+    if (chat_id == 0) return;
+    fake.message.chat.id = chat_id;
+    // Parlay _apply_self: muted and cannot self-unmute = media
+    // revoked (one-shot notify via the broker's reason change).
+    bool media_revoked =
+        upd.is_muted_for_all_users && !upd.can_unmute_self;
+    vcCall(fake, "activity.update",
+           Json::objectOf(
+               {{"account_id", Json(assistant_id_)},
+                {"chat_id", Json(chat_id)},
+                {"membership", Json("joined")},
+                {"unavailable_reason",
+                 Json(media_revoked ? "media_revoked" : "")}}));
+}
+
 // --- Phase 9: callback router (UI_INVENTORY.md §1) -------------------------
 // One namespace, colon-separated, 64-byte hard limit:
 //   pl:<domain>:<verb>[:<arg>…]
@@ -7896,7 +8373,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
     static const char* kKnownDomains[] = {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
-        "lossy", "restart", "dlset", "spotify", "play",
+        "lossy", "restart", "dlset", "spotify", "play", "compass",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -7924,6 +8401,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "restart") cbRestart(cq, parts);
         else if (domain == "dlset") cbDlset(cq, parts);
         else if (domain == "spotify") cbSpotify(cq, parts);
+        else if (domain == "compass") cbCompass(cq, parts);
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {
@@ -8149,6 +8627,10 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
         (maintenanceOn() && !isSudo(iq.from.id))) {
         std::string err;
         tg_.answerInlineQuery(iq.id, Json(Json::Array{}), 0, "", "", &err);
+        return;
+    }
+    if (lowerStr(trim(iq.query)) == "compass") {
+        handleInlineCompass(iq);
         return;
     }
     auto answer_empty = [&](int cache_time) {

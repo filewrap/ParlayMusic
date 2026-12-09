@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"parlay/backend-go/internal/compass"
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
@@ -136,6 +137,11 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 			log.Printf("handlers: vc.play apply bass chat %d: %v", chatID, berr)
 		}
 	}
+	// Compass play ingestion (step 5, Parlay _play_for_user):
+	// ingest + "play" event for the requester, queued or started.
+	// Async and best-effort — ml-python being down never fails a play.
+	compass.Shared(h.deps.Store, h.deps.Server,
+		h.deps.Config.Backend.DataDir).RecordPlayAsync(by, chatID, track)
 	snap, _ := h.rooms.Snapshot(chatID)
 	if !out.Started {
 		return map[string]any{
