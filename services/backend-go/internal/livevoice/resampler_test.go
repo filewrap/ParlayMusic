@@ -49,7 +49,8 @@ func TestResamplerReplyUpsample(t *testing.T) {
 	// 240 mono samples at 24 kHz (10 ms) -> 480 stereo frames.
 	chunk := AudioChunk{PCM: make([]byte, 480), Rate: 24000, Channels: 1}
 	for i := 0; i < 240; i++ {
-		binary.LittleEndian.PutUint16(chunk.PCM[2*i:], uint16(int16(-500)))
+		neg := int16(-500)
+		binary.LittleEndian.PutUint16(chunk.PCM[2*i:], uint16(neg))
 	}
 	frame := Resampler{}.ToCall(chunk)
 	if len(frame.PCM) != CallFrameBytes {
