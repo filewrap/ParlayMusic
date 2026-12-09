@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Parlay — build C++, Go, and Rust components required to run the engine.
-# (Normal development build: compiles core-cpp, backend-go, parlay-dsp, and miniapp).
+# Parlay — build the unified stack's compiled components.
+# (core-cpp, backend-go, parlay-dsp, bgutil sidecar, Mini App bundle.
+# ml-python is not compiled: install.sh creates its venv. Native
+# deps TDLib/ntgcalls come from scripts/fetch-deps.sh — run that
+# first on a fresh clone; this script fails naming it when the
+# libraries are absent.)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +49,10 @@ fi
 if [ -d "$ROOT/services/core-cpp" ]; then
     say "Building C++ core (services/core-cpp)…"
     TDJSON_LIB="$ROOT/lib/libtdjson.so.1.8.69"
+    if [ ! -f "$TDJSON_LIB" ] && [ -f "$ROOT/phase4/tdlib-src/build/libtdjson.so.1.8.69" ]; then
+        TDJSON_LIB="$ROOT/phase4/tdlib-src/build/libtdjson.so.1.8.69"
+    fi
+    [ -f "$TDJSON_LIB" ] || fail "libtdjson not found (lib/ or phase4/tdlib-src/build/) — run ./scripts/fetch-deps.sh first (pinned TDLib 1.8.69 + ntgcalls)"
     if [ ! -f "$ROOT/services/core-cpp/build/CMakeCache.txt" ]; then
         cmake -B "$ROOT/services/core-cpp/build" -DCMAKE_BUILD_TYPE=Release -S "$ROOT/services/core-cpp" \
               -DTDJSON_LIB="$TDJSON_LIB"
@@ -87,10 +95,10 @@ fi
 
 # --- 6. TypeScript Mini App bundle (services/miniapp/dist) --------------------
 if [ -d "$ROOT/services/miniapp" ] && command -v node >/dev/null 2>&1; then
-    if [ ! -f "$ROOT/services/miniapp/dist/app.js" ]; then
+    if [ ! -f "$ROOT/services/miniapp/dist/index.html" ]; then
         say "Building Mini App bundle (services/miniapp)…"
         ( cd "$ROOT/services/miniapp" && ./build.sh )
     fi
 fi
 
-say "Build complete: bin/parlay-backend, bin/parlay-core, lib/libparlay_dsp.so ready."
+say "Build complete: bin/parlay-backend, bin/parlay-core, lib/libparlay_dsp.so, bgutil sidecar, Mini App bundle ready. (ml-python: ./install.sh creates its venv.)"

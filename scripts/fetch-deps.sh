@@ -44,10 +44,13 @@
 # Idempotent: a library whose artifact exists next to a pin marker
 # naming the exact pinned commit + tarball checksum is left alone.
 #
-# Platform: Debian/Ubuntu x86_64. Build prerequisites (checked, with
-# the exact apt line on failure):
-#   TDLib:    cmake g++ gperf libssl-dev zlib1g-dev
-#   ntgcalls: cmake python3 libasound2-dev libpulse-dev
+# Platform: Debian/Ubuntu x86_64. Build prerequisites are checked
+# UP FRONT (before any download) and every missing package is listed
+# with one exact apt line — the VPS proof (step 0) hit cmake/gperf,
+# then ALSA/Pulse, then the X11 family one failed build at a time:
+#   TDLib:    cmake g++ make gperf libssl-dev zlib1g-dev
+#   ntgcalls: cmake make python3 libasound2-dev libpulse-dev
+#             libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev
 #             (plus network for its vendored clang download)
 #   both:     curl tar sha256sum patch
 #
@@ -110,9 +113,54 @@ for arg in "$@"; do
 done
 
 [ "$(uname -m)" = "x86_64" ] || fail "unsupported arch $(uname -m); pins are for Debian/Ubuntu x86_64"
-for tool in curl tar sha256sum; do
-    command -v "$tool" >/dev/null 2>&1 || fail "$tool not found; install with: apt-get install -y curl tar coreutils"
-done
+
+# --- prerequisites, all of them, before any download -----------------------
+# A build that dies at 74% on a missing header wastes the whole
+# compile; list every missing package once, up front.
+MISSING_PKGS=()
+need_cmd() { command -v "$1" >/dev/null 2>&1 || MISSING_PKGS+=("$2"); }
+need_hdr() { [ -f "$1" ] || MISSING_PKGS+=("$2"); }
+need_cmd curl curl; need_cmd tar tar; need_cmd sha256sum coreutils
+if [ "$TARGET" = "all" ] || [ "$TARGET" = "ntgcalls" ]; then
+    need_cmd patch patch
+fi
+if [ "$DOWNLOAD_ONLY" -eq 0 ]; then
+    need_cmd cmake cmake; need_cmd make make
+    if [ "$TARGET" = "all" ] || [ "$TARGET" = "tdlib" ]; then
+        need_cmd g++ g++
+        need_cmd gperf gperf
+        need_hdr /usr/include/openssl/ssl.h libssl-dev
+        need_hdr /usr/include/zlib.h zlib1g-dev
+    fi
+    if [ "$TARGET" = "all" ] || [ "$TARGET" = "ntgcalls" ]; then
+        need_cmd python3 python3
+        need_hdr /usr/include/alsa/asoundlib.h libasound2-dev
+        need_hdr /usr/include/pulse/pulseaudio.h libpulse-dev
+        for hdr_pkg in \
+            "/usr/include/X11/Xlib.h libx11-dev" \
+            "/usr/include/X11/extensions/Xext.h libxext-dev" \
+            "/usr/include/X11/extensions/Xfixes.h libxfixes-dev" \
+            "/usr/include/X11/extensions/Xdamage.h libxdamage-dev" \
+            "/usr/include/X11/extensions/Xrandr.h libxrandr-dev" \
+            "/usr/include/X11/extensions/Xcomposite.h libxcomposite-dev" \
+            "/usr/include/X11/Xcursor/Xcursor.h libxcursor-dev" \
+            "/usr/include/X11/extensions/XInput2.h libxi-dev" \
+            "/usr/include/X11/extensions/XTest.h libxtst-dev"; do
+            need_hdr ${hdr_pkg%% *} ${hdr_pkg##* }
+        done
+    fi
+fi
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+    # Dedupe, keep order.
+    UNIQ_PKGS=()
+    for pkg in "${MISSING_PKGS[@]}"; do
+        case " ${UNIQ_PKGS[*]:-} " in *" $pkg "*) ;; *) UNIQ_PKGS+=("$pkg") ;; esac
+    done
+    fail "missing build prerequisites: ${UNIQ_PKGS[*]}
+Install them all with:
+  sudo apt-get update && sudo apt-get install -y ${UNIQ_PKGS[*]}"
+fi
+say "prerequisites OK (target=$TARGET download_only=$DOWNLOAD_ONLY)"
 
 JOBS="${PARLAY_DEPS_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 [ "$JOBS" -gt 8 ] 2>/dev/null && JOBS=8
@@ -220,10 +268,6 @@ fetch_tdlib() {
         return 0
     fi
 
-    command -v cmake >/dev/null 2>&1 || fail "cmake not found; install with: apt-get install -y cmake g++ gperf libssl-dev zlib1g-dev"
-    command -v gperf >/dev/null 2>&1 || fail "gperf not found; install with: apt-get install -y gperf libssl-dev zlib1g-dev"
-    [ -f /usr/include/openssl/ssl.h ] || fail "OpenSSL headers not found; install with: apt-get install -y libssl-dev"
-    [ -f /usr/include/zlib.h ] || fail "zlib headers not found; install with: apt-get install -y zlib1g-dev"
 
     say "building libtdjson.so.${TDLIB_VERSION} (target tdjson, -j$JOBS; first build takes several minutes)"
     cmake -S "$TDLIB_DIR" -B "$TDLIB_DIR/build" -DCMAKE_BUILD_TYPE=Release
@@ -255,7 +299,6 @@ fetch_ntgcalls() {
     patch_sha="$(sha256sum "$ROOT/$NTG_PATCH" | awk '{print $1}')"
     [ "$patch_sha" = "$NTG_PATCH_SHA256" ] \
         || fail "$NTG_PATCH checksum mismatch: expected $NTG_PATCH_SHA256, got $patch_sha (patch changed? update NTG_PATCH_SHA256 in $0 deliberately)"
-    command -v patch >/dev/null 2>&1 || fail "patch not found; install with: apt-get install -y patch"
 
     local tarball="$CACHE_DIR/ntgcalls-${NTG_COMMIT}.tar.gz"
     local oboe_tarball="$CACHE_DIR/oboe-${NTG_OBOE_COMMIT}.tar.gz"

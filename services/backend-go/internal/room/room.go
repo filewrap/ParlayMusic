@@ -777,7 +777,13 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 
 	// 3. Autoplay pick. The picker runs OUTSIDE the lock (network
 	// I/O); the pick is applied only if the room is still in the
-	// same drained state.
+	// same drained state. The ended track is already popped and
+	// the queue is empty, so clear Playing first: leaving it set
+	// made the re-check below discard every pick as stale (the
+	// pre-existing TestAutoplayDrainAndHistoryCap failure), and
+	// made a track enqueued during the pick look like the current
+	// track in snapshots.
+	m.goIdleLocked(rs)
 	if rs.st.Autoplay && m.picker != nil {
 		if len(rs.st.AutoplayHistory) >= MaxAutoplayHistory {
 			rs.st.AutoplayHistory = nil
@@ -798,10 +804,25 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 		pick, pickErr := picker(ctx, ended, exclude)
 		m.mu.Lock()
 		rs, ok = m.rooms[chatID]
-		if !ok || len(rs.st.Queue) != 0 || rs.st.Playing {
-			// A /play or /stop won while the pick was in flight.
+		if !ok || rs.st.Playing {
+			// A /play won while the pick was in flight (or the
+			// room is gone): the pick is discarded.
 			m.mu.Unlock()
 			return AdvanceOutcome{Kind: AdvanceNoOp}, nil
+		}
+		if len(rs.st.Queue) != 0 {
+			// A track was enqueued while the pick was in flight:
+			// it wins over the pick and starts now, so the room
+			// is never left idle with a waiting queue.
+			reqBy := rs.st.Queue[0].RequestedBy
+			m.activateFrontLocked(rs)
+			track := rs.st.Queue[0].Track
+			if err := m.persistLocked(rs); err != nil {
+				m.mu.Unlock()
+				return AdvanceOutcome{}, err
+			}
+			m.mu.Unlock()
+			return AdvanceOutcome{Kind: AdvanceNext, Track: &track, PreviousTrackID: ended.ID, EndedTrack: &ended, RequestedBy: reqBy, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 		}
 		if pickErr != nil || pick.ID == "" {
 			m.goIdleLocked(rs)

@@ -1,4 +1,16 @@
-# audio-fx-rust — audio effects (IMPLEMENTED)
+# audio-fx-rust — DEAD CODE, port source only (step 8 decision)
+
+> **Not a running service. Do not build, deploy, or wire it.**
+> Its FFmpeg filter chains were ported into `services/parlay-dsp`
+> (the in-process Rust DSP the backend links with `-tags
+> parlaydsp`); `fx.apply` runs there. This tree stays only as the
+> reference the port was made from. It is excluded from
+> docker-compose, build.sh, start.sh, and package-release.sh.
+> The Dockerfile below is kept for history and must not be used
+> to run it. Everything under this banner is the historical
+> 2026-11-02 state.
+
+# audio-fx-rust — audio effects (IMPLEMENTED, historical)
 
 From: cakartamas2010/telegram-music-bot-rust (`main.rs`, single file).
 Pure FFmpeg filter chains, no bot logic: `fx.apply` with

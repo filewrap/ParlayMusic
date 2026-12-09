@@ -22,10 +22,12 @@
 # refs/ntgcalls/shared-output/lib/libntgcalls.so — the exact path
 # the Go cgo link uses.
 #
-# Prerequisites: cmake, make, a C++20 toolchain, and the ALSA +
-# PulseAudio dev headers (the build fails at ~74% on
-# alsa/asoundlib.h and at ~78% on pulse/pulseaudio.h without them:
-#   apt-get install -y libasound2-dev libpulse-dev
+# Prerequisites: cmake, make, python3, a C++20 toolchain, and the
+# ALSA + PulseAudio + X11 dev headers (the build fails mid-compile
+# on alsa/asoundlib.h, pulse/pulseaudio.h, then the X11 family
+# without them — scripts/fetch-deps.sh checks all of these up
+# front; standalone, install:
+#   apt-get install -y cmake make python3 libasound2-dev libpulse-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev
 # On Ubuntu 24.04 libpulse-dev may require downgrading libpulse0 to
 # the exact version it depends on; same SONAME, no ABI change.)
 #
@@ -152,8 +154,8 @@ fi
 # Dev headers: a wiped build host lacks them and the build dies
 # mid-compile at ~74% (alsa/asoundlib.h) / ~78% (pulse/pulseaudio.h);
 # fail early with the exact fix instead (2026-11-05).
-for header in /usr/include/alsa/asoundlib.h /usr/include/pulse/pulseaudio.h; do
-    [ -f "$header" ] || { echo "ERROR: $header not found; install with: apt-get install -y libasound2-dev libpulse-dev" >&2; exit 1; }
+for header in /usr/include/alsa/asoundlib.h /usr/include/pulse/pulseaudio.h /usr/include/X11/Xlib.h /usr/include/X11/extensions/Xext.h /usr/include/X11/extensions/Xfixes.h /usr/include/X11/extensions/Xdamage.h /usr/include/X11/extensions/Xrandr.h /usr/include/X11/extensions/Xcomposite.h /usr/include/X11/Xcursor/Xcursor.h /usr/include/X11/extensions/XInput2.h /usr/include/X11/extensions/XTest.h; do
+    [ -f "$header" ] || { echo "ERROR: $header not found; install with: apt-get install -y libasound2-dev libpulse-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev" >&2; exit 1; }
 done
 
 echo "==> configure"

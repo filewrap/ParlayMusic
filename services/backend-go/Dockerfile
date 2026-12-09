@@ -34,8 +34,12 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG no_proxy
 ARG NO_PROXY
+# X11 family: ntgcalls/WebRTC desktop-capture headers (step 8 —
+# the bare-metal VPS build died on these one at a time; the image
+# installs the same set scripts/fetch-deps.sh checks for).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake curl ca-certificates patch python3 libasound2-dev libpulse-dev \
+    cmake make curl ca-certificates patch python3 libasound2-dev libpulse-dev \
+    libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY scripts/fetch-deps.sh scripts/rebuild-ntgcalls.sh ./scripts/

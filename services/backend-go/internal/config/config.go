@@ -250,13 +250,13 @@ type BackendConfig struct {
 	// (Phase 6): the TypeScript Mini App static bundle, the
 	// /api/v1 state + control endpoints, and the FLAC streaming
 	// endpoint. Default 127.0.0.1:8081 — loopback only. Empty
-	// disables the HTTP server entirely. This is the ONLY gate
-	// the HTTP surface has today: there is no Telegram WebApp
-	// initData validation in-tree (the bot token lives in the
-	// core, not the backend), so a non-loopback address must sit
-	// behind a reverse proxy the operator trusts, and the gap is
-	// a live-test item (see internal/httpapi). Env override
-	// PARLAY_HTTP_ADDR.
+	// disables the HTTP server entirely. The /api/* gateway
+	// validates Telegram initData (step 4); the legacy /api/v1
+	// endpoints are loopback-only at the handler level (step 8),
+	// so a non-loopback address still needs a trusted HTTPS
+	// reverse proxy in front, and that proxy must not forward
+	// /api/v1 (a loopback proxy hop would pass the gate).
+	// Env override PARLAY_HTTP_ADDR.
 	HTTPAddr string `toml:"http_addr"`
 	// MiniAppDir is the directory holding the built Mini App
 	// bundle (services/miniapp/dist). Empty = auto-search
@@ -299,17 +299,29 @@ type IPCConfig struct {
 	SocketPath string `toml:"socket_path"`
 }
 
+// TelegramConfig is the core-owned [telegram] table: the owner id
+// the core's permission model uses (config.cpp checkKnownKeys
+// "telegram" {"owner_id"}). The backend parses it so the shared
+// parlay.toml loads cleanly under both parsers (same reason as
+// [ipc] above) and so ml/compass owner routing can read one value:
+// OWNER_ID / PARLAY_OWNER_ID env wins over the file, exactly as in
+// the core. 0 disables owner access.
+type TelegramConfig struct {
+	OwnerID int64 `toml:"owner_id"`
+}
+
 // Config is the whole effective configuration.
 type Config struct {
 	RateLimit struct {
 		Chat RateLimitConfig `toml:"chat"`
 		User RateLimitConfig `toml:"user"`
 	} `toml:"rate_limit"`
-	Timeouts TimeoutConfig `toml:"timeouts"`
-	Quality  QualityConfig `toml:"quality"`
-	Limits   LimitConfig   `toml:"limits"`
-	Backend  BackendConfig `toml:"backend"`
-	IPC      IPCConfig     `toml:"ipc"`
+	Timeouts TimeoutConfig  `toml:"timeouts"`
+	Quality  QualityConfig  `toml:"quality"`
+	Limits   LimitConfig    `toml:"limits"`
+	Backend  BackendConfig  `toml:"backend"`
+	IPC      IPCConfig      `toml:"ipc"`
+	Telegram TelegramConfig `toml:"telegram"`
 
 	// Source is the parlay.toml path that was loaded, or the
 	// "(defaults: ...)" note when no file was found. FileFound
@@ -540,6 +552,9 @@ func (c *Config) validate() error {
 	if c.Limits.URLCacheTTLsec < 0 || c.Limits.URLCacheTTLsec > 86400 {
 		return fail("limits.url_cache_ttl_sec", "must be an integer in 0..86400")
 	}
+	if c.Telegram.OwnerID < 0 {
+		return fail("telegram.owner_id", "must be an integer >= 0 (0 disables owner access)")
+	}
 	if c.Backend.DataDir == "" {
 		return fail("backend.data_dir", "must not be empty")
 	}
@@ -688,6 +703,21 @@ func applyEnv(c *Config) {
 	}
 	setInt("PARLAY_PREFETCH_LEAD_TIME_SEC", &c.Limits.PrefetchLeadTimeSec)
 	setInt("PARLAY_URL_CACHE_TTL_SEC", &c.Limits.URLCacheTTLsec)
+
+	// [telegram] owner_id: OWNER_ID wins over the file (core rule);
+	// PARLAY_OWNER_ID is the ml-python name for the same id and is
+	// honoured when OWNER_ID is unset. A malformed value fails
+	// validation via the -1 sentinel, never a silent default.
+	for _, name := range []string{"OWNER_ID", "PARLAY_OWNER_ID"} {
+		if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) != "" {
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				c.Telegram.OwnerID = n
+			} else {
+				c.Telegram.OwnerID = -1
+			}
+			break
+		}
+	}
 
 	// Backend keys.
 	// A set-but-empty PARLAY_DATA_DIR means "unset": an empty data

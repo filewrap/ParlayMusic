@@ -83,7 +83,12 @@ bool HttpServer::start() {
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    // Loopback only (step 8): this legacy server's only live
+    // consumers are local health checks (start.sh/status.sh/
+    // compose); its GET state views are unauthenticated, so it
+    // must never be reachable off-host. In compose the port is
+    // published to host loopback only as well.
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<uint16_t>(port_.load()));
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         std::cerr << "parlay-core: http bind :" << port_.load() << " failed: "

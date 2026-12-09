@@ -18,6 +18,7 @@ cd "$ROOT"
 SERVICES=(
     "core|8080"
     "backend|"
+    "ml|"
     "slskd|5030"
     "pot|4416"
 )

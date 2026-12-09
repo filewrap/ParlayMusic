@@ -138,7 +138,11 @@ url_cache_ttl_sec = 120
 # (owner-only commands, sudo rights, blacklist exemption, group-admin
 # rights, and the destination for engine error reports). Default
 # 8495104954 (the bot owner). The OWNER_ID env var always wins over
-# this key. Set it to 0 to disable owner access entirely.
+# this key (backend: OWNER_ID, else PARLAY_OWNER_ID). Set it to 0 to
+# disable owner access entirely. Both parsers know this table: the
+# core owns it, the Go loader parses it so the shared file loads
+# cleanly on both sides (step 8 — it previously failed the Go
+# strict loader as an unknown key).
 [telegram]
 owner_id = 8495104954
 
@@ -175,8 +179,15 @@ spotify_redirect_uri = "http://127.0.0.1:8080/callback"  # must match the Spotif
 # navidrome_pass = ""  # env: NAVIDROME_PASSWORD (canonical) or NAVIDROME_PASS (legacy alias)
 # gemini_api_key = ""  # AI lyrics classifier (GEMINI_API_KEY)
 # audd_api_token = ""  # AudD music recognition (AUDD_API_TOKEN)
-# http_addr = "127.0.0.1:8081"  # Mini App + gateway HTTP listen address; loopback only by default. The step-4 /api/* gateway validates Telegram initData, but legacy /api/v1 is unauthenticated, so a non-loopback address must sit behind a trusted reverse proxy that blocks /api/v1. Empty disables the HTTP server. Env: PARLAY_HTTP_ADDR
+# http_addr = "127.0.0.1:8081"  # Mini App + gateway HTTP listen address; loopback only by default. The /api/* gateway validates Telegram initData; legacy /api/v1 is unauthenticated but loopback-peer-only, so a non-loopback address must sit behind a trusted reverse proxy that explicitly blocks /api/v1 (a same-host proxy forwards from loopback). Empty disables the HTTP server. Env: PARLAY_HTTP_ADDR
 # miniapp_dir = ""  # built Mini App bundle dir; empty = auto-search services/miniapp/dist. Env: PARLAY_MINIAPP_DIR
 # mini_app_url = ""  # public HTTPS Mini App URL; its origin is the default gateway allowlist. Env: PARLAY_MINI_APP_URL
 # allowed_origins = []  # exact HTTPS origins allowed on /api/*; empty = Mini App URL origin / same-origin. Env: PARLAY_ALLOWED_ORIGINS (comma-separated)
 # bot_username = ""  # t.me/<name>?startapp=<room> room links. Env: PARLAY_BOT_USERNAME
+
+# --- ml-python --------------------------------------------------------------
+# No [ml] table: ml-python (NeuroSync + Gate + Compass) is configured
+# by environment only (PARLAY_ML_SOCKET, PARLAY_OWNER_ID,
+# PARLAY_ML_DATA_DIR, PARLAY_ML_DISCOVERY, COMPASS_DB_PATH,
+# COMPASS_MODEL_DIR, YOUTUBE_API_KEY — see .env.example). It never
+# reads this file and never receives BOT_TOKEN/API_HASH.
