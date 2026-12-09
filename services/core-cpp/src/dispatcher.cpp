@@ -21,6 +21,7 @@
 
 #include "scram.hpp"  // base64Encode (TDLib `bytes` fields are base64)
 #include "rich_message.hpp"  // Rich Messages engine (TDLib only)
+#include "rich_ui.hpp"       // production rich cards (tables/details/badges)
 #include "telemetry.hpp"
 
 namespace parlay {
@@ -1470,13 +1471,16 @@ int64_t Dispatcher::vcTarget(const CommandContext& ctx) const {
 // can send built RichMessages through tg_ without downcasting.
 int64_t TelegramSender::sendRichMessage(int64_t chat_id,
                                         const rich::RichMessage& msg,
-                                        const Json& reply_markup,
+                                        const InlineKeyboard& kb,
                                         int64_t reply_to,
-                                        std::string* error_out) {
-    (void)chat_id;
+                                        std::string* error_out,
+                                        const std::string& classic_fallback) {
     (void)msg;
-    (void)reply_markup;
-    (void)reply_to;
+    // Non-production senders (test fakes) record the classic
+    // equivalent; the production sender overrides with the rich path.
+    if (!classic_fallback.empty())
+        return sendMessageHtml(chat_id, classic_fallback, kb, reply_to,
+                               error_out);
     if (error_out)
         *error_out = "rich messages are not supported by this sender";
     return -1;
@@ -1496,7 +1500,10 @@ int64_t Dispatcher::reply(const CommandContext& ctx, const std::string& text) {
 }
 
 void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
-    reply(ctx, "Service error (" + r.error_code + "): " + r.error_message);
+    std::string classic = "Service error (" + r.error_code + "): " +
+                          ui_texts::htmlEscape(r.error_message);
+    replyRich(ctx, rich_ui::errorCard("Service error", r.error_message,
+                                      "Code: " + r.error_code, classic));
 }
 
 // --- Phase 9 reply helpers (Rich Messages + keyboards) ------------------
@@ -1523,6 +1530,26 @@ int64_t Dispatcher::replyKb(const CommandContext& ctx, const std::string& text,
                                      ctx.message.message_id, &err);
     if (id < 0) {
         reportOwnerError("replyKb", ctx.message.chat.id, err);
+        return -1;
+    }
+    int mins = settingsFor(ctx.message.chat.id).clean_delay_min;
+    if (mins > 0) scheduleDelete(ctx.message.chat.id, id, mins);
+    return id;
+}
+
+int64_t Dispatcher::replyRich(const CommandContext& ctx,
+                              const rich_ui::RichCard& card) {
+    if (!card.ok) {
+        std::cerr << "[rich] card build failed (" << card.error
+                  << "); sending classic equivalent\n";
+        return replyKb(ctx, card.classic_html, card.keyboard);
+    }
+    std::string err;
+    int64_t id = tg_.sendRichMessage(ctx.message.chat.id, card.message,
+                                     card.keyboard, ctx.message.message_id,
+                                     &err, card.classic_html);
+    if (id < 0) {
+        reportOwnerError("replyRich", ctx.message.chat.id, err);
         return -1;
     }
     int mins = settingsFor(ctx.message.chat.id).clean_delay_min;
@@ -1928,49 +1955,29 @@ int64_t Dispatcher::sendNowPlayingCard(int64_t chat_id, const Json& np,
     int64_t id = -1;
     bool is_photo = false;
     std::string last_err;
-    if (!thumb.empty() && rich::isUsableInputFile(thumb)) {
-        // Rich card with the thumbnail as a photo block: a real
-        // Rich Message (photo + heading + track lines), not a
-        // classic photo caption — captions cannot carry <h2>. The
-        // keyboard stays a reply_markup, so button routing is
-        // unchanged. A rich card is edited via editMessageText, so
-        // it records as a text card (is_photo=false).
-        rich::RichMessage card = rich::RichMessage::fromBlocks();
+    if (thumb.empty() || rich::isUsableInputFile(thumb)) {
+        // Rich card (rich_ui::nowPlayingCard): photo block when a
+        // usable thumb exists, LIVE badge, facts table. Controls
+        // stay on the styled reply-markup keyboard, so routing and
+        // edit-in-place are unchanged; records as a text card.
+        // No thumb: the same card without the media block. A URL
+        // thumb is not a valid inputFile, so it keeps the old
+        // sendPhoto attempt below (honest failure -> text card).
+        bool paused = false;
+        if (const Json* pp = np.find("paused")) paused = pp->asBool();
+        if (const Json* pp = np.find("is_paused")) paused = pp->asBool();
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        rich_ui::RichCard card = rich_ui::nowPlayingCard(
+            rct, state_line,
+            thumbnailsOn(chat_id) ? thumb : std::string(), paused, kb,
+            text);
         std::string err;
-        std::string title_raw =
-            track->find("title") ? track->find("title")->asString() : "?";
-        title_raw = ui_texts::truncUtf8(title_raw, 25);
-        Json title_rt = ct.url.empty()
-                            ? rich::rtPlain(title_raw)
-                            : rich::rtUrl(rich::rtPlain(title_raw), ct.url);
-        bool built = card.photoBlock(thumb, rich::rtPlain(""), Json(),
-                                     false, &err);
-        if (built && !state_line.empty())
-            built = card.paragraph(rich::rtPlain(state_line), &err);
-        if (built)
-            built = card.heading(2, rich::rtPlain("Now Playing"), &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts({rich::rtBold(rich::rtPlain("▫ Track: ")),
-                               title_rt}),
-                &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts(
-                    {rich::rtBold(rich::rtPlain("▫ Duration: ")),
-                     rich::rtPlain(ct.duration)}),
-                &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts(
-                    {rich::rtBold(rich::rtPlain("▫ Requested by: ")),
-                     rich::rtPlain(requester)}),
-                &err);
-        if (built) {
-            id = tg_.sendRichMessage(
-                chat_id, card, TdLibTelegramSender::inlineMarkup(kb), 0,
-                &err);
-        }
+        if (card.ok)
+            id = tg_.sendRichMessage(chat_id, card.message, kb, 0, &err,
+                                     card.classic_html);
+        else
+            err = card.error;
         if (id < 0) last_err = err;
     }
     if (id < 0 && !thumb.empty()) {
@@ -1999,7 +2006,10 @@ int64_t Dispatcher::sendNowPlayingCard(int64_t chat_id, const Json& np,
 
 bool Dispatcher::buildQueueCard(int64_t chat_id, bool show_all,
                                 std::string& text_out, InlineKeyboard& kb_out,
-                                std::string& thumb_out) {
+                                std::string& thumb_out,
+                                ui_texts::CardTrack* now_out,
+                                std::vector<ui_texts::CardTrack>* up_out,
+                                std::size_t* total_out) {
     Json np, track;
     if (!nowPlaying(chat_id, np, track)) return false;
     std::string requester;
@@ -2043,6 +2053,9 @@ bool Dispatcher::buildQueueCard(int64_t chat_id, bool show_all,
     kb_out = ui_texts::queueKeyboard(chat_id, up, has_more,
                                      total - up.size());
     thumb_out = effectiveThumb(chat_id, trackThumb(&track));
+    if (now_out) *now_out = now;
+    if (up_out) *up_out = up;
+    if (total_out) *total_out = total;
     return true;
 }
 
@@ -2051,10 +2064,18 @@ void Dispatcher::renderQueueCard(const CommandContext& ctx, bool show_all) {
     std::string text;
     InlineKeyboard kb;
     std::string thumb;
-    if (!buildQueueCard(chat, show_all, text, kb, thumb)) {
+    ui_texts::CardTrack now;
+    std::vector<ui_texts::CardTrack> up;
+    std::size_t total = 0;
+    if (!buildQueueCard(chat, show_all, text, kb, thumb, &now, &up,
+                        &total)) {
         replyHtml(ctx, ui_texts::kQueueEmpty);
         return;
     }
+    // Rich queue card: QUEUED badge + up-next table, styled delete
+    // keyboard, classic queue text as fallback.
+    if (replyRich(ctx, rich_ui::queueCard(now, up, total, kb, text)) > 0)
+        return;
     if (!thumb.empty() && thumbnailsOn(chat)) {
         if (replyPhoto(ctx, thumb, text, kb, false) > 0) return;
     }
@@ -3054,8 +3075,22 @@ void Dispatcher::onStart(const CommandContext& ctx) {
     // Deep links: /start help | /start pm_help -> the help menu.
     if (arg == "help" || arg == "pm_help") {
         if (isPrivate(ctx)) {
-            replyKb(ctx, ui_texts::kHelpMenu,
-                    ui_texts::helpMenuKeyboard());
+            replyRich(ctx, rich_ui::helpCard(
+                           "Help Menu",
+                           "Browse commands by category using the "
+                           "buttons below. Run /help <command> for "
+                           "detailed help for any single command.",
+                           {{"Public",
+                             "Play, queue, search, lyrics and playlist "
+                             "commands for everyone."},
+                            {"Admin",
+                             "Playback control, settings and auth "
+                             "management for group admins."},
+                            {"Sudo and Owner",
+                             "Broadcast, maintenance and owner-only "
+                             "controls."}},
+                           ui_texts::helpMenuKeyboard(),
+                           ui_texts::kHelpMenu));
         } else {
             replyHtml(ctx, ui_texts::kHelpGroup);
         }
@@ -3121,7 +3156,17 @@ void Dispatcher::onStart(const CommandContext& ctx) {
         // runs in private mode; there is no such config yet, so the
         // normal start card is shown (kPrivateBotNotice is kept in
         // ui_texts.hpp for that mode — see phase9/port-core.md).
-        if (!cfg_.start_img.empty()) {
+        if (!cfg_.start_img.empty() &&
+            rich::isUsableInputFile(cfg_.start_img)) {
+            // Rich HTML + declared media (addMedia); classic start
+            // text + styled keyboard as fallback.
+            replyRich(ctx, rich_ui::htmlPhotoCard(
+                               ui_texts::kStartPm, cfg_.start_img,
+                               ui_texts::startPmKeyboard(
+                                   bot_username_, cfg_.updates_url,
+                                   cfg_.support_url, cfg_.source_url),
+                               ui_texts::kStartPm));
+        } else if (!cfg_.start_img.empty()) {
             replyPhoto(ctx, cfg_.start_img, ui_texts::kStartPm,
                        ui_texts::startPmKeyboard(
                            bot_username_, cfg_.updates_url, cfg_.support_url,
@@ -3166,7 +3211,22 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
                                      {{"cmd", ui_texts::htmlEscape(arg)}}));
         return;
     }
-    replyKb(ctx, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+    replyRich(ctx, rich_ui::helpCard(
+                           "Help Menu",
+                           "Browse commands by category using the "
+                           "buttons below. Run /help <command> for "
+                           "detailed help for any single command.",
+                           {{"Public",
+                             "Play, queue, search, lyrics and playlist "
+                             "commands for everyone."},
+                            {"Admin",
+                             "Playback control, settings and auth "
+                             "management for group admins."},
+                            {"Sudo and Owner",
+                             "Broadcast, maintenance and owner-only "
+                             "controls."}},
+                           ui_texts::helpMenuKeyboard(),
+                           ui_texts::kHelpMenu));
 }
 
 // --- handlers: playback ------------------------------------------------------
@@ -4828,9 +4888,12 @@ void Dispatcher::onLyrics(const CommandContext& ctx) {
     size_t first_room = 4096 > header.size() ? 4096 - header.size() : 0;
     std::string first_chunk = ui_texts::truncUtf8(
         ui_texts::htmlEscape(text), static_cast<int>(first_room));
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kLyricsCard,
-                                 {{"title", ui_texts::htmlEscape(card_title)},
-                                  {"lyrics", first_chunk}}));
+    replyRich(ctx, rich_ui::lyricsCard(
+                       card_title, rich::htmlUnescape(first_chunk),
+                       ui_texts::fmt(ui_texts::kLyricsCard,
+                                     {{"title",
+                                       ui_texts::htmlEscape(card_title)},
+                                      {"lyrics", first_chunk}})));
     // Remaining chunks (plain text, 4096 chars each). The first chunk
     // is a prefix of the escaped text, so its byte size is the exact
     // offset to resume from.
@@ -4897,6 +4960,34 @@ std::string Dispatcher::searchResultsText(const std::string& query,
     std::string footer = ui_texts::searchPageFooterText(page, total_pages);
     if (!footer.empty()) text += "\n" + footer;
     return text;
+}
+
+std::vector<rich_ui::SearchRow> Dispatcher::searchResultRows(
+    const Json& results, int page) {
+    std::vector<rich_ui::SearchRow> rows;
+    size_t start = static_cast<size_t>((page - 1) * 10);
+    size_t end = std::min(results.size(), start + 10);
+    for (size_t i = start; i < end; ++i) {
+        const Json& t = results.asArray()[i];
+        auto str_field = [&t](const char* key) {
+            const Json* f = t.find(key);
+            return f ? f->asString() : std::string();
+        };
+        rich_ui::SearchRow r;
+        r.n = static_cast<int>(i + 1);
+        r.title = str_field("title");
+        r.url = str_field("url");
+        r.artists = str_field("artist");
+        if (r.artists.empty()) r.artists = str_field("uploader");
+        r.duration = str_field("duration_str");
+        if (r.duration.empty()) {
+            const Json* ds = t.find("duration_sec");
+            if (ds && ds->asInt() > 0) r.duration = ui_texts::mmss(ds->asInt());
+        }
+        if (const Json* l = t.find("is_live")) r.is_live = l->asBool();
+        rows.push_back(std::move(r));
+    }
+    return rows;
 }
 
 InlineKeyboard Dispatcher::searchResultsKeyboard(int64_t user_id,
@@ -4986,9 +5077,12 @@ void Dispatcher::onSearch(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kSearchNoResults);
         return;
     }
-    int64_t msg = replyKb(ctx, searchResultsText(q, *results, 1),
-                          searchResultsKeyboard(ctx.message.from.id, q,
-                                                *results, 1));
+    int total_pages = static_cast<int>((results->size() + 9) / 10);
+    int64_t msg = replyRich(
+        ctx, rich_ui::searchCard(
+                 q, searchResultRows(*results, 1), 1, total_pages,
+                 searchResultsKeyboard(ctx.message.from.id, q, *results, 1),
+                 searchResultsText(q, *results, 1)));
     if (msg > 0)
         storeSearchSession(ctx.message.from.id, q, *results, msg);
 }
@@ -6238,7 +6332,18 @@ void Dispatcher::onSettings(const CommandContext& ctx) {
                                      {{"title", ui_texts::htmlEscape(title)},
                                       {"id", std::to_string(chat)}});
     if (!settingsLive(chat)) text += kSettingsDegradedSuffix;
-    replyKb(ctx, text, ui_texts::settingsKeyboard(s));
+    replyRich(ctx, rich_ui::settingsCard(
+                       "Chat Settings",
+                       {{"Group", title},
+                        {"Group ID", std::to_string(chat)},
+                        {"Play mode", s.play_mode},
+                        {"Autoplay", s.autoplay ? "Enabled" : "Disabled"},
+                        {"Thumbnails",
+                         s.thumbnails ? "Enabled" : "Disabled"}},
+                       "Configure the bot's behavior in this group "
+                       "using the buttons below. Label buttons explain "
+                       "each setting; value buttons toggle or cycle it.",
+                       ui_texts::settingsKeyboard(s), text));
 }
 
 void Dispatcher::onQuality(const CommandContext& ctx) {
@@ -7362,13 +7467,21 @@ void Dispatcher::onStats(const CommandContext& ctx) {
         "Build: C++20, MTProto (TDLib) + UDS backend\nBackend: " +
         (ipc_.healthz("") ? std::string("reachable")
                           : std::string("unreachable"));
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kStatsCard,
-                                 {{"system", system_block},
-                                  {"memory", memory_block},
-                                  {"server", server_block},
-                                  {"bot", bot_block},
-                                  {"versions", versions_block},
-                                  {"library", ""}}));
+    std::string classic = ui_texts::fmt(ui_texts::kStatsCard,
+                                        {{"system", system_block},
+                                         {"memory", memory_block},
+                                         {"server", server_block},
+                                         {"bot", bot_block},
+                                         {"versions", versions_block},
+                                         {"library", ""}});
+    replyRich(ctx, rich_ui::chartCard(
+                       "Bot Statistics",
+                       {{"System", system_block},
+                        {"Memory", memory_block},
+                        {"Server", server_block},
+                        {"Bot", bot_block},
+                        {"Versions", versions_block}},
+                       classic));
 }
 
 void Dispatcher::onMenu(const CommandContext& ctx) {
@@ -10061,8 +10174,11 @@ void Dispatcher::cbSpotify(const TgCallbackQuery& cq,
 // that is the main thread (see dispatcher.hpp header note).
 
 TdLibTelegramSender::TdLibTelegramSender(TdLibClient& bot,
-                                         std::string data_dir)
-    : bot_(bot), data_dir_(std::move(data_dir)) {}
+                                         std::string data_dir,
+                                         bool sender_is_bot)
+    : bot_(bot),
+      data_dir_(std::move(data_dir)),
+      sender_is_bot_(sender_is_bot) {}
 
 // parseTextEntities (HTML/Markdown) or a plain formattedText when
 // parse_mode is empty. File-local so the static inlineResult helper
@@ -10128,73 +10244,11 @@ Json TdLibTelegramSender::inputMessageText(const std::string& text,
     });
 }
 
-// One button -> its TDLib inlineKeyboardButton. callback_data travels
-// as base64 (TDLib `bytes`); a URL button is a plain URL; a copy
-// button is inlineKeyboardButtonTypeCopyText (client-side copy, no
-// callback query); a switch button targets the current chat or a
-// chosen chat.
-static Json tdButton(const InlineButton& b) {
-    Json type;
-    if (!b.callback_data.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCallback")},
-            {"data", Json(scram::base64Encode(b.callback_data))},
-        });
-    } else if (!b.copy_text.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCopyText")},
-            {"text", Json(b.copy_text)},
-        });
-    } else if (!b.url.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeUrl")},
-            {"url", Json(b.url)},
-        });
-    } else if (b.has_switch) {
-        Json target = b.switch_current_chat
-                          ? Json::objectOf(
-                                {{"@type", Json("targetChatCurrent")}})
-                          : Json::objectOf({
-                                {"@type", Json("targetChatChosen")},
-                                {"types",
-                                 Json::objectOf({
-                                     {"@type", Json("targetChatTypes")},
-                                     {"allow_user_chats", Json(true)},
-                                     {"allow_bot_chats", Json(true)},
-                                     {"allow_group_chats", Json(true)},
-                                     {"allow_channel_chats", Json(true)},
-                                 })},
-                            });
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeSwitchInline")},
-            {"query", Json(b.switch_inline_query)},
-            {"target_chat", target},
-        });
-    } else {
-        // A button with no action: a no-op callback with empty data.
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCallback")},
-            {"data", Json("")},
-        });
-    }
-    return Json::objectOf({
-        {"text", Json(b.text)},
-        {"type", type},
-    });
-}
-
+// Keyboard serialisation is pure JSON in rich_message.hpp
+// (rich::inlineKeyboardMarkupJson) so rich_test pins it without
+// libtdjson; this is the production entry point.
 Json TdLibTelegramSender::inlineMarkup(const InlineKeyboard& kb) {
-    if (kb.empty()) return Json(nullptr);
-    Json::Array rows;
-    for (const auto& row : kb) {
-        Json::Array buttons;
-        for (const auto& b : row) buttons.push_back(tdButton(b));
-        rows.push_back(Json(buttons));
-    }
-    return Json::objectOf({
-        {"@type", Json("replyMarkupInlineKeyboard")},
-        {"rows", Json(rows)},
-    });
+    return rich::inlineKeyboardMarkupJson(kb);
 }
 
 Json TdLibTelegramSender::replyMarkup(const ReplyKeyboard& kb) {
@@ -10266,33 +10320,65 @@ bool TdLibTelegramSender::sendMessage(int64_t chat_id,
     return sendMessageId(chat_id, text, 0, &error_out) >= 0;
 }
 
-int64_t TdLibTelegramSender::sendMessageId(int64_t chat_id,
-                                           const std::string& text,
-                                           int64_t reply_to,
-                                           std::string* error_out) {
+int64_t TdLibTelegramSender::sendClassicFallback(
+    int64_t chat_id, const std::string& classic_html,
+    const Json& reply_markup, int64_t reply_to,
+    const std::string& rich_error, std::string* error_out) {
+    std::cerr << "[rich] rich send failed in chat " << chat_id << ": "
+              << rich_error << "; resending classic\n";
     std::string err;
-    Json content = inputMessageText(text, "", err);
+    Json content = inputMessageText(classic_html, "HTML", err);
+    if (content.isNull())
+        content = inputMessageText(rich::stripRichHtml(classic_html), "",
+                                   err);
     if (content.isNull()) {
-        if (error_out) *error_out = err;
-        return -1;
-    }
-    return sendWithContent(chat_id, content, Json(nullptr), reply_to,
-                           error_out);
-}
-
-int64_t TdLibTelegramSender::sendRichMessage(int64_t chat_id,
-                                             const rich::RichMessage& msg,
-                                             const Json& reply_markup,
-                                             int64_t reply_to,
-                                             std::string* error_out) {
-    std::string err;
-    Json content = msg.buildContent(&err);
-    if (content.isNull()) {
-        if (error_out) *error_out = err;
+        if (error_out)
+            *error_out = "rich send failed (" + rich_error +
+                         ") and classic fallback could not build: " + err;
         return -1;
     }
     return sendWithContent(chat_id, content, reply_markup, reply_to,
                            error_out);
+}
+
+int64_t TdLibTelegramSender::sendRichWithMarkup(
+    int64_t chat_id, const rich::RichMessage& msg,
+    const Json& reply_markup, int64_t reply_to,
+    const std::string& classic_fallback, std::string* error_out) {
+    std::string err;
+    // Per-sender gate: Html source is bots-only; the assistant path
+    // gets Blocks or the classic fallback, never Html (§4.7).
+    Json content = msg.buildContentForSender(sender_is_bot_, &err);
+    int64_t id = -1;
+    if (!content.isNull())
+        id = sendWithContent(chat_id, content, reply_markup, reply_to,
+                             &err);
+    if (id >= 0) return id;
+    if (!classic_fallback.empty())
+        return sendClassicFallback(chat_id, classic_fallback, reply_markup,
+                                   reply_to, err, error_out);
+    if (error_out) *error_out = err;
+    return -1;
+}
+
+int64_t TdLibTelegramSender::sendMessageId(int64_t chat_id,
+                                           const std::string& text,
+                                           int64_t reply_to,
+                                           std::string* error_out) {
+    // Plain replies are Rich Messages now (blocks source — valid
+    // for bot and assistant), classic plain text as fallback. This
+    // one seam converts every reply() call site.
+    return sendRichWithMarkup(chat_id, rich::plainTextMessage(text),
+                              Json(nullptr), reply_to,
+                              ui_texts::htmlEscape(text), error_out);
+}
+
+int64_t TdLibTelegramSender::sendRichMessage(
+    int64_t chat_id, const rich::RichMessage& msg,
+    const InlineKeyboard& kb, int64_t reply_to, std::string* error_out,
+    const std::string& classic_fallback) {
+    return sendRichWithMarkup(chat_id, msg, inlineMarkup(kb), reply_to,
+                              classic_fallback, error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageHtml(int64_t chat_id,
@@ -10304,9 +10390,11 @@ int64_t TdLibTelegramSender::sendMessageHtml(int64_t chat_id,
     // the Rich HTML tag list by the engine and sent as
     // inputMessageRichMessage. That is what makes <h1>/<h2> (and
     // the rest of the Rich HTML vocabulary) sendable — the classic
-    // parseTextEntities path rejected them with 400.
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           inlineMarkup(kb), reply_to, error_out);
+    // parseTextEntities path rejected them with 400. On rich
+    // failure the downgraded classic equivalent is resent.
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), inlineMarkup(kb),
+        reply_to, rich::downgradeRichHtmlForClassic(text), error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageReplyKb(int64_t chat_id,
@@ -10314,8 +10402,9 @@ int64_t TdLibTelegramSender::sendMessageReplyKb(int64_t chat_id,
                                                 const ReplyKeyboard& kb,
                                                 int64_t reply_to,
                                                 std::string* error_out) {
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           replyMarkup(kb), reply_to, error_out);
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), replyMarkup(kb),
+        reply_to, rich::downgradeRichHtmlForClassic(text), error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageRemoveKb(int64_t chat_id,
@@ -10326,8 +10415,48 @@ int64_t TdLibTelegramSender::sendMessageRemoveKb(int64_t chat_id,
         {"@type", Json("replyMarkupRemoveKeyboard")},
         {"is_personal", Json(true)},
     });
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           markup, reply_to, error_out);
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), markup, reply_to,
+        rich::downgradeRichHtmlForClassic(text), error_out);
+}
+
+int64_t TdLibTelegramSender::sendRichMediaCaption(
+    int64_t chat_id, const std::string& kind, const std::string& file,
+    const std::string& caption_html, const InlineKeyboard& kb,
+    std::string* error_out) {
+    // Closest rich equivalent of a caption classic cannot carry:
+    // media block + the caption as text blocks (heading lines stay
+    // headings, other lines paragraphs; inline formatting/links in
+    // the caption do not survive — the classic caption path below
+    // remains the fallback when this send fails).
+    rich::RichMessage card = rich::RichMessage::fromBlocks();
+    std::string err;
+    bool built = false;
+    if (kind == "photo")
+        built = card.photoBlock(file, rich::rtPlain(""), Json(), false,
+                                &err);
+    else if (kind == "audio")
+        built = card.audioBlock(file, rich::rtPlain(""), Json(), &err);
+    else
+        built = card.documentBlock(file, rich::rtPlain(""), Json(), &err);
+    std::string plain = rich::stripRichHtml(caption_html);
+    if (built && !plain.empty()) {
+        std::size_t i = 0;
+        while (built && i <= plain.size()) {
+            std::size_t nl = plain.find('\n', i);
+            std::string line = plain.substr(
+                i, nl == std::string::npos ? std::string::npos : nl - i);
+            if (!line.empty())
+                built = card.paragraph(rich::rtPlain(line), &err);
+            if (nl == std::string::npos) break;
+            i = nl + 1;
+        }
+    }
+    if (!built) {
+        if (error_out) *error_out = err;
+        return -1;
+    }
+    return sendRichMessage(chat_id, card, kb, 0, error_out, "");
 }
 
 int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
@@ -10336,6 +10465,16 @@ int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
                                        const InlineKeyboard& kb,
                                        std::string* error_out) {
     std::string err;
+    if (rich::hasRichOnlyMarkup(caption) &&
+        rich::isUsableInputFile(photo)) {
+        int64_t rich_id = sendRichMediaCaption(chat_id, "photo", photo,
+                                               caption, kb, &err);
+        if (rich_id >= 0) return rich_id;
+        std::cerr << "[rich] photo rich equivalent failed in chat "
+                  << chat_id << ": " << err
+                  << "; sending classic photo caption\n";
+        err.clear();
+    }
     Json ft = formattedText(caption, "HTML", err);
     if (ft.isNull()) {
         // Captions are classic formattedText, not Rich Messages:
@@ -10378,30 +10517,44 @@ bool TdLibTelegramSender::editMessageText(int64_t chat_id,
                                           const std::string& text,
                                           const InlineKeyboard& kb,
                                           std::string* error_out) {
+    auto tryEdit = [&](const Json& content, std::string& err) {
+        Json req = Json::objectOf({
+            {"@type", Json("editMessageText")},
+            {"chat_id", Json(chat_id)},
+            {"message_id", Json(message_id)},
+            {"reply_markup", inlineMarkup(kb)},
+            {"input_message_content", content},
+        });
+        Json resp = bot_.call(req, 30.0);
+        if (resp.isNull()) {
+            err = "editMessageText timed out";
+            return false;
+        }
+        if (TdLibClient::isError(resp)) {
+            err = TdLibClient::errorMessage(resp);
+            return false;
+        }
+        return true;
+    };
     std::string err;
-    Json content =
-        rich::RichMessage::fromHtml(text).buildContent(&err);
-    if (content.isNull()) {
-        if (error_out) *error_out = err;
-        return false;
-    }
-    Json req = Json::objectOf({
-        {"@type", Json("editMessageText")},
-        {"chat_id", Json(chat_id)},
-        {"message_id", Json(message_id)},
-        {"reply_markup", inlineMarkup(kb)},
-        {"input_message_content", content},
-    });
-    Json resp = bot_.call(req, 30.0);
-    if (resp.isNull()) {
-        if (error_out) *error_out = "editMessageText timed out";
-        return false;
-    }
-    if (TdLibClient::isError(resp)) {
-        if (error_out) *error_out = TdLibClient::errorMessage(resp);
-        return false;
-    }
-    return true;
+    Json content = rich::RichMessage::fromHtml(text)
+                       .buildContentForSender(sender_is_bot_, &err);
+    if (!content.isNull() && tryEdit(content, err)) return true;
+    // Rich edit failed: classic equivalent, logged. A rich bug
+    // must not leave a stale card when a classic edit would land.
+    std::cerr << "[rich] rich edit failed in chat " << chat_id << ": "
+              << err << "; retrying classic edit\n";
+    std::string classic_err;
+    Json classic = inputMessageText(
+        rich::downgradeRichHtmlForClassic(text), "HTML", classic_err);
+    if (classic.isNull())
+        classic = inputMessageText(rich::stripRichHtml(text), "",
+                                   classic_err);
+    if (!classic.isNull() && tryEdit(classic, classic_err)) return true;
+    if (error_out)
+        *error_out = "rich edit failed (" + err +
+                     "); classic edit failed (" + classic_err + ")";
+    return false;
 }
 
 bool TdLibTelegramSender::editMessageCaption(int64_t chat_id,
@@ -10410,13 +10563,18 @@ bool TdLibTelegramSender::editMessageCaption(int64_t chat_id,
                                              const InlineKeyboard& kb,
                                              std::string* error_out) {
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
+    // An edit cannot turn a photo caption into a Rich Message, so
+    // rich-only markup is downgraded to its classic equivalent.
+    std::string cap = rich::hasRichOnlyMarkup(caption)
+                          ? rich::downgradeRichHtmlForClassic(caption)
+                          : caption;
+    Json ft = formattedText(cap, "HTML", err);
     if (ft.isNull()) {
         // Same heading downgrade as sendPhoto: captions are classic
         // formattedText, so a rich-built caption retries bold.
         std::string downgraded =
-            rich::downgradeHeadingsForClassic(caption);
-        if (downgraded != caption) {
+            rich::downgradeHeadingsForClassic(cap);
+        if (downgraded != cap) {
             std::cerr << "[tg] editMessageCaption: caption has "
                          "headings; retrying with headings downgraded "
                          "to bold\n";
@@ -10512,20 +10670,48 @@ Json TdLibTelegramSender::inlineResult(const Json& r, TdLibClient& bot) {
                 for (const auto& b : row.asArray()) {
                     const Json* bt = b.find("text");
                     std::string btext = bt ? bt->asString() : "";
+                    InlineButton built;
+                    bool have_built = false;
                     if (const Json* c = b.find("copy_text")) {
                         std::string copy;
                         if (c->isString()) copy = c->asString();
                         else if (const Json* t = c->find("text"))
                             copy = t->asString();
-                        if (!copy.empty())
-                            brow.push_back(
-                                InlineButton::copy(btext, copy));
-                    } else if (const Json* u = b.find("url"))
-                        brow.push_back(
-                            InlineButton::link(btext, u->asString()));
-                    else if (const Json* d = b.find("callback_data"))
-                        brow.push_back(InlineButton::callback(
-                            btext, d->asString()));
+                        if (!copy.empty()) {
+                            built = InlineButton::copy(btext, copy);
+                            have_built = true;
+                        }
+                    } else if (const Json* u = b.find("url")) {
+                        built = InlineButton::link(btext, u->asString());
+                        have_built = true;
+                    } else if (const Json* d = b.find("callback_data")) {
+                        built = InlineButton::callback(btext,
+                                                       d->asString());
+                        have_built = true;
+                    }
+                    if (have_built) {
+                        // Backend-supplied style/icon pass through;
+                        // absent style resolves semantically.
+                        if (const Json* st = b.find("style")) {
+                            std::string v = st->asString();
+                            if (v == "primary" ||
+                                v == "buttonStylePrimary")
+                                built.style = ButtonStyle::Primary;
+                            else if (v == "danger" ||
+                                     v == "buttonStyleDanger")
+                                built.style = ButtonStyle::Danger;
+                            else if (v == "success" ||
+                                     v == "buttonStyleSuccess")
+                                built.style = ButtonStyle::Success;
+                            else if (v == "link" ||
+                                     v == "buttonStyleLink")
+                                built.style = ButtonStyle::Link;
+                        }
+                        if (const Json* ic =
+                                b.find("icon_custom_emoji_id"))
+                            built.icon_custom_emoji_id = ic->asInt();
+                        brow.push_back(built);
+                    }
                 }
                 kb.push_back(brow);
             }
@@ -10539,9 +10725,14 @@ Json TdLibTelegramSender::inlineResult(const Json& r, TdLibClient& bot) {
         const Json* cap = r.find("caption");
         std::string caption = cap ? cap->asString() : rtitle;
         std::string err;
-        Json ft = tdFormattedText(bot, caption, "HTML", err);
+        // Inline-result message content stays classic (rich
+        // content in inputInlineQueryResult is unverified against
+        // the pinned schema — step 0); rich-only markup downgrades.
+        Json ft = tdFormattedText(
+            bot, rich::downgradeRichHtmlForClassic(caption), "HTML", err);
         if (ft.isNull())
-            ft = tdFormattedText(bot, caption, "", err);
+            ft = tdFormattedText(bot, rich::stripRichHtml(caption), "",
+                                 err);
         Json content = Json::objectOf({
             {"@type", Json("inputMessageText")},
             {"text", ft},
@@ -10859,8 +11050,12 @@ int64_t TdLibTelegramSender::sendDocument(int64_t chat_id,
         out << content;
     }
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
-    if (ft.isNull()) ft = formattedText(caption, "", err);
+    Json ft = formattedText(
+        rich::hasRichOnlyMarkup(caption)
+            ? rich::downgradeRichHtmlForClassic(caption)
+            : caption,
+        "HTML", err);
+    if (ft.isNull()) ft = formattedText(rich::stripRichHtml(caption), "", err);
     Json doc = Json::objectOf({
         {"@type", Json("inputMessageDocument")},
         {"document", Json::objectOf({
@@ -10880,7 +11075,22 @@ int64_t TdLibTelegramSender::sendLocalFile(int64_t chat_id,
                                            bool audio,
                                            std::string* error_out) {
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
+    if (rich::hasRichOnlyMarkup(caption) ||
+        rich::stripRichHtml(caption).size() > 1024) {
+        int64_t rich_id = sendRichMediaCaption(
+            chat_id, audio ? "audio" : "document", file_path, caption,
+            InlineKeyboard{}, &err);
+        if (rich_id >= 0) return rich_id;
+        std::cerr << "[rich] media rich equivalent failed in chat "
+                  << chat_id << ": " << err
+                  << "; sending classic caption\n";
+        err.clear();
+    }
+    Json ft = formattedText(
+        rich::hasRichOnlyMarkup(caption)
+            ? rich::downgradeRichHtmlForClassic(caption)
+            : caption,
+        "HTML", err);
     if (ft.isNull()) ft = formattedText(caption, "", err);
     Json file = Json::objectOf({
         {"@type", Json("inputFileLocal")},

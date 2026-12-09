@@ -53,6 +53,7 @@
 #include "store.hpp"
 #include "tdlib_client.hpp"
 #include "tg_types.hpp"
+#include "rich_ui.hpp"
 #include "ui_texts.hpp"
 
 namespace parlay {
@@ -88,11 +89,15 @@ class TelegramSender {
 public:
     virtual ~TelegramSender() = default;
 
-    // Plain-text send. False + error_out on failure.
+    // Plain-text send. Production: rich blocks (plainTextMessage)
+    // with classic fallback. False + error_out on failure.
     virtual bool sendMessage(int64_t chat_id, const std::string& text,
                              std::string& error_out) = 0;
     // Plain-text send returning the new message id (-1 on failure).
     // Needed for clean-mode deletion scheduling (NoxBeats reply()).
+    // Production sends it as a Rich Message (blocks source, valid
+    // for bot and assistant) — the ~151 reply() sites are rich at
+    // this seam, with a logged classic resend on rich failure.
     virtual int64_t sendMessageId(int64_t chat_id, const std::string& text,
                                   int64_t reply_to = 0,
                                   std::string* error_out = nullptr) = 0;
@@ -108,18 +113,19 @@ public:
                                     int64_t reply_to = 0,
                                     std::string* error_out = nullptr) = 0;
     // Rich Message send: a built parlay::rich::RichMessage (HTML or
-    // Blocks source) + a prebuilt reply_markup JSON (use
-    // TdLibTelegramSender::inlineMarkup(kb), or Json(nullptr) for
-    // none). The default implementation reports "not supported" so
-    // other TelegramSender implementations keep compiling;
-    // TdLibTelegramSender (the only production sender) implements
-    // it for real. Returns the new message id, -1 + error_out on
-    // failure.
-    virtual int64_t sendRichMessage(int64_t chat_id,
-                                    const rich::RichMessage& msg,
-                                    const Json& reply_markup,
-                                    int64_t reply_to = 0,
-                                    std::string* error_out = nullptr);
+    // Blocks source) + inline keyboard. classic_fallback is the
+    // classic-HTML equivalent: on any rich build/send failure the
+    // sender logs and resends classic, so a rich bug never eats a
+    // message (DESIGN-UNIFY §4.4). The default implementation sends
+    // the classic fallback via sendMessageHtml, so test fakes keep
+    // recording readable text; TdLibTelegramSender (the only
+    // production sender) implements the rich path for real.
+    // Returns the new message id, -1 + error_out on failure.
+    virtual int64_t sendRichMessage(
+        int64_t chat_id, const rich::RichMessage& msg,
+        const InlineKeyboard& kb, int64_t reply_to = 0,
+        std::string* error_out = nullptr,
+        const std::string& classic_fallback = "");
     // HTML send with a persistent reply keyboard. Like
     // sendMessageHtml, the text goes out as a Rich Message.
     virtual int64_t sendMessageReplyKb(int64_t chat_id,
@@ -133,9 +139,12 @@ public:
                                         const std::string& text,
                                         int64_t reply_to = 0,
                                         std::string* error_out = nullptr) = 0;
-    // Photo send (caption is classic HTML formattedText — captions
-    // cannot be Rich Messages in TDLib, so <h1>..<h6> in a caption
-    // are downgraded to bold on retry; see sendPhoto). `photo` is a
+    // Photo send. Captions cannot be Rich Messages in TDLib: a
+    // caption with rich-only markup (headings/details/tables) goes
+    // out as the closest rich equivalent (photo block + text
+    // blocks); otherwise the classic HTML caption is kept (already
+    // formattedText with entities) with headings downgraded on
+    // retry. `photo` is a
     // TDLib remote file id (inputFileRemote) or a local file path
     // (inputFileLocal). A remote HTTP(S) URL is NOT valid: the
     // sender fails it honestly and the caller falls back to a text
@@ -235,7 +244,14 @@ public:
 class TdLibTelegramSender : public TelegramSender {
 public:
     // data_dir is used for the sendDocument temp file only.
-    TdLibTelegramSender(TdLibClient& bot, std::string data_dir);
+    // sender_is_bot: the session kind. richMessageSourceHtml is
+    // bots-only; a non-bot (assistant/userbot) sender is gated to
+    // richMessageSourceBlocks + classic fallback in sendRichMessage
+    // (DESIGN-UNIFY §4.7). Production constructs this over the bot
+    // session; the assistant session never sends messages today.
+    TdLibTelegramSender(TdLibClient& bot, std::string data_dir,
+                        bool sender_is_bot = true);
+    bool senderIsBot() const { return sender_is_bot_; }
     bool sendMessage(int64_t chat_id, const std::string& text,
                      std::string& error_out) override;
     int64_t sendMessageId(int64_t chat_id, const std::string& text,
@@ -245,8 +261,9 @@ public:
                             const InlineKeyboard& kb, int64_t reply_to = 0,
                             std::string* error_out = nullptr) override;
     int64_t sendRichMessage(int64_t chat_id, const rich::RichMessage& msg,
-                            const Json& reply_markup, int64_t reply_to = 0,
-                            std::string* error_out = nullptr) override;
+                            const InlineKeyboard& kb, int64_t reply_to = 0,
+                            std::string* error_out = nullptr,
+                            const std::string& classic_fallback = "") override;
     int64_t sendMessageReplyKb(int64_t chat_id, const std::string& text,
                                const ReplyKeyboard& kb, int64_t reply_to = 0,
                                std::string* error_out = nullptr) override;
@@ -336,8 +353,31 @@ private:
                           const std::string& caption, bool audio,
                           std::string* error_out);
 
+    // Rich send with a prebuilt reply_markup (inline/reply/remove
+    // keyboard variants share the fallback logic).
+    int64_t sendRichWithMarkup(int64_t chat_id,
+                               const rich::RichMessage& msg,
+                               const Json& reply_markup, int64_t reply_to,
+                               const std::string& classic_fallback,
+                               std::string* error_out);
+    // Classic resend for a failed rich send: classic HTML via
+    // parseTextEntities, plain stripped text if that parse fails.
+    int64_t sendClassicFallback(int64_t chat_id,
+                                const std::string& classic_html,
+                                const Json& reply_markup, int64_t reply_to,
+                                const std::string& rich_error,
+                                std::string* error_out);
+    // Rich-media equivalent for a caption classic cannot carry:
+    // media block + caption text blocks. kind: photo|audio|document.
+    int64_t sendRichMediaCaption(int64_t chat_id, const std::string& kind,
+                                 const std::string& file,
+                                 const std::string& caption_html,
+                                 const InlineKeyboard& kb,
+                                 std::string* error_out);
+
     TdLibClient& bot_;
     std::string data_dir_;
+    bool sender_is_bot_ = true;
 };
 
 struct CommandContext {
@@ -648,6 +688,12 @@ private:
     // HTML reply with an inline keyboard.
     int64_t replyKb(const CommandContext& ctx, const std::string& text,
                     const InlineKeyboard& kb);
+    // Rich-card reply (rich_ui::RichCard: blocks + classic fallback
+    // + styled keyboard). Falls back to replyKb(classic_html) when
+    // the card failed to build; the sender itself falls back
+    // rich->classic on send failure.
+    int64_t replyRich(const CommandContext& ctx,
+                      const rich_ui::RichCard& card);
     // HTML reply with a persistent reply keyboard (or remove the
     // keyboard when remove_kb is true).
     int64_t replyReplyKb(const CommandContext& ctx, const std::string& text,
@@ -776,7 +822,10 @@ private:
     // no active playback (or the queue fetch fails).
     bool buildQueueCard(int64_t chat_id, bool show_all,
                         std::string& text_out, InlineKeyboard& kb_out,
-                        std::string& thumb_out);
+                        std::string& thumb_out,
+                        ui_texts::CardTrack* now_out = nullptr,
+                        std::vector<ui_texts::CardTrack>* up_out = nullptr,
+                        std::size_t* total_out = nullptr);
     // Resolve a queue token to its queue item (vc.queue list) + the
     // 1-based position the engine's remove action wants. False when
     // the token is unknown/expired.
@@ -842,6 +891,8 @@ private:
                                                 const std::string& query,
                                                 const Json& results,
                                                 int page);
+    static std::vector<rich_ui::SearchRow> searchResultRows(
+        const Json& results, int page);
     // Play the search result at 1-based index n from the stored session.
     // False + error when there is no session or the index is out of range.
     bool playSearchPick(const TgCallbackQuery& cq, int64_t user_id, int n,

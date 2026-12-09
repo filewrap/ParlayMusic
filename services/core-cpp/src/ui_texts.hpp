@@ -319,7 +319,7 @@ inline InlineKeyboard startPmKeyboard(const std::string& bot_username,
         "Add Me to Your Group",
         "https://t.me/" + bot_username + "?startgroup&admin=invite_users")});
     kb.push_back(
-        {InlineButton::callback("Help & Commands", kCbHelpMain)});
+        {InlineButton::callback("Help & Commands", kCbHelpMain, ButtonStyle::Primary)});
     std::vector<InlineButton> row;
     if (!updates_url.empty()) row.push_back(InlineButton::link("Updates", updates_url));
     if (!support_url.empty()) row.push_back(InlineButton::link("Support", support_url));
@@ -332,12 +332,12 @@ inline InlineKeyboard startPmKeyboard(const std::string& bot_username,
     // Inline shortcuts (navidrome §7.2.2 + lemonic §6.1, §13).
     kb.push_back({InlineButton::switchInline("Search", "", true),
                   InlineButton::switchInline("Library", "lib ", true),
-                  InlineButton::switchInline("Delete", "del ", true)});
+                  InlineButton::switchInline("Delete", "del ", true, ButtonStyle::Danger)});
     kb.push_back({InlineButton::switchInline("Playing", "np", true),
                   InlineButton::switchInline("Lyrics", "l", true),
-                  InlineButton::switchInline("Share", "s", true)});
+                  InlineButton::switchInline("Share", "s", true, ButtonStyle::Link)});
     kb.push_back(
-        {InlineButton::switchInline("Send playing to…", "np", false)});
+        {InlineButton::switchInline("Send playing to…", "np", false, ButtonStyle::Link)});
     return kb;
 }
 
@@ -1044,10 +1044,11 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
                              : "Replay";
     kb.push_back({
         B::callback(paused ? "Resume" : "Pause",
-                    cbPlayer(paused ? "resume" : "pause", chat_id)),
+                    cbPlayer(paused ? "resume" : "pause", chat_id),
+                    ButtonStyle::Primary),
         B::callback(replay, cbPlayer("replay", chat_id)),
         B::callback("Skip", cbPlayer("skip", chat_id)),
-        B::callback("Stop", cbPlayer("stop", chat_id)),
+        B::callback("Stop", cbPlayer("stop", chat_id), ButtonStyle::Danger),
     });
     kb.push_back({
         B::callback("-15s", cbPlayer("seekback15", chat_id)),
@@ -1064,7 +1065,8 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
     row5.push_back(B::callback("Close", kCbClose));
     if (!token.empty())
         row5.push_back(
-            B::callback("Add to Playlist", cbPlayerToken("addlist", token)));
+            B::callback("Add to Playlist", cbPlayerToken("addlist", token),
+                        ButtonStyle::Success));
     kb.push_back(std::move(row5));
     return kb;
 }
@@ -1077,7 +1079,8 @@ inline InlineKeyboard queuedKeyboard(int64_t chat_id,
                                      const std::string& token) {
     if (token.empty()) return {};
     return {{InlineButton::callback("Play Now",
-                                    cbPlayForce(chat_id, token))}};
+                                    cbPlayForce(chat_id, token),
+                                    ButtonStyle::Primary)}};
 }
 
 // Callback toasts + edited cards (Parvati wins, corrected English, §4).
@@ -1145,14 +1148,17 @@ inline InlineKeyboard stopConfirmKeyboard(int64_t chat_id, bool paused) {
     if (paused)
         row.push_back(B::callback("Resume",
                                   "pl:player:confirm:resume:" +
-                                      std::to_string(chat_id)));
+                                      std::to_string(chat_id),
+                                  ButtonStyle::Primary));
     else
         row.push_back(B::callback("Unmute",
                                   "pl:player:confirm:unmute:" +
-                                      std::to_string(chat_id)));
+                                      std::to_string(chat_id),
+                                  ButtonStyle::Success));
     row.push_back(B::callback("Stop",
                               "pl:player:confirm:stop:" +
-                                  std::to_string(chat_id)));
+                                  std::to_string(chat_id),
+                              ButtonStyle::Danger));
     return {std::move(row)};
 }
 
@@ -1211,7 +1217,8 @@ inline InlineKeyboard menuPanelKeyboard(int64_t chat_id) {
     };
     return {
         {B::callback("Shuffle", p("shuffle")), B::callback("Skip", p("skip")),
-         B::callback("Pause", p("pause")), B::callback("Resume", p("resume"))},
+         B::callback("Pause", p("pause"), ButtonStyle::Primary),
+         B::callback("Resume", p("resume"), ButtonStyle::Primary)},
         {B::callback("Mute", p("mute")), B::callback("Unmute", p("unmute")),
          B::callback("Vol -", p("voldec")), B::callback("Vol +", p("volinc"))},
         {B::callback("Refresh", p("refresh"))},
@@ -1301,12 +1308,14 @@ inline InlineKeyboard queueKeyboard(int64_t chat_id,
         if (t.token.empty()) continue;
         kb.push_back(
             {B::callback("⨯ " + truncUtf8(t.title, 30),
-                         cbQueueDel(chat_id, t.token))});
+                         cbQueueDel(chat_id, t.token),
+                         ButtonStyle::Danger)});
     }
     if (has_more) {
         kb.push_back({B::callback("Show " + std::to_string(remaining) +
                                       " more",
-                                  cbQueueMore(chat_id))});
+                                  cbQueueMore(chat_id),
+                                  ButtonStyle::Primary)});
     }
     return kb;
 }
@@ -1426,7 +1435,7 @@ inline InlineKeyboard searchKeyboard(
     InlineKeyboard kb;
     std::vector<B> row;
     for (const auto& [n, data] : picks) {
-        row.push_back(B::callback(std::to_string(n), data));
+        row.push_back(B::callback(std::to_string(n), data, ButtonStyle::Primary));
         if (row.size() == 5) {
             kb.push_back(std::move(row));
             row.clear();
@@ -1555,9 +1564,9 @@ inline const char* kLossyPrompt =
 inline InlineKeyboard lossyKeyboard(const std::string& id,
                                     const std::string& summary) {
     using B = InlineButton;
-    return {{B::callback("Accept " + summary, cbLossy("accept", id)),
+    return {{B::callback("Accept " + summary, cbLossy("accept", id), ButtonStyle::Success),
              B::callback("Skip", cbLossy("skip", id)),
-             B::callback("Cancel", cbDlCancel(id))}};
+             B::callback("Cancel", cbDlCancel(id), ButtonStyle::Danger)}};
 }
 inline const char* kToastLossyExpired = "Prompt expired.";
 inline const char* kToastLossySkipped = "Skipped.";
@@ -1602,7 +1611,7 @@ inline std::string dlCollectionButtonText(int count) {
 inline InlineKeyboard dlCollectionCardKeyboard(const std::string& run_id,
                                                int count) {
     using B = InlineButton;
-    return {{B::callback(dlCollectionButtonText(count), cbDlGo(run_id))}};
+    return {{B::callback(dlCollectionButtonText(count), cbDlGo(run_id), ButtonStyle::Primary)}};
 }
 
 // Track-not-available download card (lemonic
@@ -1614,7 +1623,7 @@ inline const char* kToastDlStillProcessing =
     "Track is still being processed. Please try again later";
 inline InlineKeyboard dlRetryKeyboard(const std::string& run_id) {
     using B = InlineButton;
-    return {{B::callback("Check Again", cbDlRetry(run_id))}};
+    return {{B::callback("Check Again", cbDlRetry(run_id), ButtonStyle::Success)}};
 }
 
 // Audio-effect picker (tmb-rust §4.4, §8).
@@ -1798,7 +1807,9 @@ inline std::string autoplayCardText(bool enabled) {
 inline InlineKeyboard autoplayCardKeyboard(bool enabled) {
     using B = InlineButton;
     return {{B::callback(enabled ? "Turn OFF" : "Turn ON",
-                         cbSet("autoplay")),
+                         cbSet("autoplay"),
+                         enabled ? ButtonStyle::Danger
+                                 : ButtonStyle::Success),
              B::callback("Close", kCbClose)}};
 }
 inline std::string autoplayStatusText(bool on, const std::string& lang,
@@ -1930,7 +1941,9 @@ inline InlineKeyboard settingsToggleKeyboard(const std::string& key,
                                              bool enabled) {
     using B = InlineButton;
     return {{B::callback(enabled ? "Enabled" : "Disabled",
-                         cbSet(key + ":" + (enabled ? "0" : "1"))),
+                         cbSet(key + ":" + (enabled ? "0" : "1")),
+                         enabled ? ButtonStyle::Success
+                                 : ButtonStyle::Default),
              B::callback("Back", kCbSetMain)}};
 }
 
@@ -2313,7 +2326,8 @@ inline InlineKeyboard authlistKeyboard(
     InlineKeyboard kb;
     for (const auto& [name, id] : users) {
         kb.push_back({B::callback("⨯ " + truncUtf8(name, 30),
-                                  cbAuthDel(chat_id, id))});
+                                  cbAuthDel(chat_id, id),
+                                  ButtonStyle::Danger)});
     }
     return kb;
 }
@@ -2594,7 +2608,7 @@ inline const char* kMyPlaylistsHeader = "<b>My Playlists</b>\n\n{name} (<code>{i
 inline const char* kBcastCancelled = "Broadcast Cancelled";
 inline const char* kBcastCancelBtn = "Cancel Broadcast";
 inline InlineKeyboard bcastKeyboard() {
-    return {{InlineButton::callback(kBcastCancelBtn, kCbBcastCancel)}};
+    return {{InlineButton::callback(kBcastCancelBtn, kCbBcastCancel, ButtonStyle::Danger)}};
 }
 inline const char* kBcastCancelOk = "Broadcast cancelled successfully.";
 inline const char* kBcastCancelDone = "Broadcast cancelled.";
@@ -2761,7 +2775,8 @@ inline InlineKeyboard shareReceivedKeyboard(const std::string& sender,
                          "pl:share:feedback:" + sender + ":" + msg + ":" +
                              file_unique),
              B::callback("Report User",
-                         "pl:share:report:" + sender + ":" + msg)}};
+                         "pl:share:report:" + sender + ":" + msg,
+                         ButtonStyle::Danger)}};
 }
 
 // --- §23 voting --------------------------------------------------------------
@@ -2798,7 +2813,7 @@ inline std::string deleteConfirmTrackText(const std::string& label) {
 }
 inline InlineKeyboard deleteConfirmKeyboard(const std::string& id) {
     using B = InlineButton;
-    return {{B::callback("Delete", cbDel("yes", id)),
+    return {{B::callback("Delete", cbDel("yes", id), ButtonStyle::Danger),
              B::callback("Cancel", cbDel("no", id))}};
 }
 inline const char* kToastDelCancelled = "Cancelled.";
