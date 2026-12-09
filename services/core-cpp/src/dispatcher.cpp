@@ -548,6 +548,9 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onScan(c); });
     add({"sharescan"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onShareScan(c); });
+    // Step 7: idle-download cleanup (TgMusicBot/Navidrome-bot).
+    add({"cleanup"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onCleanup(c); });
     // RTMP.
     add({"setrtmp"}, Scope::Private, Perm::Everyone,
         [this](const CommandContext& c) { onSetRtmp(c); });
@@ -816,6 +819,13 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 std::istringstream in(*cur);
                 std::getline(in, fmt_v);
                 std::getline(in, yt_v);
+            }
+            std::string prefs_err;
+            if (!syncDownloadPrefs(user, fmt_v, yt_v == "1", tpl_v,
+                                   prefs_err)) {
+                ctx.command = "download-settings";
+                reply(ctx, "Could not save the template — " + prefs_err);
+                return;
             }
             store_.set("dlset:" + std::to_string(user),
                        fmt_v + "\n" + yt_v + "\n" + tpl_v);
@@ -7667,13 +7677,23 @@ void Dispatcher::onAbout(const CommandContext& ctx) {
 }
 
 void Dispatcher::onStatus(const CommandContext& ctx) {
-    // Music163bot's /status counts cached songs; the core keeps no
-    // song cache, so the counts are honestly zero. Step 5 adds the
+    // Music163bot's /status counts cached songs; step 7 wires the
+    // real library count (library.stats, Navidrome-bot /status
+    // idea). Per-chat/per-user cache counts do not exist in the
+    // backend index, so those stay honestly zero. Step 5 adds the
     // VC activity line (Parlay _cmd_status -> activity.status_text)
     // as a rich card in groups.
+    std::string total = "0";
+    {
+        IpcResult stats = ipc_.post("library.stats", Json::objectOf({}), 10);
+        if (stats.ok) {
+            if (const Json* n = stats.data.find("cached_songs"))
+                total = std::to_string(n->asInt());
+        }
+    }
     std::string classic = ui_texts::fmt(
         ui_texts::kStatusText,
-        {{"total", "0"},
+        {{"total", total},
          {"chat", std::to_string(ctx.message.chat.id)},
          {"chatCount", "0"},
          {"userID", std::to_string(ctx.message.from.id)},
@@ -7748,6 +7768,94 @@ void Dispatcher::onRepo(const CommandContext& ctx) {
 void Dispatcher::onDownloadSettings(const CommandContext& ctx) {
     replyKb(ctx, ui_texts::kDlSettingsIndex,
             ui_texts::dlSettingsIndexKeyboard());
+}
+
+bool Dispatcher::syncDownloadPrefs(int64_t user_id,
+                                   const std::string& format,
+                                   bool use_youtube,
+                                   const std::string& tpl,
+                                   std::string& error) {
+    Json body = Json::objectOf({
+        {"user_id", Json(user_id)},
+        {"format", Json(format)},
+        {"use_youtube", Json(use_youtube)},
+    });
+    // An empty template means "backend default"; sending "" would
+    // be refused (must contain {ext}), so omit it.
+    if (!tpl.empty()) body.set("path_template", Json(tpl));
+    IpcResult r = ipc_.post("download.prefs", body, 10);
+    if (!r.ok) {
+        error = r.error_message.empty()
+                    ? "the settings backend is unreachable."
+                    : r.error_message;
+        return false;
+    }
+    return true;
+}
+
+namespace {
+// Shared /cleanup + pl:cleanup rendering: rich table card with
+// styled Preview / Clean now buttons (step 7).
+rich_ui::RichCard cleanupCard(const Json& d, bool dry_run) {
+    auto num = [&](const char* k) {
+        const Json* v = d.find(k);
+        return std::to_string(v ? v->asInt() : 0);
+    };
+    std::string classic = "<b>Download cleanup</b>\n";
+    classic += dry_run ? "Preview only — nothing deleted.\n" : "";
+    classic += "Removed: " + num("removed") + " files (" + num("bytes") +
+               " bytes)\nKept: " + num("kept") +
+               "\nIdle threshold: " + num("idle_hours") + " h";
+    rich_ui::RichCard card = rich_ui::chartCard(
+        dry_run ? "Download Cleanup (preview)" : "Download Cleanup",
+        {{"Removed", num("removed") + " files"},
+         {"Reclaimed", num("bytes") + " bytes"},
+         {"Kept", num("kept") + " files"},
+         {"Idle threshold", num("idle_hours") + " h"}},
+        classic);
+    card.keyboard = {{InlineButton::callback("Preview", "pl:cleanup:dry",
+                                             ButtonStyle::Primary),
+                      InlineButton::callback("Clean now", "pl:cleanup:run",
+                                             ButtonStyle::Danger)}};
+    return card;
+}
+}  // namespace
+
+void Dispatcher::onCleanup(const CommandContext& ctx) {
+    // /cleanup [preview] (sudo): reclaim idle orphan downloads
+    // (download.cleanup). Library-indexed files are never touched.
+    bool dry = trim(ctx.args) == "preview" || trim(ctx.args) == "dry";
+    IpcResult r = ipc_.post(
+        "download.cleanup",
+        Json::objectOf({{"dry_run", Json(dry)}}), 30);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    replyRich(ctx, cleanupCard(r.data, dry));
+}
+
+void Dispatcher::cbCleanup(const TgCallbackQuery& cq,
+                           const std::vector<std::string>& parts) {
+    if (!isSudo(cq.from.id)) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    bool dry = parts.size() >= 3 && parts[2] == "dry";
+    if (parts.size() < 3 || (parts[2] != "dry" && parts[2] != "run")) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    IpcResult r = ipc_.post(
+        "download.cleanup",
+        Json::objectOf({{"dry_run", Json(dry)}}), 30);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return;
+    }
+    answerCb(cq, dry ? "Preview updated." : "Cleanup done.");
+    rich_ui::RichCard card = cleanupCard(r.data, dry);
+    editCbCard(cq, card.classic_html, card.keyboard);
 }
 
 // --- ML companion (unification step 6) -----------------------------------
@@ -8923,7 +9031,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
         "lossy", "restart", "dlset", "spotify", "play", "compass",
-        "live", "ml",
+        "live", "ml", "cleanup",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -8954,6 +9062,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "compass") cbCompass(cq, parts);
         else if (domain == "live") cbLive(cq, parts);
         else if (domain == "ml") cbMl(cq, parts);
+        else if (domain == "cleanup") cbCleanup(cq, parts);
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {
@@ -11087,8 +11196,18 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
     };
     auto save = [&](const std::string& fmt, const std::string& yt,
                     const std::string& tpl) {
+        // Backend first (download.prefs, step 7): the local dlset
+        // copy is only a display cache. A backend refusal answers
+        // honestly and keeps the old prefs everywhere.
+        std::string prefs_err;
+        if (!syncDownloadPrefs(cq.from.id, fmt, yt == "1", tpl,
+                               prefs_err)) {
+            answerCb(cq, "Could not save — " + prefs_err, true);
+            return false;
+        }
         store_.set("dlset:" + std::to_string(cq.from.id),
                    fmt + "\n" + yt + "\n" + tpl);
+        return true;
     };
     const std::string& verb = parts[2];
     auto [fmt, yt, tpl] = load();
@@ -11110,7 +11229,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
     }
     if (verb == "uy" && parts.size() >= 4) {
         yt = parts[3] == "1" ? "1" : "0";
-        save(fmt, yt, tpl);
+        if (!save(fmt, yt, tpl)) return;
         answerCb(cq, ui_texts::kSettingsUpdated);
         editCbCard(cq,
                    ui_texts::fmt(ui_texts::kDlSettingsYoutube,
@@ -11140,7 +11259,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
             return;
         }
         fmt = parts[3];
-        save(fmt, yt, tpl);
+        if (!save(fmt, yt, tpl)) return;
         answerCb(cq, ui_texts::kSettingsUpdated);
         editCbCard(cq,
                    ui_texts::fmt(ui_texts::kDlSettingsFormat,
