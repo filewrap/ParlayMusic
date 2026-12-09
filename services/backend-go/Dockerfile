@@ -56,7 +56,7 @@ COPY --from=build /src/refs/ntgcalls/shared-output/lib/libntgcalls.so /app/lib/l
 COPY --from=build /src/services/parlay-dsp/target/release/libparlay_dsp.so /app/lib/libparlay_dsp.so
 COPY scripts/yt_dlp_worker.py /app/scripts/yt_dlp_worker.py
 RUN python3 -m venv /app/scripts/yt-dlp-venv \
-    && /app/scripts/yt-dlp-venv/bin/pip install -q yt-dlp
+    && /app/scripts/yt-dlp-venv/bin/pip install -q 'yt-dlp==2026.12.06'
 ENV PARLAY_DATA_DIR=/data
 ENV LD_LIBRARY_PATH=/app/lib
 HEALTHCHECK --interval=5s --timeout=5s --retries=12 --start-period=10s \

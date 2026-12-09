@@ -14,6 +14,12 @@
 #   core-cpp    C++ core (services/core-cpp): dual TDLib sessions
 #               (bot data/tdlib-bot, assistant data/tdlib), HTTP API
 #               on :8080 (GET /healthz). Depends on backend-go healthy.
+#   bgutil      bgutil-ytdlp-pot-provider PO-token sidecar on
+#               :4416 (image pinned 2.0.2-node, matching the
+#               bare-metal start.sh sidecar). INTERNAL ONLY: the
+#               provider is unauthenticated, so no host port is
+#               published; only backend-go reaches it, via
+#               PARLAY_POT_URL=http://bgutil:4416.
 #   slskd       optional Soulseek daemon on :5030 (profile: full).
 #               The backend reaches it at http://slskd:5030
 #               (SLSKD_URL); the service is NOT started by a default
@@ -54,16 +60,41 @@ services:
       # slskd (opt-in): the backend talks to the slskd service when
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
+      # PO-token sidecar (bgutil service below). This is the same
+      # PARLAY_POT_URL the bare-metal path defaults to
+      # (http://127.0.0.1:4416 in internal/pot, started by
+      # start.sh); in compose the host is the service name.
+      - PARLAY_POT_URL=http://bgutil:4416
       - SLSKD_URL=http://slskd:5030
       - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
       - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
     volumes:
       - parlay-data:/data
+    # service_started, not service_healthy: a dead sidecar must
+    # degrade to tokenless resolves (the backend's existing
+    # behaviour), never block backend startup.
+    depends_on:
+      bgutil:
+        condition: service_started
     healthcheck:
       test: ["CMD", "test", "-S", "/data/parlay-backend.sock"]
       interval: 5s
       timeout: 5s
       retries: 12
+      start_period: 10s
+
+  # PO-token provider. Pinned to the same release start.sh/build.sh
+  # use on bare metal (2.0.2; the -node tag matches that Node
+  # server path). No ports: unauthenticated, compose-network only.
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
+    expose:
+      - "4416"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4416/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
       start_period: 10s
 
   core-cpp:

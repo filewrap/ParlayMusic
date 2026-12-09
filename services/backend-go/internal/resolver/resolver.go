@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/pot"
 )
 
 // Track is the shared contract Track (contracts/ipc.json v0.3.1).
@@ -153,6 +154,7 @@ type Registry struct {
 	cache       *Cache
 	// Typed handles for the resolvers Configure() wires [backend]
 	// values into (Q10); the map above is the dispatch table.
+	youtube   *YouTubeResolver
 	deezer    *DeezerResolver
 	navidrome *NavidromeResolver
 	soulseek  *SoulseekResolver
@@ -177,6 +179,7 @@ func NewRegistry() *Registry {
 	nv := NewNavidromeResolver()
 	sl := NewSoulseekResolver()
 	rd := NewRadioResolver()
+	r.youtube = yt
 	r.deezer = dz
 	r.navidrome = nv
 	r.soulseek = sl
@@ -201,6 +204,14 @@ func NewRegistry() *Registry {
 
 // YtDlp returns the shared persistent yt-dlp daemon client.
 func (r *Registry) YtDlp() *YtDlpClient { return r.ytdlp }
+
+// POStatus returns the PO-token health snapshot (po.status IPC
+// action) from the YouTube resolver's shared pot client — the
+// same client every resolve mints through, so the ages/counts
+// are the live ones, not a second client's empty cache.
+func (r *Registry) POStatus(ctx context.Context) pot.Status {
+	return r.youtube.POStatus(ctx)
+}
 
 // SetCache installs the TTL-aware resolved-track cache (nil
 // disables caching). main.go installs it once at boot, after the

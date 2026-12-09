@@ -195,16 +195,21 @@ if [ ! -x "$YTDLP_VENV/bin/python" ]; then
     say "Creating yt-dlp venv at $YTDLP_VENV …"
     python3 -m venv "$YTDLP_VENV" || die "python3 -m venv failed."
 fi
-if "$YTDLP_VENV/bin/python" -c "import yt_dlp" 2>/dev/null; then
-    say "yt-dlp venv already has yt_dlp — skipping pip install."
+# Pinned (docs/PO-TOKEN.md): an unpinned yt-dlp silently changes
+# player-client / PO-token behaviour under us. Reinstall when the
+# venv's version is not exactly the pin.
+YTDLP_PIN="2026.12.06"
+YTDLP_HAVE="$("$YTDLP_VENV/bin/python" -c "import yt_dlp.version; print(yt_dlp.version.__version__)" 2>/dev/null || true)"
+if [ "$YTDLP_HAVE" = "$YTDLP_PIN" ]; then
+    say "yt-dlp venv already has pinned yt-dlp $YTDLP_PIN — skipping pip install."
 else
-    say "Installing yt-dlp into the daemon venv…"
-    if ! "$YTDLP_VENV/bin/pip" install -q yt-dlp; then
+    say "Installing pinned yt-dlp $YTDLP_PIN into the daemon venv (have: ${YTDLP_HAVE:-none})…"
+    if ! "$YTDLP_VENV/bin/pip" install -q "yt-dlp==$YTDLP_PIN"; then
         warn "pip install failed (network?). The backend still starts,"
         warn "but the yt-dlp fallback (age-gated/ciphered YouTube,"
         warn "TikTok metadata, YouTube/Spotify downloads) stays down"
         warn "until you run:"
-        warn "  $YTDLP_VENV/bin/pip install yt-dlp"
+        warn "  $YTDLP_VENV/bin/pip install 'yt-dlp==$YTDLP_PIN'"
     fi
 fi
 

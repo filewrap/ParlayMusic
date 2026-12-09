@@ -81,7 +81,7 @@ type YouTubeResolver struct {
 	// pot mints web PO tokens from the bgutil sidecar (internal/pot).
 	// The token rides on every player call as
 	// serviceIntegrityDimensions.poToken and on the yt-dlp daemon
-	// fallback as params.po_token ("web.player+<token>"). A dead
+	// fallback as params.po_token ("mweb.player+<token>"). A dead
 	// sidecar degrades to the old tokenless behavior — Token just
 	// returns "" — so this field is never nil-checked at use sites.
 	pot *pot.Client
@@ -96,6 +96,13 @@ func NewYouTubeResolver(ytdlp *YtDlpClient) *YouTubeResolver {
 
 // Source implements Resolver.
 func (y *YouTubeResolver) Source() Source { return SourceYouTube }
+
+// POStatus is the po.status health snapshot from the shared
+// PO-token client (sidecar reachability, token ages, last mint,
+// last 403). See internal/pot.Status.
+func (y *YouTubeResolver) POStatus(ctx context.Context) pot.Status {
+	return y.pot.Status(ctx)
+}
 
 // ExtractYouTubeID returns the 11-char video id in a YouTube URL or
 // bare id, or "" when the input is not a YouTube video reference.
@@ -288,10 +295,14 @@ func (y *YouTubeResolver) fetchVideo(ctx context.Context, videoID string) (Track
 		}
 		lastErr = err
 		if isPoTokenFailure(err) {
+			y.pot.RecordForbidden(videoID, "android_vr", poFailureKind(err))
 			log.Printf("youtube: player %s PO-token failure, refreshing token and retrying once", client.name)
 			track, err2 := y.fetchVideoWithClient(ctx, videoID, client.name, client.ver, true)
 			if err2 == nil {
 				return track, nil
+			}
+			if isPoTokenFailure(err2) {
+				y.pot.RecordForbidden(videoID, "android_vr", poFailureKind(err2))
 			}
 			lastErr = err2
 		}
@@ -300,6 +311,16 @@ func (y *YouTubeResolver) fetchVideo(ctx context.Context, videoID string) (Track
 		lastErr = engineUnavailable(SourceYouTube, "video %s: no playable response", videoID)
 	}
 	return Track{}, lastErr
+}
+
+// poFailureKind classifies a PO-token failure for po.status
+// ("http_403" | "login_required"); call only when
+// isPoTokenFailure is true.
+func poFailureKind(err error) string {
+	if err != nil && strings.Contains(err.Error(), "LOGIN_REQUIRED") {
+		return "login_required"
+	}
+	return "http_403"
 }
 
 // isPoTokenFailure reports whether an InnerTube player failure
@@ -425,8 +446,8 @@ func (y *YouTubeResolver) fetchPlaylist(ctx context.Context, playlistID string, 
 // resolveViaDaemon is the warm yt-dlp fallback: one JSON-RPC extract
 // over the persistent daemon (no fork). Used only when the native
 // player call cannot produce a playable track. The video's PO token
-// rides along as params.po_token ("web.player+<token>") so the
-// daemon's web client can present it on its own player request; a
+// rides along as params.po_token ("mweb.player+<token>") so the
+// daemon's mweb client can present it on its own player request; a
 // missing sidecar just means a tokenless extract, as before.
 func (y *YouTubeResolver) resolveViaDaemon(ctx context.Context, videoID string) (Track, error) {
 	token, _ := y.pot.Token(ctx, videoID)
@@ -436,6 +457,9 @@ func (y *YouTubeResolver) resolveViaDaemon(ctx context.Context, videoID string) 
 	}
 	info, err := y.ytdlp.ExtractWithPoToken(ctx, "https://www.youtube.com/watch?v="+videoID, poToken)
 	if err != nil {
+		if poToken != "" && isPoTokenFailure(err) {
+			y.pot.RecordForbidden(videoID, "mweb_daemon", poFailureKind(err))
+		}
 		return Track{}, err
 	}
 	return trackFromYtDlpInfo(info, videoID), nil

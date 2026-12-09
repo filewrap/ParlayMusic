@@ -225,6 +225,7 @@ keep working.
 | 67 | `vc.play_next` | `chat_id`, `track_id` | `now_playing`, `moved`, `track_id` | 30 s |
 | 68 | `download.cancel_chat` | `chat_id` | `cancelled`, `chat_id`, `run_ids` | 10 s |
 | 69 | `vc.card` | `chat_id`, `track_id`, `message_id` | `now_playing` | 30 s |
+| 70 | `po.status` | — | `sidecar_url`, `sidecar_reachable`, `cached_tokens`, `newest_token_age_sec`, `oldest_token_age_sec`, `last_mint_at`, `last_mint_age_sec`, `last_403_at`, `last_403_age_sec`, `last_403_path`, `last_403_kind`, `forbidden_count`, `mint_successes`, `mint_failures`, `acceptance`, `visitor_data` | 10 s |
 
 \* Download actions: the old HTTP call sites passed an explicit
 120 s timeout for `download.*` POSTs. That explicit value still
@@ -232,7 +233,7 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 68): `ping`, empty payload,
+Protocol-level action (NOT one of the 70): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
 
 ### §4.1 OD-3 actions (Phase 3, Wave 2)
