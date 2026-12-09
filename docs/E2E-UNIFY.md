@@ -21,7 +21,7 @@ archive: `backend-go` (miniapp stage + ntgcalls + parlay-dsp +
 Go), `core-cpp` (TDLib 1.8.69 fetch/build + core), `ml-python`,
 `bgutil` pulled (`brainicism/bgutil-ytdlp-pot-provider:2.0.2-node`).
 
-Four fresh-clone breaks found and fixed on `unify/e2e`:
+Five fresh-clone breaks found and fixed on `unify/e2e`:
 
 1. **ntgcalls stage CMake too old.** `gcc:13-bookworm` ships
    CMake 3.25; ntgcalls 3.0.5 requires ≥3.27 — configure died
@@ -37,6 +37,10 @@ Four fresh-clone breaks found and fixed on `unify/e2e`:
    (unbounded) recompiles dispatcher/rich TUs per test target;
    4× `-O3` cc1plus filled RAM+swap on the VPS. Fix:
    `--parallel 2` in `services/core-cpp/Dockerfile`.
+5. **Core runtime libstdc++ too old.** gcc:13 build needs
+   GLIBCXX_3.4.32; bookworm runtime stops at 3.4.30 — core
+   died at exec. Fix: carry the build stage's
+   `libstdc++.so.6.0.32` in `/usr/local/lib`.
 
 Also: `scripts/check-td-schema.py` still hunted for the deleted
 `tdButton` and warned "drift check skipped" forever. It now
@@ -160,7 +164,15 @@ build compiles the C++ test targets too.)
 
 ### 2.7 Core with a dummy token
 
-CORE_RESULT_PLACEHOLDER
+Core image built (TDLib layer 232, version 1.8.69 in its own
+log). Booted against the healthy backend with the dummy
+token/API id: HTTP API started, dual TDLib clients created,
+bot auth reached a real Telegram DC and failed honestly —
+`parlay-core: could not authorize the bot session: TDLib auth
+request failed: API_ID_INVALID` — then exited 1 (no fake
+online state, no crash loop inside the process). With real
+`BOT_TOKEN`+`API_ID`/`API_HASH` this is the exact point the
+phone test (§4) takes over.
 
 ## 3. What is NOT proven (blocked on the user)
 
