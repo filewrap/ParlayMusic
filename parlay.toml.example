@@ -175,5 +175,8 @@ spotify_redirect_uri = "http://127.0.0.1:8080/callback"  # must match the Spotif
 # navidrome_pass = ""  # env: NAVIDROME_PASSWORD (canonical) or NAVIDROME_PASS (legacy alias)
 # gemini_api_key = ""  # AI lyrics classifier (GEMINI_API_KEY)
 # audd_api_token = ""  # AudD music recognition (AUDD_API_TOKEN)
-# http_addr = "127.0.0.1:8081"  # Mini App + /api/v1 HTTP listen address (Phase 6); loopback only by default — there is no Telegram WebApp initData validation in-tree, so a non-loopback address must sit behind a trusted reverse proxy. Empty disables the HTTP server. Env: PARLAY_HTTP_ADDR
+# http_addr = "127.0.0.1:8081"  # Mini App + gateway HTTP listen address; loopback only by default. The step-4 /api/* gateway validates Telegram initData, but legacy /api/v1 is unauthenticated, so a non-loopback address must sit behind a trusted reverse proxy that blocks /api/v1. Empty disables the HTTP server. Env: PARLAY_HTTP_ADDR
 # miniapp_dir = ""  # built Mini App bundle dir; empty = auto-search services/miniapp/dist. Env: PARLAY_MINIAPP_DIR
+# mini_app_url = ""  # public HTTPS Mini App URL; its origin is the default gateway allowlist. Env: PARLAY_MINI_APP_URL
+# allowed_origins = []  # exact HTTPS origins allowed on /api/*; empty = Mini App URL origin / same-origin. Env: PARLAY_ALLOWED_ORIGINS (comma-separated)
+# bot_username = ""  # t.me/<name>?startapp=<room> room links. Env: PARLAY_BOT_USERNAME

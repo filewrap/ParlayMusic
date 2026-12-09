@@ -69,6 +69,13 @@ services:
       - .env
     environment:
       - PARLAY_DATA_DIR=/data
+      # Mini App gateway HTTP (step 4): listen on all interfaces
+      # INSIDE the container, published to host loopback only
+      # below. Put a trusted HTTPS reverse proxy in front for the
+      # Telegram Mini App; the proxy must forward the static
+      # bundle + /api/* (initData-authenticated) and must NOT
+      # expose the legacy unauthenticated /api/v1 surface.
+      - PARLAY_HTTP_ADDR=0.0.0.0:8081
       # slskd (opt-in): the backend talks to the slskd service when
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
@@ -80,6 +87,8 @@ services:
       - SLSKD_URL=http://slskd:5030
       - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
       - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
+    ports:
+      - "127.0.0.1:8081:8081"
     volumes:
       - parlay-data:/data
     # service_started, not service_healthy: a dead sidecar must

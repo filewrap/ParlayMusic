@@ -45,3 +45,7 @@ phase7/
 
 # fetch-deps.sh download cache (pinned tarballs, checksum-verified)
 .deps-cache/
+
+# Mini App source lib (not a build lib/)
+!services/miniapp/src/lib/
+!services/miniapp/src/lib/**
