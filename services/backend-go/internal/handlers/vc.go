@@ -266,6 +266,13 @@ func (h *Handlers) vcStop(ctx context.Context, req uds.Request) (any, error) {
 	h.clearFeeding(chatID)
 	h.clearStuck(chatID)
 	h.prefetchCancel(chatID)
+	if h.live.Engaged(chatID) {
+		// Parlay /stop semantics: stopping music hands the
+		// output back to the paused AI and the call stays
+		// joined; /live stop disengages the AI itself.
+		h.live.MusicRelease(chatID)
+		return map[string]any{}, nil
+	}
 	if _, ok := h.deps.Voice.Get(chatID); ok {
 		if verr := h.deps.Voice.Stop(chatID); verr != nil {
 			log.Printf("handlers: vc.stop leave call chat %d: %v", chatID, verr)
@@ -1147,6 +1154,12 @@ func (h *Handlers) vcRadioStop(ctx context.Context, chatID int64) (any, error) {
 	}
 	if wasRadio {
 		h.clearFeeding(chatID)
+		if h.live.Engaged(chatID) {
+			// Radio held the output over a paused AI: hand it
+			// back and keep the call joined.
+			h.live.MusicRelease(chatID)
+			return nowPlayingResp(snap), nil
+		}
 		// Leave the call only when the radio was the only thing
 		// playing (empty queue after the stop).
 		if len(snap.Queue) == 0 {

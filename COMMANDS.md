@@ -41,6 +41,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/skip`, `/next` | — | admin | `vc.skip` (resets loop) |
 | `/stop`, `/end` | — | admin | `vc.stop` |
 | `/join` | — | admin | `vc.join` UDS; the backend drives the JoinRequest handshake and the core runs TDLib joinVideoChat on the assistant session |
+| `/live` | `[join \| stop \| status \| persona [1-30 \| voice] \| transport [auto\|token\|apikey]]` | admin_mode (status: everyone) | Gemini Live AI voice (step 3): `livevoice.join/leave/status/persona/transport` UDS; rich status card + styled buttons; music arbiter-pauses while AI holds output |
+| `/tem` | `[1-30 \| voice name]` | admin_mode | live-voice template pick (30 Gemini voices), persisted per chat |
 | `/loop` | `[n 0-10 \| off]` | admin | `vc.loop` |
 | `/seek` | `<sec>` (min 10) | admin | `vc.seek` |
 | `/seekback` | `<sec>` | admin | `vc.seek` (back) |

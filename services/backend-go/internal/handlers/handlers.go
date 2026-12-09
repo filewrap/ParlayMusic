@@ -67,6 +67,7 @@ import (
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/dsp"
 	"parlay/backend-go/internal/events"
+	"parlay/backend-go/internal/livevoice"
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/prefetch"
@@ -79,6 +80,9 @@ import (
 type Handlers struct {
 	deps     *app.Deps
 	rooms    *room.Manager
+	// live is the Gemini Live voice service (unification step
+	// 3), built in New over the shared voice/room managers.
+	live *livevoice.Service
 	events   *events.Emitter
 	lyrics   *lyrics.Fetcher
 	picker   room.Picker
@@ -138,6 +142,7 @@ func New(d *app.Deps) *Handlers {
 		watchdogStreak: map[int64]watchdogState{},
 		stuck:          map[int64]string{},
 	}
+	h.live = h.newLiveVoiceService()
 	h.picker = newMixPicker(d.Registry)
 	d.Room.SetPicker(h.picker)
 	// Phase 4 lookahead prefetch: N+1 is pre-resolved and
@@ -200,6 +205,12 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.play_file":     h.vcPlayFile,
 		"vc.card":          h.vcCard,
 		"po.status":        h.poStatus,
+		"livevoice.join":        h.liveJoin,
+		"livevoice.leave":       h.liveLeave,
+		"livevoice.status":      h.liveStatus,
+		"livevoice.persona":     h.livePersona,
+		"livevoice.transport":   h.liveTransport,
+		"livevoice.participant": h.liveParticipant,
 	} {
 		s.Register(action, fn)
 	}
@@ -566,6 +577,14 @@ func (h *Handlers) applyMuteIfNeeded(chatID int64) {
 // is rolled back to paused and the error is returned, so the room
 // never claims to be playing with no audio behind it.
 func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
+	if h.live.HoldsOutput(chatID) {
+		// The AI holds the call output and music is
+		// arbiter-paused behind it: a user resume unfreezes
+		// the room clock (caller did) but must not bind or
+		// unpause the feed over the AI. livevoice.leave
+		// resumes the feed through the arbiter.
+		return nil
+	}
 	current, ok := h.rooms.Current(chatID)
 	if !ok {
 		return nil // nothing to feed; the room is idle
@@ -752,6 +771,13 @@ func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
 	}
 	h.events.QueueEmpty(chatID)
 	h.clearFeeding(chatID)
+	if h.live.Engaged(chatID) {
+		// Music drained while the AI was arbiter-paused
+		// behind it: hand the output back to the AI and keep
+		// the call joined instead of leaving it.
+		h.live.MusicRelease(chatID)
+		return
+	}
 	if _, ok := h.deps.Voice.Get(chatID); ok {
 		if err := h.deps.Voice.Stop(chatID); err != nil {
 			log.Printf("handlers: leave idle call chat %d: %v", chatID, err)
@@ -766,6 +792,9 @@ func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
 // or ends the session — it never leaves a track standing with no
 // call behind it (queue-port Tier 1, item 5).
 func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
+	// The call is gone: the live-voice session must not
+	// outlive it.
+	h.live.Leave(chatID)
 	if out.EndedTrack != nil {
 		h.events.TrackEnded(chatID, *out.EndedTrack, "call_ended")
 	}
@@ -955,6 +984,13 @@ func (h *Handlers) watchdogTick() {
 		// consults it, so it can never advance a fresh track.
 		h.clearStuckIfNot(snap.ChatID, trackID)
 		if snap.Track == nil || snap.IsPaused {
+			h.watchdogReset(snap.ChatID)
+			continue
+		}
+		if h.live.HoldsOutput(snap.ChatID) {
+			// Music is arbiter-paused behind the AI (room
+			// clock may have been user-resumed): never
+			// advance/bind over the AI from the watchdog.
 			h.watchdogReset(snap.ChatID)
 			continue
 		}

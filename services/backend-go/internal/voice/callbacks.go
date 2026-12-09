@@ -102,3 +102,39 @@ func handleVoiceConnectionChange(handle *C.ntg_instance, chatID C.int64_t, info 
 		fn(int64(chatID), parseConnectionState(info.state), parseConnectionKind(info.kind))
 	}
 }
+
+// handleVoiceFrames is the ntgcalls frames callback: inbound
+// participant audio (capture side, live voice). Only playback-
+// mode frames are forwarded — capture-mode frames would be our
+// own outgoing audio looped back. Device is deliberately not
+// filtered (NTgCalls tags incoming participant audio as
+// MICROPHONE, not SPEAKER; direction is the only safe filter,
+// Parlay audio/rawcall.py). Each frame is copied out of C
+// memory before the handler runs; handlers run on this native
+// thread and must not block.
+//
+//export handleVoiceFrames
+func handleVoiceFrames(handle *C.ntg_instance, chatID C.int64_t, mode C.ntg_stream_mode, _ C.ntg_stream_device, frames *C.ntg_frame, framesLen C.size_t, _ unsafe.Pointer) {
+	if mode != C.NTG_STREAM_MODE_PLAYBACK || frames == nil || framesLen == 0 {
+		return
+	}
+	self := lookupClient(handle)
+	if self == nil {
+		return
+	}
+	handlers := self.copyInboundFrameHandlers()
+	if len(handlers) == 0 {
+		return
+	}
+	batch := unsafe.Slice(frames, int(framesLen))
+	for i := range batch {
+		frame := &batch[i]
+		if frame.data == nil || frame.data_len == 0 {
+			continue
+		}
+		pcm := C.GoBytes(unsafe.Pointer(frame.data), C.int(frame.data_len))
+		for _, fn := range handlers {
+			fn(int64(chatID), int64(frame.ssrc), pcm)
+		}
+	}
+}

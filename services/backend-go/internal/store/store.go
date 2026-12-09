@@ -6,7 +6,8 @@
 // empty and every record in it was written by this backend.
 //
 // Buckets: rooms, queue (per room), votes, shares, spotify (oauth,
-// watch, dislikes, skipcheck), settings, radio, cache (resolved
+// watch, dislikes, skipcheck), settings, radio, livevoice
+// (per-chat persona/transport picks), cache (resolved
 // stream URLs + metadata, TTL-aware), downloads (finished download
 // runs), dlprefs (per-user download prefs), library (cached-file
 // index), plus the step-5 Compass/membership/activity buckets
@@ -52,6 +53,8 @@ var (
 	bucketFeedbackOutbox   = []byte("feedback_outbox")
 	bucketMembershipAudit  = []byte("membership_audit")
 	bucketVCActivity       = []byte("vc_activity")
+	// Step 3 (live voice): per-chat persona/transport picks.
+	bucketLiveVoice = []byte("livevoice")
 )
 
 var topBuckets = [][]byte{
@@ -59,7 +62,7 @@ var topBuckets = [][]byte{
 	bucketSpotify, bucketSettings, bucketRadio,
 	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
 	bucketCompassConsent, bucketCompassCallbacks, bucketFeedbackOutbox,
-	bucketMembershipAudit, bucketVCActivity,
+	bucketMembershipAudit, bucketVCActivity, bucketLiveVoice,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.
@@ -654,4 +657,25 @@ func (s *Store) ClearLibrary() error {
 		_, err := tx.CreateBucket(bucketLibrary)
 		return err
 	})
+}
+
+// --- livevoice prefs: one record per chat ----------------------------
+
+// PutLiveVoicePrefs stores the chat's live-voice pick.
+func (s *Store) PutLiveVoicePrefs(p model.LiveVoicePrefs) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return putJSON(tx.Bucket(bucketLiveVoice), chatKey(p.ChatID), p)
+	})
+}
+
+// GetLiveVoicePrefs reads the chat's live-voice pick.
+func (s *Store) GetLiveVoicePrefs(chatID int64) (model.LiveVoicePrefs, bool, error) {
+	var p model.LiveVoicePrefs
+	var ok bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		var err error
+		ok, err = getJSON(tx.Bucket(bucketLiveVoice), chatKey(chatID), &p)
+		return err
+	})
+	return p, ok, err
 }

@@ -7,7 +7,11 @@
 // session are translated from TDLib JSON into the dispatcher's existing
 // entry points (handleMessage / handleCallback / handleMyChatMember /
 // handleInlineQuery); assistant-session updates feed membership/
-// activity intake only (step 5 — still not a command surface). There is no Bot API polling
+// activity intake (step 5, dispatchAssistantUpdate) AND
+// Dispatcher::onAssistantUpdate, which acts only on
+// updateGroupCallParticipant (step 3 live-voice speaker
+// detection) — the assistant is still not a command surface.
+// There is no Bot API polling
 // loop in this file and no Bot API traffic on the update path.
 //
 // Config comes from parlay.toml (file) + environment (see config.hpp);
@@ -909,10 +913,16 @@ int main() {
             if (from == parlay::SessionKind::Bot)
                 dispatchTdUpdate(upd, sessions.bot(), bot_id, dispatcher,
                                  cache);
-            else
+            else {
+                // Assistant updates feed BOTH intakes: membership/
+                // activity (step 5) and group-call participant
+                // changes for live-voice speaker detection (step 3,
+                // dropped inside for every other update type).
                 dispatchAssistantUpdate(upd, sessions.assistant(),
                                         dispatcher.assistantId(),
                                         dispatcher, cache);
+                dispatcher.onAssistantUpdate(upd);
+            }
         }
         // Queued backend events / join requests / sweeper deletes run
         // here, on the main thread (the only thread that may call

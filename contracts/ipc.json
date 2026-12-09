@@ -366,6 +366,164 @@
       "service": "backend-go:library",
       "ported": "Phase 3 Wave 2 (OD-3)"
     },
+    "livevoice.join": {
+      "from": "Parlay unification step 3 (Parlay voice/ + audio/ port, DESIGN-UNIFY §2.4/§6/§8.3): /live join",
+      "method": "UDS livevoice.join",
+      "request": {
+        "chat_id": "ChatId",
+        "requested_by": "UserId (optional)"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "running": "boolean (a live-voice session is engaged in this chat)",
+        "state": "string (idle|joining|running|speaking|stopping|failed)",
+        "configured": "boolean (at least one transport credential is configured)",
+        "transport_configured": "string (auto|token|apikey — the per-chat preference)",
+        "transport_active": "string (token|apikey|'' — transport of the running session)",
+        "token_configured": "boolean (GEMINI_LIVE_TOKEN_URL set; the URL itself is never returned)",
+        "apikey_configured": "boolean (GEMINI_API_KEY/GOOGLE_API_KEY set; the key is never returned)",
+        "model": "string (model of the running session — the mint-response model on the token leg — else the configured GEMINI_LIVE_MODEL/default)",
+        "template_index": "integer 1-30 (selected voice template, persisted per chat)",
+        "template_label": "string",
+        "voice": "string (Gemini prebuilt voice name of the selected template)",
+        "persona_custom": "boolean (a custom persona text overrides the template persona)",
+        "participants": ["string (display names known in the call, from livevoice.participant feeds)"],
+        "speaker": "string (last detected active speaker name, '' when none)",
+        "music_state": "string (none|playing|paused_by_live|preempted_ai — arbiter holder summary)",
+        "started_at": "string RFC3339 (omitted when idle)",
+        "last_error": "string (plain reason of the last session loss/failure, omitted when none; never raw provider JSON, never a credential)"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3. Joins the voice chat first when no call is connected (same JoinRequest handshake as vc.join), acquires the call output from music through the arbiter (music pauses, resumes on leave), opens the Gemini Live session (live-token WebSocket primary, API-key WebSocket fallback; quota failure auto-retries the other transport once). engine_unavailable when no transport is configured or both legs fail to open, with the plain reason."
+    },
+    "livevoice.leave": {
+      "from": "Parlay unification step 3: /live stop",
+      "method": "UDS livevoice.leave",
+      "request": {
+        "chat_id": "ChatId"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "running": "boolean (a live-voice session is engaged in this chat)",
+        "state": "string (idle|joining|running|speaking|stopping|failed)",
+        "configured": "boolean (at least one transport credential is configured)",
+        "transport_configured": "string (auto|token|apikey — the per-chat preference)",
+        "transport_active": "string (token|apikey|'' — transport of the running session)",
+        "token_configured": "boolean (GEMINI_LIVE_TOKEN_URL set; the URL itself is never returned)",
+        "apikey_configured": "boolean (GEMINI_API_KEY/GOOGLE_API_KEY set; the key is never returned)",
+        "model": "string (model of the running session — the mint-response model on the token leg — else the configured GEMINI_LIVE_MODEL/default)",
+        "template_index": "integer 1-30 (selected voice template, persisted per chat)",
+        "template_label": "string",
+        "voice": "string (Gemini prebuilt voice name of the selected template)",
+        "persona_custom": "boolean (a custom persona text overrides the template persona)",
+        "participants": ["string (display names known in the call, from livevoice.participant feeds)"],
+        "speaker": "string (last detected active speaker name, '' when none)",
+        "music_state": "string (none|playing|paused_by_live|preempted_ai — arbiter holder summary)",
+        "started_at": "string RFC3339 (omitted when idle)",
+        "last_error": "string (plain reason of the last session loss/failure, omitted when none; never raw provider JSON, never a credential)"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3. Idempotent: leaving an idle chat returns the idle status. Releases the arbiter output so paused music resumes; the voice call itself stays joined (vc.stop leaves the call)."
+    },
+    "livevoice.status": {
+      "from": "Parlay unification step 3: /live status + the live-voice rich card",
+      "method": "UDS livevoice.status",
+      "request": {
+        "chat_id": "ChatId"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "running": "boolean (a live-voice session is engaged in this chat)",
+        "state": "string (idle|joining|running|speaking|stopping|failed)",
+        "configured": "boolean (at least one transport credential is configured)",
+        "transport_configured": "string (auto|token|apikey — the per-chat preference)",
+        "transport_active": "string (token|apikey|'' — transport of the running session)",
+        "token_configured": "boolean (GEMINI_LIVE_TOKEN_URL set; the URL itself is never returned)",
+        "apikey_configured": "boolean (GEMINI_API_KEY/GOOGLE_API_KEY set; the key is never returned)",
+        "model": "string (model of the running session — the mint-response model on the token leg — else the configured GEMINI_LIVE_MODEL/default)",
+        "template_index": "integer 1-30 (selected voice template, persisted per chat)",
+        "template_label": "string",
+        "voice": "string (Gemini prebuilt voice name of the selected template)",
+        "persona_custom": "boolean (a custom persona text overrides the template persona)",
+        "participants": ["string (display names known in the call, from livevoice.participant feeds)"],
+        "speaker": "string (last detected active speaker name, '' when none)",
+        "music_state": "string (none|playing|paused_by_live|preempted_ai — arbiter holder summary)",
+        "started_at": "string RFC3339 (omitted when idle)",
+        "last_error": "string (plain reason of the last session loss/failure, omitted when none; never raw provider JSON, never a credential)"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3."
+    },
+    "livevoice.persona": {
+      "from": "Parlay unification step 3: /tem + /live persona|voice pick (30 Hindi-persona voice templates, persisted per chat — Parlay kept the pick in memory only)",
+      "method": "UDS livevoice.persona",
+      "request": {
+        "chat_id": "ChatId",
+        "template_index": "integer 1-30 (set only; omit to read)",
+        "persona": "string (set only: custom persona text; empty string clears back to the template persona; the Hindi-only rule is appended either way)"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "template_index": "integer 1-30",
+        "template_label": "string",
+        "voice": "string",
+        "gender": "string (display metadata)",
+        "persona_custom": "boolean",
+        "templates": ["object {index,label,voice,gender,selected} — all 30, for the pick keyboard"],
+        "applies": "string (now when idle; next_join when a session is running — a running session keeps its voice/persona until restarted)"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3."
+    },
+    "livevoice.transport": {
+      "from": "Parlay unification step 3: /live transport (dual-transport preference)",
+      "method": "UDS livevoice.transport",
+      "request": {
+        "chat_id": "ChatId",
+        "transport": "string auto|token|apikey (set only; omit to read. auto = live-token primary, API-key fallback; a pinned leg never falls back at open, quota mid-session still retries the other leg once when configured)"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "running": "boolean (a live-voice session is engaged in this chat)",
+        "state": "string (idle|joining|running|speaking|stopping|failed)",
+        "configured": "boolean (at least one transport credential is configured)",
+        "transport_configured": "string (auto|token|apikey — the per-chat preference)",
+        "transport_active": "string (token|apikey|'' — transport of the running session)",
+        "token_configured": "boolean (GEMINI_LIVE_TOKEN_URL set; the URL itself is never returned)",
+        "apikey_configured": "boolean (GEMINI_API_KEY/GOOGLE_API_KEY set; the key is never returned)",
+        "model": "string (model of the running session — the mint-response model on the token leg — else the configured GEMINI_LIVE_MODEL/default)",
+        "template_index": "integer 1-30 (selected voice template, persisted per chat)",
+        "template_label": "string",
+        "voice": "string (Gemini prebuilt voice name of the selected template)",
+        "persona_custom": "boolean (a custom persona text overrides the template persona)",
+        "participants": ["string (display names known in the call, from livevoice.participant feeds)"],
+        "speaker": "string (last detected active speaker name, '' when none)",
+        "music_state": "string (none|playing|paused_by_live|preempted_ai — arbiter holder summary)",
+        "started_at": "string RFC3339 (omitted when idle)",
+        "last_error": "string (plain reason of the last session loss/failure, omitted when none; never raw provider JSON, never a credential)"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3. Persisted per chat; applies on the next join."
+    },
+    "livevoice.participant": {
+      "from": "Parlay unification step 3: core feeds TDLib updateGroupCallParticipant (assistant session) so the backend can map inbound-frame SSRCs to speaker names (Parlay rawcall speaker detection) and inject speaker/join context on BOTH transports",
+      "method": "UDS livevoice.participant",
+      "request": {
+        "chat_id": "ChatId",
+        "user_id": "UserId",
+        "name": "string (display name resolved by the core; '' = unknown, the id is used)",
+        "audio_source_id": "integer (groupCallParticipant.audio_source_id — the SSRC inbound frames carry; 0 when unknown)",
+        "action": "string joined|left|updated",
+        "is_speaking": "boolean (optional, from groupCallParticipant.is_speaking)"
+      },
+      "response": {
+        "chat_id": "ChatId",
+        "participants": ["string"],
+        "speaker": "string"
+      },
+      "service": "backend-go:livevoice",
+      "ported": "Unification step 3. Fire-and-forget from the core; a chat with no live session still records the roster so /live status can show who is in call."
+    },
     "mix.generate": {
       "from": "phase3/actions-inventory.md §9-E3 (OD-3)",
       "method": "UDS mix.generate",
@@ -1319,8 +1477,8 @@
     "v0.3.1 (Phase 9 gaps): search.inline request gains optional chat_id (np/s/l modes only — the core passes the chat the inline user is playing in; without it those modes return empty results); netease.lyrics response gains lrc_path (the .lrc file the service wrote under the download dir, empty string when the write fails); every download.* POST response gains run_id (12-hex progress-run id — the core reads it from the response for the IPC-4 snapshot. Live polling DURING the transfer is still not possible: the downloaders POST blocks until the transfer completes, so the run_id is only known after the POST returns.)",
     "Phase 4 (2026-11-03, Worker C): retargeted to the unified backend — every action's service is backend-go:<package> (the 12-service HTTP mesh is gone); method is the UDS action name; protocol is UDS + JSON. Action set and request/response shapes unchanged (still 65 actions, 56 contract + 9 OD-3). chat.settings records the canonical values: play_mode everyone|admins (default everyone), autoplay_lang default \"\" (any language).",
     "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in.",
-    "Unification step 5 (Compass + membership/activity): 86 actions (70 + 9 compass.* + 2 membership.* + 5 activity.*). Backend broker internal/compass is the sole client of ml-python (data/parlay-ml.sock, same envelope; compass.* there is documented in services/ml-python/compass/INTEGRATION.md). Hourly delivery is a backend->core CompassDelivery event {chat_id=user_id, user_id, delivery_id, title, items[] with plus/minus tokens}; core DMs the rich card and answers compass.delivery_result. Feedback/play events append to the bbolt feedback_outbox shared with Parlay-ML (one stream, no double-push)."
-  ],
+    "Unification step 5 (Compass + membership/activity): 86 actions at step 5 (70 + 9 compass.* + 2 membership.* + 5 activity.*); 92 total once step 3 livevoice.* is merged in. Backend broker internal/compass is the sole client of ml-python (data/parlay-ml.sock, same envelope; compass.* there is documented in services/ml-python/compass/INTEGRATION.md). Hourly delivery is a backend->core CompassDelivery event {chat_id=user_id, user_id, delivery_id, title, items[] with plus/minus tokens}; core DMs the rich card and answers compass.delivery_result. Feedback/play events append to the bbolt feedback_outbox shared with Parlay-ML (one stream, no double-push).",
+    "Live voice (unification step 3, 2026-12-09): 76 actions at step 3 (70 + livevoice.join/leave/status/persona/transport/participant); 92 total once step 5 compass.*/membership.*/activity.* is merged in. Gemini Live dual transport in backend-go/internal/livevoice: ephemeral live-token raw WebSocket (BidiGenerateContentConstrained, mint-response model respected) primary, API-key raw WebSocket (BidiGenerateContent, x-goog-api-key header) fallback — the google-genai SDK leg of Parlay is replaced by the same wire protocol, so speaker context (clientContent) works on both legs. Quota failure auto-retries the other transport once. Credentials come from env only (GEMINI_LIVE_TOKEN_URL, GEMINI_API_KEY/GOOGLE_API_KEY, GEMINI_LIVE_MODEL) and are never returned over IPC or logged. Backend events: LiveVoiceState (join/leave/loss/speaking transitions for the rich card), LiveVoiceParticipant (join/leave for in-call notices)."  ],
   "title": "Parlay IPC contract",
   "transport": {
     "auth": "No token: filesystem permissions are the access control (socket 0600 in a 0700 data dir). See contracts/uds-protocol.md §7.",

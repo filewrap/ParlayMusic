@@ -427,7 +427,8 @@ inline RichCard recommendationCard(const std::string& title,
 inline RichCard liveVoiceStatusCard(
     bool running, const std::vector<std::string>& participants,
     const std::string& model, const std::string& voice,
-    const std::string& classic_html) {
+    const std::string& classic_html,
+    const std::vector<std::pair<std::string, std::string>>& extra_rows = {}) {
     RichCard card;
     card.classic_html = classic_html;
     bool built = card.message.heading(
@@ -453,6 +454,9 @@ inline RichCard liveVoiceStatusCard(
         if (!voice.empty())
             rows.push_back({detail::cell("Voice", true),
                             detail::cell(voice)});
+        for (const auto& [k, v] : extra_rows)
+            if (!v.empty())
+                rows.push_back({detail::cell(k, true), detail::cell(v)});
         built = detail::addTable(card, "", std::move(rows), false);
     }
     card.ok = built;

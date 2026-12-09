@@ -39,6 +39,7 @@ package voice
 
 extern void handleVoiceStreamEnd(ntg_instance* handle, int64_t chatID, ntg_stream_type streamType, ntg_stream_device streamDevice, void* userData);
 extern void handleVoiceConnectionChange(ntg_instance* handle, int64_t chatID, ntg_connection_info state, void* userData);
+extern void handleVoiceFrames(ntg_instance* handle, int64_t chatID, ntg_stream_mode mode, ntg_stream_device device, ntg_frame* frames, size_t framesLen, void* userData);
 */
 import "C"
 
@@ -200,6 +201,7 @@ type Client struct {
 	connectTimeout           time.Duration
 	streamEndHandlers        []StreamEndFunc
 	connectionChangeHandlers []ConnectionChangeFunc
+	inboundFrameHandlers     []InboundFrameFunc
 	handlersMu               sync.RWMutex
 	// connectFn runs one ntg_connect call for chatID with the
 	// remote parameters. It is a field — not a global — so a test
@@ -265,6 +267,13 @@ func NewWithConnectTimeout(timeout time.Duration) (*Client, error) {
 	if rc := C.ntg_on_connection_change_callback(handle, (C.ntg_connection_change_callback_cb)(unsafe.Pointer(C.handleVoiceConnectionChange)), nil); rc != C.NTG_OK {
 		c.Close()
 		return nil, fmt.Errorf("voice: ntg_on_connection_change_callback: %w", resultError(rc))
+	}
+	// Capture side (live voice): inbound participant frames.
+	// Registered unconditionally; frames only flow for chats
+	// whose speaker external source was armed (SetCaptureSource).
+	if rc := C.ntg_on_frames_callback(handle, (C.ntg_frames_callback_cb)(unsafe.Pointer(C.handleVoiceFrames)), nil); rc != C.NTG_OK {
+		c.Close()
+		return nil, fmt.Errorf("voice: ntg_on_frames_callback: %w", resultError(rc))
 	}
 	return c, nil
 }
