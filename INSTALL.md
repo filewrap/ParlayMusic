@@ -1,13 +1,15 @@
 # Parlay — Install guide (manual / VPS, repo checkout)
 
-Parlay is a Telegram music bot: a C++20 core + a unified Go backend
-talking over one Unix Domain Socket, with a persistent yt-dlp daemon
-and an embedded bbolt store — no inter-service HTTP, no Mongo/Redis.
+Parlay is a Telegram music bot: C++20 core + Go backend +
+ml-python (NeuroSync/Gate/Compass) over Unix Domain Sockets, with
+a persistent yt-dlp daemon, bgutil PO-token sidecar, Mini App
+(2D player + 3D view), and an embedded bbolt store — no
+inter-service HTTP mesh, no Mongo/Redis. See CURRENT-STATE.md.
 See `FINAL-ARCHITECTURE.md` for the locked architecture. This guide
 covers the **repo-checkout install** on a plain Linux VPS.
 
-> The v0.3.1 release tarball installs this architecture (2-process
-> engine, prebuilt) — one-click: download it from
+> The v0.3.1 release tarball predates the unified stack (2-process
+> engine, prebuilt, no ml-python) — one-click for that older build: download it from
 > https://github.com/filewrap/ParlayMusic/releases/tag/v0.3.1,
 > extract, `./install.sh && ./start.sh`. The guide below covers the
 > **repo-checkout install** instead.
@@ -20,18 +22,20 @@ covers the **repo-checkout install** on a plain Linux VPS.
 | RAM | 2 GB minimum (core + backend + yt-dlp daemon + slskd) |
 | Disk | ~500 MB for the install, plus room for downloads under `data/` |
 | Network | Outbound HTTPS (Telegram, YouTube/Spotify/NetEase, slskd upstream); **open UDP + direct TCP to Telegram DCs** if you want live voice chat (see Troubleshooting) |
-| Tools | `curl`, `tar`, `python3` (+ `venv`/`pip`), `ffmpeg`, `go` 1.23+, `cmake`, `g++` (C++20), `gperf`, OpenSSL + zlib headers (TDLib build), ALSA + PulseAudio headers (ntgcalls build), Rust/`cargo` (parlay-dsp) |
+| Tools | `curl`, `tar`, `python3` (+ `venv`/`pip`), `ffmpeg`, `go` 1.26, `cmake`, `make`, `g++` (C++20), `gperf`, `patch`, OpenSSL + zlib headers (TDLib), ALSA + PulseAudio + X11 family headers (ntgcalls), Rust/`cargo` (parlay-dsp), Node >= 22 (bgutil sidecar + Mini App) |
 | Accounts | A Telegram bot token from [@BotFather](https://t.me/BotFather), Telegram `API_ID`/`API_HASH` from [my.telegram.org](https://my.telegram.org) (needed for the TDLib voice backend), a Soulseek account if you want Soulseek downloads |
 
 Install the tools on Debian/Ubuntu:
 
 ```bash
-sudo apt update && sudo apt install -y curl tar python3 python3-venv python3-pip ffmpeg libopus0 cmake g++ gperf libssl-dev zlib1g-dev libasound2-dev libpulse-dev patch
+sudo apt update && sudo apt install -y curl tar python3 python3-venv python3-pip ffmpeg libopus0 cmake make g++ gperf patch libssl-dev zlib1g-dev libasound2-dev libpulse-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev
+# scripts/fetch-deps.sh checks this whole set up front and lists
+# anything missing with one apt line before downloading.
 # libopus0 is explicit (Phase 5): libparlay_dsp.so links libopus.so.0
 # directly; ffmpeg normally pulls it in, but a static ffmpeg would not.
-# go 1.23+ (https://go.dev/dl/ — no distro package is new enough on 22.04):
-curl -LO https://go.dev/dl/go1.23.0.linux-amd64.tar.gz
-sudo tar -C /usr/local -xzf go1.23.0.linux-amd64.tar.gz
+# go 1.26 (go.mod requires it; https://go.dev/dl/):
+curl -LO https://go.dev/dl/go1.26.0.linux-amd64.tar.gz
+sudo tar -C /usr/local -xzf go1.26.0.linux-amd64.tar.gz
 export PATH=$PATH:/usr/local/go/bin
 ```
 
@@ -66,17 +70,20 @@ cd services/core-cpp && cmake -B build && cmake --build build && cd ../..
 ```
 
 Or skip the manual build entirely: `docker compose up --build`
-builds both images from a fresh clone — the Dockerfiles run
+builds core, backend (incl. Mini App + DSP), ml-python, and the
+bgutil sidecar from a fresh clone — the Dockerfiles run
 `scripts/fetch-deps.sh` (TDLib/ntgcalls) and `cargo build`
 (parlay-dsp) inside the image builds, so no prebuilt `.so` needs to
-exist in the checkout. Credentials still come from `.env`.
+exist in the checkout. Credentials still come from `.env`;
+`--profile full` adds slskd.
 
-Then start, backend first (it creates the UDS socket the core
-connects to), core second:
+Then start everything with the launcher (pot + ml + backend +
+core, slskd if enabled):
 
 ```bash
-./services/backend-go/parlay-backend &
-./services/core-cpp/build/parlay-core
+./install.sh   # yt-dlp + ml-python venvs, .env checks
+./build.sh     # dsp, backend, core, bgutil, Mini App
+./start.sh
 ```
 
 Stop with `./stop.sh` (or Ctrl-C / `kill` on each process when run by
@@ -100,9 +107,17 @@ redirect to files if you want persistent logs.
   linux-x64 from https://github.com/slskd/slskd/releases and place
   the `slskd` binary on PATH (or set `SLSKD_URL` to a running
   instance).
-- The core's legacy `:8080` HTTP server still starts at boot but
-  nothing uses it (FINAL-ARCHITECTURE.md §6-R1 schedules its
-  deletion); core↔backend traffic is UDS-only.
+- The core's legacy `:8080` HTTP server binds **127.0.0.1 only**;
+  local health checks are its only live consumer. It does not
+  serve the Spotify OAuth callback (code is pasted manually).
+- ml-python never receives `BOT_TOKEN`/`API_HASH`: start.sh strips
+  them, compose does not pass `.env` to it. `PARLAY_ML_ENABLED=0`
+  skips it; playback is unaffected either way.
+- Public Mini App: put a trusted HTTPS reverse proxy in front of
+  `127.0.0.1:8081`. The proxy must forward the bundle + `/api/*`
+  (initData-authenticated) and must **explicitly block
+  `/api/v1`** — that legacy surface is unauthenticated and its
+  loopback-peer gate passes for a same-host proxy.
 
 ## Ports / sockets
 
@@ -111,16 +126,19 @@ No inter-service HTTP ports exist anymore. The only listeners are:
 | Thing | Address | Notes |
 |---|---|---|
 | core ↔ backend IPC | `data/parlay-backend.sock` (UDS) | backend creates/listens; core connects; `PARLAY_UDS_PATH` overrides |
-| bbolt store | `data/parlay.db` (file, not a port) | single embedded store for all state |
-| core legacy HTTP | `:8080` | leftover server, unused, slated for deletion (§6-R1) |
-| slskd | 5030 / 5031 | Soulseek daemon web UI+API (HTTP / HTTPS), opt-in |
+| backend ↔ ml-python | `data/parlay-ml.sock` (UDS) | ml-python listens; backend is sole client; `PARLAY_ML_SOCKET` overrides |
+| bbolt store | `data/parlay.db` (file, not a port) | backend state; core keeps `data/state.json` |
+| core legacy HTTP | `127.0.0.1:8080` | loopback bind; health checks only |
+| backend Mini App gateway | `127.0.0.1:8081` default | bundle + `/api/*` (initData) + legacy `/api/v1` (loopback peers only); `PARLAY_HTTP_ADDR`, empty disables |
+| bgutil PO-token | `127.0.0.1:4416` / compose-internal | unauthenticated; never publish |
+| slskd | `127.0.0.1:5030/5031` published | Soulseek daemon web UI+API, opt-in |
 
 ## State and logs
 
-All state lives in the single bbolt store **`data/parlay.db`** —
-rooms, queues, votes, shares, Spotify state, settings, radio state
-(7 buckets). There is no Mongo/Redis and no per-service JSON store
-anymore; `MONGO_URI` / `REDIS_URL` in `.env` are legacy and ignored.
+Backend state lives in the bbolt store **`data/parlay.db`**;
+the core keeps boot/ephemeral keys in `data/state.json`;
+ml-python keeps its files under `data/ml/` + Compass SQLite.
+There is no Mongo/Redis; `MONGO_URI` / `REDIS_URL` have no reader.
 `data/` (store, downloads, TDLib sessions) is untouched by an
 upgrade — back it up before one.
 
@@ -182,11 +200,10 @@ Notes:
 
 ## Updating
 
-1. Stop the bot (kill both processes, backend + core).
-2. `git pull` and rebuild both processes (see "Install from the
-   repo" above).
-3. Back up `data/` first (the bbolt store + TDLib sessions).
-4. Start again, backend first, core second.
+1. `./stop.sh`.
+2. Back up `data/` first (bbolt store, state.json, TDLib sessions, ML state).
+3. `git pull`, `./install.sh`, `./build.sh`.
+4. `./start.sh`.
 
 Your `.env` and `parlay.toml` are preserved — they live outside the
 build dirs. `data/` (state, queues, downloads) is also untouched by
@@ -220,8 +237,9 @@ removed and recreated on a clean start. The legacy core `:8080`
 HTTP port can also clash — see "Port already in use" below.
 
 **Port already in use.**
-Only the legacy core `:8080` HTTP server binds a TCP port now (and
-it is slated for deletion). A failed bind shows in the core's log
+TCP listeners are core `127.0.0.1:8080`, backend gateway
+`127.0.0.1:8081`, bgutil `127.0.0.1:4416`, slskd 5030 (opt-in).
+A failed bind shows in the owning process's log
 ("address already in use"). Find the squatter with
 `ss -tlnp | grep 8080` and stop it. There are no per-service ports
 to change anymore — core↔backend traffic is the UDS socket above.

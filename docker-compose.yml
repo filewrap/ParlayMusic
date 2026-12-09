@@ -1,6 +1,6 @@
 # Parlay — docker-compose.yml
 #
-# The 3-process engine (unification step 6): the Go unified
+# The unified stack (steps 0-6, cleanup step 8): the Go unified
 # backend + the C++ core + ml-python (NeuroSync/Gate), talking over
 # persistent UDS sockets in
 # the shared data volume. No inter-service HTTP, no Mongo/Redis,
@@ -13,8 +13,12 @@
 #               on the image's scripts/yt-dlp-venv python). No TCP
 #               port; health = socket file present.
 #   core-cpp    C++ core (services/core-cpp): dual TDLib sessions
-#               (bot data/tdlib-bot, assistant data/tdlib), HTTP API
-#               on :8080 (GET /healthz). Depends on backend-go healthy.
+#               (bot data/tdlib-bot, assistant data/tdlib), legacy
+#               HTTP on :8080 bound to loopback inside the
+#               container, published to host loopback only
+#               (GET /healthz is its only live consumer; the GET
+#               state views are unauthenticated). Depends on
+#               backend-go healthy.
 #   bgutil      bgutil-ytdlp-pot-provider PO-token sidecar on
 #               :4416 (image pinned 2.0.2-node, matching the
 #               bare-metal start.sh sidecar). INTERNAL ONLY: the
@@ -39,8 +43,10 @@
 # at /app/parlay.toml (ro) in both containers.
 #
 # Spotify OAuth: the redirect URI is http://127.0.0.1:8080/callback
-# (SPOTIFY_REDIRECT_URI in .env); the callback is completed manually
-# via the backend's spotify auth action — no local listener.
+# (SPOTIFY_REDIRECT_URI in .env); nothing listens for that callback
+# — the user copies the code from the browser address bar and
+# completes it via the backend's spotify auth action. The core's
+# :8080 server does not serve /callback.
 #
 # Native deps are fetched+built inside the images from pinned,
 # checksum-verified sources (scripts/fetch-deps.sh; parlay-dsp via
@@ -144,7 +150,7 @@ services:
       - PARLAY_DATA_DIR=/data
       - PORT=8080
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       backend-go:
         condition: service_healthy
@@ -203,8 +209,10 @@ services:
     environment:
       - SLSKD_API_KEY=${SLSKD_API_KEY:-}
     ports:
-      - "5030:5030"   # web UI + API (SLSKD_URL), HTTP
-      - "5031:5031"   # web UI, HTTPS
+      # Host loopback only: the slskd web UI/API is not a public
+      # surface; the backend reaches it over the compose network.
+      - "127.0.0.1:5030:5030"   # web UI + API (SLSKD_URL), HTTP
+      - "127.0.0.1:5031:5031"   # web UI, HTTPS
     volumes:
       - slskd-data:/app
     profiles: [full]

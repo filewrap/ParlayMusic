@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Parlay — one-command setup for a fresh Ubuntu 22.04+ / Debian 12 x86_64 VPS.
 #
-# Installs the 2-process engine (FINAL-ARCHITECTURE.md): the C++ core
-# (services/core-cpp) + the Go unified backend (services/backend-go),
-# the persistent yt-dlp daemon venv (scripts/yt-dlp-venv), and the
-# optional slskd daemon. No Docker, no Mongo/Redis, no Node services.
+# Installs the unified stack: the C++ core (services/core-cpp), the
+# Go unified backend (services/backend-go), ml-python
+# (services/ml-python, own venv), the persistent yt-dlp daemon venv
+# (scripts/yt-dlp-venv), the bgutil PO-token sidecar (built by
+# build.sh, Node >= 22), and the optional slskd daemon. No Docker,
+# no Mongo/Redis.
 #
 # Usage:
 #   ./install.sh [--from-repo] [--dir <path>]
@@ -210,6 +212,27 @@ else
         warn "TikTok metadata, YouTube/Spotify downloads) stays down"
         warn "until you run:"
         warn "  $YTDLP_VENV/bin/pip install 'yt-dlp==$YTDLP_PIN'"
+    fi
+fi
+
+# ml-python venv (NeuroSync + Gate + Compass, third process).
+# Requirements are pinned in services/ml-python/requirements.txt
+# (numpy/APScheduler/yt-dlp; torch is the optional
+# requirements-torch.txt and is NOT installed here).
+ML_VENV="$ROOT/services/ml-python/.venv"
+if [ -f "$ROOT/services/ml-python/requirements.txt" ]; then
+    if [ ! -x "$ML_VENV/bin/python" ]; then
+        say "Creating ml-python venv at $ML_VENV …"
+        python3 -m venv "$ML_VENV" || warn "ml-python venv creation failed — ml.* will stay unavailable."
+    fi
+    if [ -x "$ML_VENV/bin/pip" ]; then
+        if ! "$ML_VENV/bin/pip" install -q -r "$ROOT/services/ml-python/requirements.txt"; then
+            warn "ml-python pip install failed (network?). Playback is unaffected;"
+            warn "ml.*/compass.* stay engine_unavailable until you run:"
+            warn "  $ML_VENV/bin/pip install -r $ROOT/services/ml-python/requirements.txt"
+        else
+            say "ml-python venv OK ($ML_VENV)."
+        fi
     fi
 fi
 

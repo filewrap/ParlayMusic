@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parlay — native launcher (no Docker). Starts the 2-process engine in
+# Parlay — native launcher (no Docker). Starts the unified stack in
 # dependency order and prints a status table. Logs go to logs/<name>.log,
 # PIDs to run/<name>.pid.
 #
@@ -11,14 +11,27 @@
 #            daemon itself at boot (scripts/yt_dlp_worker.py on the
 #            scripts/yt-dlp-venv python) — there is no separate yt-dlp
 #            process to start. Readiness = socket file present + PID alive.
+#   ml       ml-python (services/ml-python/main.py): NeuroSync +
+#            Gate + Compass in one process, UDS socket
+#            data/parlay-ml.sock, backend-go is its only client.
+#            Started BEFORE the backend; a missing venv/process
+#            only warns (ml.* answers engine_unavailable, the
+#            interaction outbox keeps recording) — playback never
+#            blocks on ML. PARLAY_ML_ENABLED=0 skips it. It never
+#            sees BOT_TOKEN/API_HASH (stripped from its env).
 #   core     C++ core (services/core-cpp/build/parlay-core): dual TDLib
 #            sessions (bot in data/tdlib-bot, assistant in data/tdlib),
-#            HTTP API on :8080 (GET /healthz). Starts LAST, after the
-#            backend socket is up — the core connects to it at startup.
+#            legacy HTTP on 127.0.0.1:8080 (GET /healthz; loopback
+#            bind, health checks are its only live consumer).
+#            Starts LAST, after the backend socket is up — the core
+#            connects to it at startup.
+#   pot      bgutil PO-token sidecar on 127.0.0.1:4416 (warn-only).
 #   slskd    optional Soulseek daemon on :5030 (opt-in, see below).
 #
-# There are no other services: no inter-service HTTP, no Mongo/Redis,
-# no per-service ports 8001-8010/3000. The backend has no HTTP port.
+# There are no other services: no inter-service HTTP mesh, no
+# Mongo/Redis, no per-service ports 8001-8010/3000. The backend's
+# only TCP listener is the Mini App gateway (default
+# 127.0.0.1:8081, PARLAY_HTTP_ADDR).
 #
 # Layouts: works from an extracted release tarball (bin/*) AND from a
 # repo checkout (services/core-cpp/build, services/backend-go built
@@ -67,6 +80,7 @@ SERVICES=(
     "slskd|http"
 )
 BACKEND_SOCK="$ROOT/data/parlay-backend.sock"
+ML_SOCK="${PARLAY_ML_SOCKET:-$ROOT/data/parlay-ml.sock}"
 CORE_PORT="${PORT:-8080}"
 SLSKD_PORT=5030
 
@@ -247,6 +261,56 @@ start_pot() {
     return 0
 }
 
+# ---------------------------------------------------------------- ml-python
+# Third process (step 6). Warn-only like pot: the backend degrades
+# ml.*/compass.* to engine_unavailable and keeps recording the
+# interaction outbox, so a dead ML never blocks playback.
+start_ml() {
+    local pidf="$ROOT/run/ml.pid" log="$ROOT/logs/ml.log" pid="" detail=""
+    case "${PARLAY_ML_ENABLED:-1}" in
+        0|false|no|off)
+            print_row "ml" "-" "SKIPPED" "PARLAY_ML_ENABLED=0 — ml.*/compass.* answer engine_unavailable"
+            return 0 ;;
+    esac
+    if [ -f "$pidf" ]; then
+        pid="$(cat "$pidf" 2>/dev/null || true)"
+        if pid_alive "$pid"; then
+            print_row "ml" "-" "OK" "already running (pid $pid) — socket $ML_SOCK"
+            return 0
+        fi
+        rm -f "$pidf"
+    fi
+    local py=""
+    if [ -x "$ROOT/services/ml-python/.venv/bin/python" ]; then py="$ROOT/services/ml-python/.venv/bin/python";
+    elif command -v python3 >/dev/null 2>&1; then py="$(command -v python3)"; fi
+    if [ -z "$py" ] || [ ! -f "$ROOT/services/ml-python/main.py" ]; then
+        print_row "ml" "-" "WARN" "ml-python not found (services/ml-python/main.py or python3 missing) — ml.* unavailable, playback unaffected"
+        return 0
+    fi
+    # Strip Telegram credentials: ML must never see BOT_TOKEN or
+    # API_HASH (compose enforces the same by not passing .env).
+    ( cd "$ROOT/services/ml-python" && exec setsid env \
+        -u BOT_TOKEN -u API_HASH -u TD_API_HASH -u PARLAY_TOKEN \
+        PARLAY_DATA_DIR="$ROOT/data" \
+        PARLAY_ML_SOCKET="$ML_SOCK" \
+        PARLAY_OWNER_ID="${PARLAY_OWNER_ID:-${OWNER_ID:-0}}" \
+        COMPASS_DB_PATH="${COMPASS_DB_PATH:-$ROOT/data/compass.sqlite3}" \
+        COMPASS_MODEL_DIR="${COMPASS_MODEL_DIR:-$ROOT/data/compass-models}" \
+        "$py" main.py ) >>"$log" 2>&1 < /dev/null &
+    echo $! > "$pidf"
+    disown $! 2>/dev/null || true
+    pid="$(cat "$pidf")"
+    if wait_socket "$ML_SOCK" 30 "$pid"; then
+        print_row "ml" "-" "OK" "pid $pid — socket $ML_SOCK"
+    else
+        if pid_alive "$pid"; then detail="pid $pid alive but no UDS socket in 30s — see $log";
+        else detail="process exited — see $log (missing deps? run ./install.sh)"; fi
+        print_row "ml" "-" "WARN" "$detail — ml.* unavailable, playback unaffected"
+        rm -f "$pidf"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------- start loop
 say "Parlay ${LAYOUT} layout at $ROOT — starting the engine…"
 if [ "$DEBUG_MODE" = "1" ]; then
@@ -258,6 +322,7 @@ FAILED=()
 STARTED=()
 
 start_pot
+start_ml
 
 for entry in "${SERVICES[@]}"; do
     IFS='|' read -r name kind <<< "$entry"

@@ -13,11 +13,11 @@ with Scope/Perm + full alias map) with all core-facing strings in
 dispatches to a real UDS call or a real Store action — no stub
 replies — except `/speedtest` (answers honestly unavailable: no
 backend action exists yet) and retired `/engine`. Contract
-`contracts/ipc.json` v0.3.1 (65 actions).
+`contracts/ipc.json` v0.4.0 (**117 actions**; step 8 count, step 7 may add).
 
 Permission levels: **O**wner > **S**udo > **A**dmin/auth-user >
 **E**veryone. `admin_mode` 0/1/2 and `play_mode` (admins/everyone)
-gate playback control; maintenance → owner only; token-bucket rate
+gate playback control; `/maintenance` toggle is owner-only, and while maintenance is on sudo (owner included) passes; token-bucket rate
 limit (per-chat 5 burst / 1.0/s refill, per-user 3 / 1.0/s). Channel commands (`c*`) run the same command against a
 linked channel (`via_channel=true`, 35 commands).
 
@@ -130,7 +130,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/listsudo` | — | E | Store sudoers (anyone may list) |
 | `/ac`, `/activevc` | — | sudo | list active voice chats |
 | `/broadcast` | reply + `[-copy\|-nochat\|-user]` | sudo | fan-out, 200 ms spacing, failures as `errors.txt` attachment (inline fallback if the upload fails); cancel button on the progress message |
-| `/maintenance` | `[on\|off]` | owner | Store |
+| `/maintenance` | `[on\|off]` | owner (toggle); sudo passes while on | Store `maintenance` flag |
 | `/restart` | — | sudo | confirm card (Restart / Replay) while a song plays, else exit 42 |
 | `/eval` | `<shell>` | owner | real `sh -c`, 60 s timeout |
 | `/logs` | — | sudo | log tail |
@@ -147,6 +147,14 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/about` | — | E | about card |
 | `/status` | — | E | cached-song status (core keeps no song cache — counts are 0); in a group, also the assistant VC activity card (call/membership/transport) |
 | `/compass` | `on\|off\|reset\|delete\|count [1-10]\|suggestions` | E | Compass recommendations (step 5): opt-in hourly picks DM'd as a rich card with styled -/+ feedback; `on` needs DM + prior `/start`; inline query `compass` lists picks |
+| `/mood`, `/recs` | — | E | ML companion picks now (`ml.recommend` via backend broker; ml down = honest unavailable) |
+| `/never` | `[artist]` | E | ML never-play preference (`ml.prefs`) |
+| `/anchor` | — | E | ML anchor track preference (`ml.prefs`) |
+| `/adventurous` | `[0-1]` | E | ML exploration level (`ml.prefs`) |
+| `/why` | — | E | why this pick (`ml.why`) |
+| `/digest` | — | E | ML digest (`ml.digest`) |
+| `/journal` | — | E | listening journal (`ml.journal`) |
+| `/listen` | `<query>` | E | ML listen-to resolve (`ml.listen_to`) |
 | `/repo` | — | E | source-code link button |
 | `/json` | — | E | raw update JSON |
 | `/bug` | `<text>` | E | report |

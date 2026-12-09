@@ -114,6 +114,7 @@ func hashBytes(b []byte) string {
 func (e *testEnv) get(t *testing.T, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
 	return rec
@@ -122,6 +123,7 @@ func (e *testEnv) get(t *testing.T, path string) *httptest.ResponseRecorder {
 func (e *testEnv) post(t *testing.T, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -208,6 +210,7 @@ func TestStreamFLACRanges(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
 			req.Header.Set("Range", tc.rangeHdr)
 			rec := httptest.NewRecorder()
 			e.srv.Handler().ServeHTTP(rec, req)
@@ -228,6 +231,7 @@ func TestStreamFLACRanges(t *testing.T) {
 
 	// Out-of-range: 416 with the size in Content-Range.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", size+100))
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -469,5 +473,22 @@ func TestOversizePostBodyRejected(t *testing.T) {
 	rec := e.post(t, "/api/v1/pause", huge)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversize body status=%d, want 400", rec.Code)
+	}
+}
+
+// Step 8: legacy /api/v1 is loopback-only. A non-loopback peer
+// gets 403 even for the health endpoint; the same request from
+// loopback (the test helpers) works.
+func TestLegacyAPIv1LoopbackOnly(t *testing.T) {
+	e := newTestEnv(t, "")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/healthz", nil)
+	req.RemoteAddr = "203.0.113.9:54321"
+	rec := httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback /api/v1/healthz: got %d, want 403", rec.Code)
+	}
+	if rec := e.get(t, "/api/v1/healthz"); rec.Code != http.StatusOK {
+		t.Fatalf("loopback /api/v1/healthz: got %d, want 200", rec.Code)
 	}
 }

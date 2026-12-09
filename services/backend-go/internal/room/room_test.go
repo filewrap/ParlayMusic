@@ -401,17 +401,19 @@ func TestAutoplayPickStaleWhenRoomChanges(t *testing.T) {
 		t.Fatalf("SetAutoplay: %v", err)
 	}
 	m.SetPicker(func(_ context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
-		// A /play wins while the pick is in flight: the queue
-		// is no longer empty, so the pick must be discarded.
+		// A track enqueued while the pick is in flight wins:
+		// the pick must be discarded and the enqueued track
+		// starts (the ended track was already popped before
+		// the picker ran, so it cannot come back).
 		_ = m.Enqueue(1, mkTrack("yt:intruder", 100), 9)
 		return mkTrack("yt:pick1", 200), nil
 	})
 	out, err := m.Advance(ctx, 1, "yt:a", false)
-	if err != nil || out.Kind != AdvanceNoOp {
+	if err != nil || out.Kind != AdvanceNext || out.Track == nil || out.Track.ID != "yt:intruder" {
 		t.Fatalf("stale pick advance: %+v %v", out, err)
 	}
 	snap, _ := m.Snapshot(1)
-	if snap.Track == nil || snap.Track.ID != "yt:a" || len(snap.Queue) != 1 {
+	if snap.Track == nil || snap.Track.ID != "yt:intruder" || len(snap.Queue) != 0 {
 		t.Fatalf("room after stale pick: %+v", snap)
 	}
 }

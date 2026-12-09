@@ -1,5 +1,11 @@
 # Parlay Phase 9 — UI Inventory & Port Decisions (`UI_INVENTORY.md`)
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 **Status:** decision document. Port workers implement from this file, not from the
 raw inventories. **Do not edit `contracts/ipc.json`** — IPC additions in §10 are
 a spec for the coordinator to apply. **Do not touch `.env`, do not start the core

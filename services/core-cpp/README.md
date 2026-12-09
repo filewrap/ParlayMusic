@@ -1,5 +1,11 @@
 # core-cpp — Parlay bot core / router (C++20)
 
+> **Partly historical** (pre-unification service list, Mongo/Redis
+> store, :8003–:8006 ports below are deleted). Current truth:
+> `../../CURRENT-STATE.md`. Core Store is JSON-file only; legacy
+> HTTP binds 127.0.0.1:8080.
+
+
 Base: anonx-cpp (dispatcher, TDLib client, ntgcalls client, FFmpeg pipeline,
 thread pool, rate limiter) + NoxBeats (command/permission surface: play,
 queue, playlist, settings, sudo, broadcast, chat settings, autoplay) +

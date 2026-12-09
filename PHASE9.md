@@ -1,5 +1,11 @@
 # Parlay — Phase 9: Telegram UI/UX port
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 Date: 2026-11-03. Branch: `main`. Base: Phase 7 (9706d06) + the
 standalone `scripts/tdlib_login.py` commit (1aa39cc) that landed on
 main while this phase ran (unrelated files; rebased onto it at push).

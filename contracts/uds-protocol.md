@@ -3,7 +3,7 @@
 Status: **Phase 2, implemented** (core side: `services/core-cpp/src/ipc.*`;
 test peer: `services/core-cpp/tests/stub_backend.cpp`).
 Replaces the HTTP wire protocol described in `contracts/ipc.json`
-(live contract since Phase 4 — the 66 actions and their payload shapes,
+(live contract — 117 actions at step 8 and their payload shapes,
 retargeted to the unified backend; only the transport changes). `ipc.json` stays the
 authority for request/response field shapes; this document is the
 authority for how those shapes move over the wire.

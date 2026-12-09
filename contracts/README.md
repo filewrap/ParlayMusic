@@ -6,7 +6,8 @@
   (`data/parlay-backend.sock`), length-prefixed frames carrying JSON
   envelopes, no token header (socket permissions are the access
   control). See `uds-protocol.md`.
-- Health: the `ping` UDS action (not one of the 65) →
+- Actions: **117** in `ipc.json` v0.4.0 (step 8 count; step 7 may add — do not renumber).
+- Health: the `ping` UDS action (not one of the 117) →
   `{ "ok": true, "service": "backend-go", … }` — the core's
   `healthz()` check.
 - Success: `{ "ok": true, "data": { … } }`.
@@ -24,9 +25,11 @@
 
 Add a new action here first, then in the backend package, then in the core handler.
 
-## Core HTTP API (GUI-facing, Phase 6 A2)
+## Core HTTP API (legacy, loopback only)
 
-The core also serves the GUI directly on `PORT` (default 8080) —
+The core also serves a legacy HTTP API on `127.0.0.1:PORT`
+(default 8080, loopback bind since step 8; health checks are its
+only live consumer, GET views are unauthenticated) —
 these are **not** IPC actions and have no entry in `ipc.json`:
 
 - `GET /healthz` → `{"ok":true}`.

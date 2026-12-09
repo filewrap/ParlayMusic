@@ -2,6 +2,8 @@
 # Parlay — status table without starting anything.
 #   backend: PID alive? + UDS socket file present?
 #   core:    PID alive? + GET /healthz on :8080
+#   ml:      PID alive? + UDS socket data/parlay-ml.sock (warn-only;
+#            down = ml.* engine_unavailable, playback unaffected).
 #   pot:     PID alive? + GET /ping on :4416 (optional; the backend
 #            degrades to tokenless resolves when it is down).
 #   slskd:   PID alive? + any HTTP response on :5030 (optional; shows
@@ -61,6 +63,17 @@ else
     ALL_UP=0
     printf '%-12s %-6s %-8s %s\n' "core" "$CORE_PORT" "DOWN" "not running (no live PID)"
 fi
+
+# --- ml (warn-only; backend degrades ml.* when down) ---
+ML_SOCK="${PARLAY_ML_SOCKET:-$ROOT/data/parlay-ml.sock}"
+pid="$(cat "$ROOT/run/ml.pid" 2>/dev/null || true)"
+if pid_alive "$pid"; then
+    if [ -S "$ML_SOCK" ]; then status="UP"; detail="pid $pid, socket $ML_SOCK";
+    else status="DOWN"; detail="pid $pid alive but no UDS socket at $ML_SOCK"; fi
+else
+    status="DOWN"; detail="not running (ml.* unavailable, playback unaffected)"
+fi
+printf '%-12s %-6s %-8s %s\n' "ml" "-" "$status" "$detail"
 
 # --- pot (optional; backend degrades to tokenless resolves when down) ---
 pid="$(cat "$ROOT/run/pot.pid" 2>/dev/null || true)"

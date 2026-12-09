@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parlay — build the 2-process engine in release mode and pack the
+# Parlay — build the unified stack in release mode and pack the
 # release tarball (FINAL-ARCHITECTURE.md).
 #
 # Output:  release/parlay-<VERSION>-linux-x86_64.tar.gz
@@ -12,10 +12,12 @@
 # lib/libparlay_dsp.so (Phase 5 Rust DSP engine, rebuilt from
 # services/parlay-dsp sources in step 2b — never ship a stale .so:
 # a stale artifact fails exactly at EOS, after all audio played),
-# services/miniapp/dist (Phase 6 TypeScript Mini App bundle, built
-# in step 2c — the backend auto-searches services/miniapp/dist
-# under its working directory, which start.sh sets to the install
-# root), scripts/yt_dlp_worker.py (the yt-dlp daemon the
+# services/miniapp/dist (React Mini App bundle, 2D player + 3D
+# view, built in step 2c — the backend auto-searches
+# services/miniapp/dist under its working directory, which
+# start.sh sets to the install root), services/ml-python sources
+# (NeuroSync + Gate + Compass; its venv is created by install.sh,
+# never bundled), scripts/yt_dlp_worker.py (the yt-dlp daemon the
 # backend spawns at boot; its venv is created by install.sh, never
 # bundled), launchers, parlay.toml.example, .env.example, README,
 # INSTALL.md, VERSION.
@@ -127,7 +129,7 @@ if [ "${PARLAY_PACKAGE_SKIP_MINIAPP:-0}" = "1" ]; then
 else
   command -v node >/dev/null 2>&1 || fail "node is required to build the Mini App (services/miniapp/build.sh)"
   (cd services/miniapp && ./build.sh)
-  need_file services/miniapp/dist/app.js
+  need_file services/miniapp/dist/index.html
   mkdir -p "$STAGE/services/miniapp"
   cp -r services/miniapp/dist "$STAGE/services/miniapp/dist"
 fi
@@ -156,6 +158,16 @@ cp "$TDJSON_SRC" "$STAGE/lib/libtdjson.so.1.8.69"
 cp "$NTG_SRC" "$STAGE/lib/libntgcalls.so"
 cp "$DSP_SRC" "$STAGE/lib/libparlay_dsp.so"
 
+# --- 3b. ml-python sources (venv created by install.sh, never bundled) ----
+echo "==> ml-python sources"
+mkdir -p "$STAGE/services/ml-python"
+# Copy sources only: no .venv, __pycache__, data/, or model files.
+tar --exclude='.venv' --exclude='__pycache__' --exclude='data' \
+    --exclude='*.pyc' -cf - -C services/ml-python . \
+  | tar -xf - -C "$STAGE/services/ml-python"
+need_file "$STAGE/services/ml-python/main.py"
+need_file "$STAGE/services/ml-python/requirements.txt"
+
 # --- 4. yt-dlp worker (sources only — the venv is created by install.sh) --
 echo "==> yt-dlp worker"
 cp scripts/yt_dlp_worker.py "$STAGE/scripts/yt_dlp_worker.py"
@@ -170,6 +182,9 @@ cp "$ROOT/.env.example" "$STAGE/.env.example"
 cp "$ROOT/parlay.toml.example" "$STAGE/parlay.toml.example"
 cp "$ROOT/README.md" "$STAGE/README.md"
 cp "$ROOT/INSTALL.md" "$STAGE/INSTALL.md"
+cp "$ROOT/CURRENT-STATE.md" "$STAGE/CURRENT-STATE.md"
+cp "$ROOT/ARCHITECTURE.md" "$STAGE/ARCHITECTURE.md"
+cp "$ROOT/COMMANDS.md" "$STAGE/COMMANDS.md"
 cp "$ROOT/VERSION" "$STAGE/VERSION"
 
 # --- 6. Runtime-link check (tarball layout: lib/ next to bin/) -----------
