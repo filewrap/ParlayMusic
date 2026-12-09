@@ -483,6 +483,145 @@ inline RichCard htmlPhotoCard(const std::string& html,
     return card;
 }
 
+// --- Compass recommendations (step 5 surface) ------------------------------
+// One card for the whole pick list (Parlay bot._send_items): ranked
+// table with ML PICK badge + reason details, and one styled
+// - i / + i keyboard row per item (Danger/Success). The keyboard
+// (not in-block button rows) carries the feedback so the classic
+// fallback keeps working +/- buttons; callback data is the
+// broker-minted owner-bound token, never the track id.
+struct CompassItem {
+    std::string title;       // raw
+    std::string artist;      // raw, may be empty
+    std::string reason;      // raw
+    std::string source_url;  // may be empty
+    std::string plus_callback;
+    std::string minus_callback;
+};
+inline RichCard compassCard(const std::string& title,
+                            const std::vector<CompassItem>& items,
+                            const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    int i = 0;
+    for (const auto& item : items) {
+        ++i;
+        std::vector<InlineButton> row;
+        if (!item.minus_callback.empty())
+            row.push_back(InlineButton::callback(
+                "- " + std::to_string(i), item.minus_callback,
+                ButtonStyle::Danger));
+        if (!item.plus_callback.empty())
+            row.push_back(InlineButton::callback(
+                "+ " + std::to_string(i), item.plus_callback,
+                ButtonStyle::Success));
+        if (!row.empty()) card.keyboard.push_back(std::move(row));
+    }
+    bool built = card.message.heading(
+        2,
+        rich::rtTexts({rich::rtBadge(rich::kBadgeMlPick),
+                       rich::rtPlain(" " + title)}),
+        &card.error);
+    if (built && items.empty())
+        built = card.message.paragraph(
+            rich::rtItalic(rich::rtPlain("No suggestions right now.")),
+            &card.error);
+    if (built && !items.empty()) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("#", true), detail::cell("Track", true),
+                        detail::cell("Why", true)});
+        int n = 0;
+        for (const auto& item : items) {
+            Json title_rt = rich::rtPlain(item.title);
+            if (!item.source_url.empty())
+                title_rt = rich::rtUrl(title_rt, item.source_url);
+            if (!item.artist.empty())
+                title_rt = rich::rtTexts(
+                    {title_rt, rich::rtPlain(" — " + item.artist)});
+            rows.push_back({detail::cell(std::to_string(++n)),
+                            detail::cellRt(std::move(title_rt)),
+                            detail::cell(item.reason)});
+        }
+        built = detail::addTable(card, "", std::move(rows));
+    }
+    if (built)
+        built = card.message.footer(
+            rich::rtItalic(rich::rtPlain(
+                "Tap + or - under a pick to teach Compass.")),
+            &card.error);
+    card.ok = built;
+    return card;
+}
+
+// --- Membership audit notice (step 5) --------------------------------------
+// Owner-only rich card (Parlay MembershipNotifier): never sent into
+// the chat that triggered the event. adder_id 0 = could not be
+// determined, said plainly (AC-MEM-002.2).
+inline RichCard membershipCard(const std::string& action,
+                               const std::string& chat_title,
+                               int64_t chat_id,
+                               const std::string& adder_name,
+                               int64_t adder_id,
+                               const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool added = action == "added";
+    bool built = card.message.heading(
+        2, rich::rtPlain(added ? "Account added to a chat"
+                               : "Account removed from a chat"),
+        &card.error);
+    if (built) {
+        std::string chat = chat_title.empty()
+                               ? "chat " + std::to_string(chat_id)
+                               : chat_title + " (" +
+                                     std::to_string(chat_id) + ")";
+        std::string line;
+        if (added && adder_id != 0) {
+            std::string who = adder_name.empty()
+                                  ? "user " + std::to_string(adder_id)
+                                  : adder_name + " (" +
+                                        std::to_string(adder_id) + ")";
+            line = "Your account was added to " + chat + " by " + who + ".";
+        } else if (added) {
+            line = "Your account was added to " + chat +
+                   ", but the adder could not be determined.";
+        } else {
+            line = "Your account left or was removed from " + chat + ".";
+        }
+        built = card.message.paragraph(rich::rtPlain(line), &card.error);
+    }
+    card.ok = built;
+    return card;
+}
+
+// --- VC activity (step 5) ---------------------------------------------------
+// Parlay activity status_text as the lead line plus the stored
+// facts as a table; badge only for the one-word LIVE state.
+inline RichCard activityCard(
+    bool call_active, const std::string& status_text,
+    const std::vector<std::pair<std::string, std::string>>& rows,
+    const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    bool built = card.message.heading(
+        2,
+        call_active ? rich::rtTexts({rich::rtPlain("Voice Chat "),
+                                     rich::rtBadge(rich::kBadgeLive)})
+                    : rich::rtPlain("Voice Chat"),
+        &card.error);
+    if (built && !status_text.empty())
+        built = card.message.paragraph(rich::rtPlain(status_text),
+                                       &card.error);
+    if (built && !rows.empty()) {
+        std::vector<std::vector<RichMessage::TableCell>> table;
+        for (const auto& [k, v] : rows)
+            table.push_back({detail::cell(k, true), detail::cell(v)});
+        built = detail::addTable(card, "", std::move(table), false);
+    }
+    card.ok = built;
+    return card;
+}
+
 // --- Errors -------------------------------------------------------------------
 // Plain reason + collapsible detail; never raw provider JSON.
 inline RichCard errorCard(const std::string& title,

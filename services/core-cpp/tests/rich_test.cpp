@@ -263,6 +263,60 @@ int main() {
               "error: reason + details, no raw JSON");
     }
 
+    // --- compass / membership / activity (step 5) -------------------------
+    {
+        rich_ui::CompassItem item;
+        item.title = "Alpha";
+        item.artist = "Artist";
+        item.reason = "learned listening and feedback fit";
+        item.source_url = "https://youtu.be/a";
+        item.plus_callback = "pl:compass:fb:tokplus";
+        item.minus_callback = "pl:compass:fb:tokminus";
+        auto card = rich_ui::compassCard("Your hourly Compass picks",
+                                         {item}, "classic");
+        std::string j = dump(card);
+        std::string kb = rich::inlineKeyboardMarkupJson(card.keyboard).dump();
+        CHECK(card.ok && contains(j, " ML PICK ") &&
+                  contains(j, "inputPageBlockTable") &&
+                  contains(j, "Alpha"),
+              "compass: ML PICK badge + picks table");
+        // Callback data rides base64 in the keyboard JSON; the
+        // labels + explicit Danger/Success styles are the pin.
+        CHECK(contains(kb, "buttonStyleDanger") &&
+                  contains(kb, "buttonStyleSuccess") &&
+                  contains(kb, "\"- 1\"") && contains(kb, "\"+ 1\"") &&
+                  card.keyboard.size() == 1 &&
+                  card.keyboard[0][0].callback_data ==
+                      "pl:compass:fb:tokminus" &&
+                  card.keyboard[0][1].callback_data ==
+                      "pl:compass:fb:tokplus",
+              "compass: styled -/+ feedback keyboard");
+        auto member = rich_ui::membershipCard("added", "Group", -1001,
+                                              "kailashhh", 7, "classic");
+        j = dump(member);
+        CHECK(member.ok && contains(j, "added to Group (-1001)") &&
+                  contains(j, "kailashhh (7)"),
+              "membership: added card names chat + adder");
+        auto unknown = rich_ui::membershipCard("added", "Group", -1001,
+                                               "", 0, "classic");
+        CHECK(contains(dump(unknown), "adder could not be determined"),
+              "membership: unknown adder said plainly");
+        auto removed = rich_ui::membershipCard("removed", "Group", -1001,
+                                               "", 0, "classic");
+        CHECK(contains(dump(removed), "left or was removed"),
+              "membership: removed card");
+        auto activity = rich_ui::activityCard(
+            true,
+            "Voice chat active; account joined; media transport "
+            "connected.",
+            {{"Call", "active"}, {"Account", "joined"}}, "classic");
+        j = dump(activity);
+        CHECK(activity.ok && contains(j, " LIVE ") &&
+                  contains(j, "inputPageBlockTable") &&
+                  contains(j, "media transport connected"),
+              "activity: LIVE badge + status line + table");
+    }
+
     // --- addMedia (HTML source, bot only) --------------------------------
     {
         auto card = rich_ui::htmlPhotoCard("<h1>Parlay</h1>", "fileid1",

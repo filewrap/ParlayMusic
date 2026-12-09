@@ -472,6 +472,27 @@ public:
     void startBackground();
     void stopBackground();
     void setBotId(int64_t id) { bot_id_ = id; }
+    // Step 5: the assistant account id (membership/activity intake
+    // watches the assistant session, Parlay's own account). Setting
+    // it also clears stored transport state (activity.reset:
+    // connected state never survives a restart).
+    void setAssistantId(int64_t id);
+    int64_t assistantId() const { return assistant_id_; }
+    // Step 5 membership audit: one updateChatMember for the bot or
+    // assistant account. Added/removed transitions are appended to
+    // the backend audit bucket (membership.event) and, for the
+    // assistant, notified to the owner as a rich card (never into
+    // the triggering chat — Parlay MembershipNotifier). A removal
+    // also marks VC activity membership_removed. Returns true when
+    // an audit row was written.
+    bool handleMembershipUpdate(const TgChatMemberUpdate& upd,
+                                int64_t account_id);
+    // Step 5 VC activity: assistant-session group-call observations
+    // (updateGroupCall / updateChatVideoChat / participant row),
+    // merged into the backend vc_activity bucket via activity.*.
+    void handleGroupCallUpdate(const TgGroupCallUpdate& upd);
+    void handleGroupCallParticipant(
+        const TgGroupCallParticipantUpdate& upd);
     void setBotUsername(const std::string& name) { bot_username_ = name; }
 
     // HTTP API seam (core_api.hpp VcStateProvider): live engine state
@@ -945,6 +966,17 @@ private:
                  const std::vector<std::string>& parts);
     void cbSpotify(const TgCallbackQuery& cq,
                   const std::vector<std::string>& parts);
+    // Step 5: pl:compass:fb:<token> — owner-bound +/- feedback.
+    void cbCompass(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    // Step 5 helpers: render a Compass item list as a rich card
+    // (suggestions reply + hourly DM share this), and the backend
+    // event that delivers hourly picks to the user's DM.
+    rich_ui::RichCard compassCardFromItems(const std::string& title,
+                                          const Json& items);
+    void onCompassDelivery(const Json& data);
+    // Inline "compass" query: suggestion articles with +/- buttons.
+    void handleInlineCompass(const TgInlineQuery& iq);
     // Run one player action for a chat (shared by /commands and
     // callbacks): pause/resume/replay/skip/stop/mute/unmute/seek±15/
     // autoplay/shuffle/refresh/voldec/volinc. Returns false + error
@@ -1139,6 +1171,9 @@ private:
     void onStatus(const CommandContext& ctx);
     void onNow(const CommandContext& ctx);
     void onRepo(const CommandContext& ctx);
+    // Step 5: /compass on|off|reset|delete|count [1-10]|suggestions
+    // (Parlay companion-bot command, now on the core bot session).
+    void onCompass(const CommandContext& ctx);
     // Handlers: admin / sudo / broadcast / tools.
     void onAuth(const CommandContext& ctx);
     void onAuthlist(const CommandContext& ctx);
@@ -1178,6 +1213,7 @@ private:
     RateLimiter& limiter_;
     std::string bot_username_;
     int64_t bot_id_ = 0;
+    int64_t assistant_id_ = 0;  // step 5 membership/activity account
     // Reentrancy guard for reportOwnerError: while an owner
     // notification is in flight, a nested failure only logs.
     bool notifying_owner_ = false;

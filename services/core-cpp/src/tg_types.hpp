@@ -239,9 +239,39 @@ struct TgInlineQuery {
 // admin rights and leaves.
 struct TgChatMemberUpdate {
     int64_t chat_id = 0;
-    int64_t user_id = 0;  // the member whose status changed (the bot)
+    int64_t user_id = 0;  // the member whose status changed
     std::string old_status;  // e.g. "administrator"
     std::string new_status;  // e.g. "member"
+    // Step 5 (membership audit, Parlay membership/watcher.py):
+    // who performed the change (updateChatMember.actor_user_id;
+    // 0 = Telegram did not carry one) and display names resolved
+    // by the update translation layer. Empty = unknown.
+    int64_t actor_user_id = 0;
+    std::string actor_name;
+    std::string chat_title;
+};
+
+// Step 5 (VC activity, Parlay activity.py): one updateGroupCall /
+// updateChatVideoChat observation on the assistant session.
+// group_call_id is TDLib's int32 call id (0 = no call).
+struct TgGroupCallUpdate {
+    int64_t chat_id = 0;  // 0 when the update does not name a chat
+    int64_t group_call_id = 0;
+    bool is_active = false;
+    bool is_joined = false;  // assistant is a participant
+    bool joined_known = false;  // false: update does not say
+    int64_t participant_count = 0;
+    std::string title;
+};
+
+// Step 5: one updateGroupCallParticipant observation (the
+// assistant's own participant row drives joined/media_revoked).
+struct TgGroupCallParticipantUpdate {
+    int64_t group_call_id = 0;
+    int64_t user_id = 0;
+    bool is_current_user = false;
+    bool is_muted_for_all_users = false;
+    bool can_unmute_self = true;
 };
 
 struct TgUpdate {

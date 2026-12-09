@@ -624,7 +624,8 @@ inline const char* kHelpInline =
     "force re-download. In inline mode, type <code>@{bot} </code> followed "
     "by a song name to search, or use <code>np</code> for now playing, "
     "<code>s</code> to share, <code>l</code> for lyrics, <code>lib</code> "
-    "to search the library, <code>del</code> to delete.";
+    "to search the library, <code>del</code> to delete, "
+    "<code>compass</code> for your Compass picks.";
 
 // Radio topic page (openradiobot §2.1, §3/§21; corrected English).
 inline const char* kHelpRadio =
@@ -885,6 +886,9 @@ inline const CmdHelp kCmdHelpTable[] = {
      "Enable the persistent reply keyboard."},
     {"about", "/about", "everyone", "Show build and version info."},
     {"status", "/status", "everyone", "Show cached-song statistics."},
+    {"compass", "/compass on|off|reset|delete|count [1-10]|suggestions",
+     "everyone",
+     "Opt-in Compass recommendations: hourly picks in DM, +/- feedback."},
 };
 
 inline const CmdHelp* findCmdHelp(const std::string& cmd) {
