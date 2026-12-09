@@ -37,7 +37,10 @@ COPY contracts/td_api.tl ./contracts/td_api.tl
 RUN ./scripts/fetch-deps.sh tdlib
 COPY services/core-cpp ./services/core-cpp
 RUN cmake -S services/core-cpp -B services/core-cpp/build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build services/core-cpp/build --parallel
+    && cmake --build services/core-cpp/build --parallel 2
+# --parallel 2, not unbounded: every test target recompiles the
+# dispatcher/rich TUs, and 4 parallel -O3 cc1plus on the 8 GB VPS
+# filled RAM+swap and thrashed (step 9 E2E fresh-clone build).
 
 FROM debian:bookworm-slim
 ARG http_proxy

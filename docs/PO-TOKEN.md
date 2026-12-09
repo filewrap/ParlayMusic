@@ -17,11 +17,14 @@ and recording the output here.
 2. **ANDROID_VR leg** — native InnerTube player call carries the
    token as `serviceIntegrityDimensions.poToken`
    (`resolver.fetchVideo`).
-3. **mweb leg** — the warm yt-dlp daemon is forced to
-   `player_client=["mweb"]` (`scripts/yt_dlp_worker.py`) and the
-   token rides as `mweb.player+<token>`
-   (`pot.FormatPlayer`). There is no `web.player+` path; stale
-   comments naming it were removed in this step.
+3. **yt-dlp leg** — extract pins `player_client=["android_vr"]`
+   and the token rides as `android_vr.player+<token>`
+   (`pot.FormatPlayer`, `scripts/yt_dlp_worker.py`). Downloads
+   deliberately pin NO client: step 9 E2E (2026-12-09, VPS)
+   proved forced mweb returns storyboard-only formats token or
+   not, and forced android_vr stream URLs 403 past ~1 MiB,
+   while yt-dlp's default cookieless client set (visionos HLS
+   at the pinned version) downloads the full file.
 
 A dead/unreachable sidecar degrades to tokenless resolves exactly
 as before the sidecar existed. It never blocks startup or a
@@ -64,13 +67,19 @@ paths failing while tokenless also fails, visitorData (minting
 bound to the same visitorData the player call sends) is a
 candidate change — to be made from that evidence, not assumed.
 
-## Acceptance: unverified in code
+## Acceptance: verified on the VPS (step 9 E2E, 2026-12-09)
 
-Whether YouTube accepts a **web-minted** token on **ANDROID_VR**
-and on **mweb** cannot be proven from code; yt-dlp's own
-WEBPO client list does not include ANDROID_VR. `po.status`
-therefore reports `acceptance: "unverified_in_code"` until a real
-host run says otherwise.
+`scripts/verify-po-token.sh` in the compose stack: mint OK
+(124 chars), ANDROID_VR + poToken resolved and fetched 64 KiB
+(HTTP 206), yt-dlp android_vr + `android_vr.player+token`
+resolved format 251 and fetched 64 KiB (206). Baselines:
+native ANDROID_VR tokenless also worked on this IP (that leg's
+acceptance is consistent, not isolated); yt-dlp android_vr
+tokenless had NO 251/140 audio URL, so on the yt-dlp leg the
+token is what makes the format appear. `download.youtube`
+then produced a real 7,045,581-byte mp3 through the daemon.
+`po.status` reports `acceptance: "verified_vps_2026-12-09"`;
+re-run the script after any pin bump before trusting it again.
 
 Verify on the VPS (real resolves + real stream bytes, token
 never printed, tokenless baselines included so the summary can
@@ -101,7 +110,7 @@ no payload, no chat_id — a global engine fact. Response fields:
 `last_mint_video_id`, `mint_successes`, `mint_failures`,
 `last_mint_error(_at)`, `last_403_at` / `last_403_age_sec` /
 `last_403_video_id` / `last_403_path` (`android_vr` |
-`mweb_daemon`) / `last_403_kind` (`http_403` | `login_required`),
+`ytdlp_daemon`) / `last_403_kind` (`http_403` | `login_required`),
 `forbidden_count`, `acceptance`, `visitor_data`. Ages are
 seconds; `-1` (and omitted timestamps) mean "not yet this
 process". A dead sidecar is a normal answer

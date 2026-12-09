@@ -16,7 +16,7 @@
 // Where the token rides: the Go InnerTube player payload
 // (resolver.fetchVideo, serviceIntegrityDimensions.poToken — the
 // same field yt-dlp sets in _video.py _extract_player_response)
-// and the yt-dlp daemon RPC (params.po_token, "mweb.player+<token>",
+// and the yt-dlp daemon RPC (params.po_token, "android_vr.player+<token>",
 // the --po-token CLI format).
 //
 // visitorData: none is sent on either path (no code evidence it
@@ -102,7 +102,7 @@ type Client struct {
 
 	lastForbiddenAt      time.Time
 	lastForbiddenVideoID string
-	lastForbiddenPath    string // "android_vr" | "mweb_daemon"
+	lastForbiddenPath    string // "android_vr" | "ytdlp_daemon"
 	lastForbiddenKind    string // "http_403" | "login_required"
 	forbiddenCount       int64
 }
@@ -148,10 +148,10 @@ func (c *Client) Refresh(ctx context.Context, videoID string) (string, error) {
 }
 
 // FormatPlayer renders a minted token the way yt-dlp expects an
-// mweb player-context token: "mweb.player+<token>" (the --po-token CLI
+// android_vr player-context token: "android_vr.player+<token>" (the --po-token CLI
 // format; see yt_dlp_worker.py).
 func FormatPlayer(token string) string {
-	return "mweb.player+" + token
+	return "android_vr.player+" + token
 }
 
 func (c *Client) token(ctx context.Context, videoID string, bypassCache bool) (string, error) {
@@ -274,17 +274,19 @@ type Status struct {
 	LastForbiddenVia string     `json:"last_403_path,omitempty"`
 	LastForbiddenWhy string     `json:"last_403_kind,omitempty"`
 	ForbiddenCount   int64      `json:"forbidden_count"`
-	// Acceptance is honest about what code alone cannot prove:
-	// whether YouTube accepts the web-minted token on ANDROID_VR
-	// and on mweb is verified only by scripts/verify-po-token.sh
-	// on a real host (docs/PO-TOKEN.md).
+	// Acceptance: step 9 E2E (2026-12-09, VPS) proved the web-minted
+	// token accepted on ANDROID_VR (native player + yt-dlp
+	// android_vr.player+ leg, real bytes; tokenless yt-dlp
+	// android_vr 403'd). The old mweb leg returned storyboard-only
+	// formats token or not and was removed. Re-verify with
+	// scripts/verify-po-token.sh after any pin bump.
 	Acceptance  string `json:"acceptance"`
 	VisitorData string `json:"visitor_data"`
 }
 
 // RecordForbidden notes one 403 / LOGIN_REQUIRED seen on a
 // token-carrying player path, for po.status. path is
-// "android_vr" or "mweb_daemon"; kind is "http_403" or
+// "android_vr" or "ytdlp_daemon"; kind is "http_403" or
 // "login_required". Callers classify; no raw error text (and
 // never a token) is stored.
 func (c *Client) RecordForbidden(videoID, path, kind string) {
@@ -330,7 +332,7 @@ func (c *Client) Status(ctx context.Context) Status {
 		OldestTokenAge:   -1,
 		LastMintAge:      -1,
 		LastForbiddenAge: -1,
-		Acceptance:       "unverified_in_code",
+		Acceptance:       "verified_vps_2026-12-09",
 		VisitorData:      "not_sent",
 	}
 	c.mu.Lock()

@@ -146,7 +146,24 @@ class CompassStore:
                 if not exposure:
                     raise ValueError("feedback requires an actual recommendation exposure")
                 if exposure["feedback_event_id"] is not None:
-                    return False
+                    # A click (room queue_add / tap-to-play) binds to
+                    # the exposure but must not burn the +/- slot:
+                    # step 9 E2E showed queue_add consuming it, so
+                    # the later plus-token feedback answered
+                    # accepted:false. Only a prior +/- verdict
+                    # closes the exposure. (Rows written before
+                    # this fix have click ids in feedback_event_id;
+                    # those still allow the verdict.)
+                    prior = db.execute(
+                        "SELECT event_type FROM events WHERE event_id=?",
+                        (exposure["feedback_event_id"],),
+                    ).fetchone()
+                    if prior and prior["event_type"] in {
+                        "positive", "like", "dislike", "negative",
+                    }:
+                        return False
+                    if event_type == "click":
+                        return False
             try:
                 db.execute(
                     "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
@@ -154,7 +171,7 @@ class CompassStore:
                 )
             except sqlite3.IntegrityError:
                 return False
-            if exposure:
+            if exposure and event_type != "click":
                 db.execute(
                     "UPDATE exposures SET feedback_event_id=? WHERE exposure_id=?",
                     (event_id, exposure["exposure_id"]),

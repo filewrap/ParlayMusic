@@ -4,7 +4,9 @@
 #
 #   1. ANDROID_VR InnerTube player with
 #      serviceIntegrityDimensions.poToken (resolver.fetchVideo)
-#   2. yt-dlp mweb player with "mweb.player+<token>"
+#   2. yt-dlp android_vr player with "android_vr.player+<token>"
+#      (the mweb leg was removed step 9 E2E: mweb returns
+#      storyboard-only formats on the VPS, token or not)
 #      (scripts/yt_dlp_worker.py via pot.FormatPlayer)
 #
 # Each path is run WITH the minted token and tokenless (baseline),
@@ -147,13 +149,18 @@ for label, with_token in (("ANDROID_VR + poToken", True),
         ok, detail = False, str(e)
     record(label, ok, detail)
 
-# 3. yt-dlp mweb, with mweb.player+ token and tokenless.
-def mweb(with_token):
+# 3. yt-dlp android_vr, with android_vr.player+ token and tokenless.
+def ytdlp_android_vr(with_token):
     import yt_dlp
-    args = {"player_client": ["mweb"]}
+    args = {"player_client": ["android_vr"]}
     if with_token:
-        args["po_token"] = ["mweb.player+" + token]
+        args["po_token"] = ["android_vr.player+" + token]
+    # format must match the production daemon (yt_dlp_worker.py):
+    # yt-dlp's default bestvideo+bestaudio selector can fail with
+    # "Requested format is not available" on adaptive-only format
+    # lists — that failure says nothing about PO-token acceptance.
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+            "format": "251/bestaudio/best",
             "socket_timeout": 30, "extractor_args": {"youtube": args}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(
@@ -169,17 +176,17 @@ def mweb(with_token):
     return code in (200, 206) and n > 0, \
         f"yt-dlp {yt_dlp.version.__version__}, stream fetch HTTP {code}, {n} bytes"
 
-for label, with_token in (("mweb + mweb.player+token", True),
-                          ("mweb tokenless (baseline)", False)):
+for label, with_token in (("yt-dlp android_vr + android_vr.player+token", True),
+                          ("yt-dlp android_vr tokenless (baseline)", False)):
     try:
-        ok, detail = mweb(with_token)
+        ok, detail = ytdlp_android_vr(with_token)
     except Exception as e:
         ok, detail = False, f"{type(e).__name__}: {str(e)[:200]}"
     record(label, ok, detail)
 
 # Summary — honest about what was and was not isolated.
-tok_ok = results.get("ANDROID_VR + poToken") and results.get("mweb + mweb.player+token")
-base_ok = results.get("ANDROID_VR tokenless (baseline)") or results.get("mweb tokenless (baseline)")
+tok_ok = results.get("ANDROID_VR + poToken") and results.get("yt-dlp android_vr + android_vr.player+token")
+base_ok = results.get("ANDROID_VR tokenless (baseline)") or results.get("yt-dlp android_vr tokenless (baseline)")
 print()
 if tok_ok and not base_ok:
     print("SUMMARY: PASS — both token paths resolve + fetch bytes, tokenless does not. "

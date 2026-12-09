@@ -38,9 +38,14 @@ ARG NO_PROXY
 # the bare-metal VPS build died on these one at a time; the image
 # installs the same set scripts/fetch-deps.sh checks for).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake make curl ca-certificates patch python3 libasound2-dev libpulse-dev \
+    make curl ca-certificates patch python3 python3-pip libasound2-dev libpulse-dev \
     libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev \
     && rm -rf /var/lib/apt/lists/*
+# ntgcalls 3.0.5 requires CMake >= 3.27; bookworm ships 3.25, so the
+# fresh-clone build died at configure (step 9 E2E). Pin a pip CMake
+# in this stage only — the runtime image stays bookworm/glibc-matched.
+RUN pip install --no-cache-dir --break-system-packages 'cmake==3.31.6' \
+    && cmake --version | head -1
 WORKDIR /src
 COPY scripts/fetch-deps.sh scripts/rebuild-ntgcalls.sh ./scripts/
 COPY patches/ntgcalls-opus-encoder ./patches/ntgcalls-opus-encoder
@@ -83,6 +88,11 @@ ARG HTTPS_PROXY
 ARG no_proxy
 ARG NO_PROXY
 WORKDIR /src
+# internal/voice cgo links -lz (ntgcalls); golang:bookworm has no
+# zlib headers, so the fresh-clone link died "cannot find -lz"
+# (step 9 E2E). Runtime stage carries zlib1g explicitly too.
+RUN apt-get update && apt-get install -y --no-install-recommends zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY services/backend-go/go.mod services/backend-go/go.sum ./services/backend-go/
 RUN cd services/backend-go && go mod download
 COPY services/backend-go ./services/backend-go
@@ -103,7 +113,7 @@ ARG HTTPS_PROXY
 ARG no_proxy
 ARG NO_PROXY
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-venv ffmpeg libopus0 ca-certificates \
+    python3 python3-venv ffmpeg libopus0 zlib1g ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/parlay-backend /usr/local/bin/parlay-backend

@@ -12,7 +12,7 @@
 // {"id": n, "error": {"code": ..., "message": ...}}. Methods: ping,
 // version, extract (yt-dlp -J metadata), download (bestaudio,
 // extracted to mp3). extract/download accept an optional
-// params.po_token ("mweb.player+<token>") minted by the bgutil POT
+// params.po_token ("android_vr.player+<token>") minted by the bgutil POT
 // sidecar (internal/pot); absent means a tokenless call, as before.
 //
 // The daemon is started lazily on first use, never at construction,
@@ -318,7 +318,7 @@ func (c *YtDlpClient) Extract(ctx context.Context, url string) (map[string]any, 
 }
 
 // ExtractWithPoToken is Extract with an optional yt-dlp PO token
-// (params.po_token, "mweb.player+<token>" — the --po-token CLI
+// (params.po_token, "android_vr.player+<token>" — the --po-token CLI
 // format). Empty poToken means a plain tokenless extract.
 func (c *YtDlpClient) ExtractWithPoToken(ctx context.Context, url, poToken string) (map[string]any, error) {
 	params := map[string]any{"url": url}
@@ -343,7 +343,7 @@ func (c *YtDlpClient) Download(ctx context.Context, url, dir string) (string, er
 }
 
 // DownloadWithPoToken is Download with an optional yt-dlp PO token
-// ("mweb.player+<token>"). Empty poToken means a plain tokenless
+// ("android_vr.player+<token>"). Empty poToken means a plain tokenless
 // download.
 func (c *YtDlpClient) DownloadWithPoToken(ctx context.Context, url, dir, poToken string) (string, error) {
 	params := map[string]any{"url": url, "dir": dir}

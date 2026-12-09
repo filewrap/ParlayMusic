@@ -8,7 +8,7 @@
 //     call as serviceIntegrityDimensions.poToken; when the sidecar
 //     is down the call proceeds tokenless, exactly as before.
 //     ANDROID is the player fallback (0.81 s).
-//  2. Warm yt-dlp daemon using its explicit PO-token-aware mweb
+//  2. Warm yt-dlp daemon using its explicit PO-token-aware android_vr
 //     configuration. The daemon tries cookieless first and only uses
 //     the configured cookie file for an authentication-gated retry.
 //
@@ -84,7 +84,7 @@ type YouTubeResolver struct {
 	// pot mints web PO tokens from the bgutil sidecar (internal/pot).
 	// The token rides on every player call as
 	// serviceIntegrityDimensions.poToken and on the yt-dlp daemon
-	// fallback as params.po_token ("mweb.player+<token>"). A dead
+	// fallback as params.po_token ("android_vr.player+<token>"). A dead
 	// sidecar degrades to the old tokenless behavior — Token just
 	// returns "" — so this field is never nil-checked at use sites.
 	pot *pot.Client
@@ -487,8 +487,8 @@ func (y *YouTubeResolver) fetchPlaylist(ctx context.Context, playlistID string, 
 // resolveViaDaemon is the warm yt-dlp fallback: one JSON-RPC extract
 // over the persistent daemon (no fork). Used only when the native
 // player call cannot produce a playable track. The video's PO token
-// rides along as params.po_token ("mweb.player+<token>") so the
-// daemon's mweb client can present it on its own player request; a
+// rides along as params.po_token ("android_vr.player+<token>") so the
+// daemon's android_vr client can present it on its own player request; a
 // missing sidecar just means a tokenless extract, as before.
 func (y *YouTubeResolver) resolveViaDaemon(ctx context.Context, videoID string) (Track, error) {
 	token, _ := y.pot.Token(ctx, videoID)
@@ -499,7 +499,7 @@ func (y *YouTubeResolver) resolveViaDaemon(ctx context.Context, videoID string) 
 	info, err := y.ytdlp.ExtractWithPoToken(ctx, "https://www.youtube.com/watch?v="+videoID, poToken)
 	if err != nil {
 		if poToken != "" && isPoTokenFailure(err) {
-			y.pot.RecordForbidden(videoID, "mweb_daemon", poFailureKind(err))
+			y.pot.RecordForbidden(videoID, "ytdlp_daemon", poFailureKind(err))
 		}
 		return Track{}, err
 	}

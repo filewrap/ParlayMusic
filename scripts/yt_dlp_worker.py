@@ -31,11 +31,11 @@ Methods:
               {"file_path": ...}
 
 po_token (optional, both methods) is a yt-dlp PO token in --po-token
-form, "mweb.player+<token>", minted by the bgutil POT sidecar and
+form, "android_vr.player+<token>", minted by the bgutil POT sidecar and
 handed over by the Go backend (internal/pot). It is passed to
 yt-dlp as the Python-API equivalent of
---extractor-args "youtube:po_token=mweb.player+<token>":
-{"extractor_args": {"youtube": {"po_token": ["mweb.player+<token>"]}}}
+--extractor-args "youtube:po_token=android_vr.player+<token>":
+{"extractor_args": {"youtube": {"po_token": ["android_vr.player+<token>"]}}}
 — the shape YoutubeIE._get_config_po_token reads via
 _configuration_arg('po_token', ..., ie_key=YoutubeIE) in
 yt_dlp/extractor/youtube/_video.py. The token is attached ONLY to
@@ -100,10 +100,16 @@ def _base_opts():
         "socket_timeout": 30,
         "retries": 3,
         "remote_components": ["ejs:github"],
-        # The VPS rejects the native Android clients. Keep playback on
-        # the explicit PO-token-compatible mweb client instead of
-        # silently returning a URL from another client.
-        "extractor_args": {"youtube": {"player_client": ["mweb"]}},
+        # No forced player_client (step 9 E2E, 2026-12-09, VPS):
+        # forcing mweb returned storyboard-only formats token or
+        # not ("Requested format is not available"); forcing
+        # android_vr extracts format 251 with the token but its
+        # stream URL 403s past ~1 MiB on download. yt-dlp's
+        # default cookieless client set (visionos HLS at the
+        # pinned version) downloads the full file. Extract with a
+        # token still pins android_vr (see _ydl_for_po_token) so
+        # the android_vr.player+ token is actually presented.
+        "extractor_args": {"youtube": {}},
     }
 
 
@@ -113,15 +119,17 @@ def _ydl_for_po_token(po_token):
     Built per call, not warm: the warm instance is shared and its
     opts are fixed at construction, while a token is bound to one
     video id. The token is the --po-token CLI value
-    ("mweb.player+<token>"); YoutubeIE._get_config_po_token reads it
+    ("android_vr.player+<token>"); YoutubeIE._get_config_po_token reads it
     from extractor_args.youtube.po_token (a list) and presents it on
-    the mweb client's player request (player_client is forced to
-    ["mweb"] in _base_opts, matching the mweb.player+ prefix). The token VALUE is never
-    logged.
+    the android_vr client's player request (player_client pinned
+    to ["android_vr"] here, matching the token prefix; downloads
+    deliberately do NOT pin a client — see _base_opts). The token
+    VALUE is never logged.
     """
     opts = _base_opts()
+    opts["extractor_args"]["youtube"]["player_client"] = ["android_vr"]
     opts["extractor_args"]["youtube"]["po_token"] = [po_token]
-    sys.stderr.write("yt-dlp: extract with po_token (client mweb, context player)\n")
+    sys.stderr.write("yt-dlp: extract with po_token (client android_vr, context player)\n")
     sys.stderr.flush()
     return yt_dlp.YoutubeDL(opts)
 
@@ -183,7 +191,7 @@ def _ydl_cookies():
         opts["cookiefile"] = cf
         # Resolve audio-only media. The default yt-dlp selection can
         # return an audio+video aggregate whose URL is not a valid input
-        # for the audio DSP, or fail format selection after the mweb
+        # for the audio DSP, or fail format selection after the
         # client has exposed only adaptive formats.
         opts["format"] = "251/bestaudio/best"
         _YDL_COOKIES = yt_dlp.YoutubeDL(opts)
@@ -250,7 +258,7 @@ def _download(params):
     # docstring); the cookie retry below drops it again.
     if po_token:
         opts["extractor_args"]["youtube"]["po_token"] = [po_token]
-        sys.stderr.write("yt-dlp: download with po_token (client mweb, context player)\n")
+        sys.stderr.write("yt-dlp: download with po_token (default clients, android_vr.player+ token)\n")
         sys.stderr.flush()
     # Cookieless first (see module docstring); retry with cookies
     # only on an age/login gate.
