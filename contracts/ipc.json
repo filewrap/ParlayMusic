@@ -12,7 +12,9 @@
         "recognized": "boolean",
         "track": "Track (when recognized)",
         "name": "string",
-        "artists": ["string"],
+        "artists": [
+          "string"
+        ],
         "album": "string",
         "source": "string (spotify|deezer|audd)"
       },
@@ -28,7 +30,9 @@
       },
       "response": {
         "cleared": "boolean",
-        "names": ["string"]
+        "names": [
+          "string"
+        ]
       },
       "service": "backend-go:library",
       "ported": "Phase 3 Wave 2 (OD-3)"
@@ -93,7 +97,9 @@
       "response": {
         "cancelled": "boolean (true when at least one run was live)",
         "chat_id": "ChatId",
-        "run_ids": ["string (backend ids of the cancelled runs)"]
+        "run_ids": [
+          "string (backend ids of the cancelled runs)"
+        ]
       },
       "service": "backend-go:download"
     },
@@ -369,7 +375,9 @@
         "requested_by": "UserId"
       },
       "response": {
-        "tracks": ["Track"],
+        "tracks": [
+          "Track"
+        ],
         "source_track": "Track"
       },
       "service": "backend-go:download",
@@ -1054,6 +1062,162 @@
         "now_playing": "NowPlaying"
       },
       "service": "backend-go:handlers"
+    },
+    "ml.recommend": {
+      "from": "Parlay-ML NeuroSync (unification step 6)",
+      "method": "UDS ml.recommend",
+      "request": {
+        "user_id": "integer",
+        "chat_id": "ChatId?",
+        "mood": "string?",
+        "top_k": "integer?",
+        "exclude_ids": "string[]? canonical <source>:<id>"
+      },
+      "response": {
+        "session_id": "string",
+        "items": "[{token,rank,final_score,why_text,drivers,track:Track}] seed/non-playable dropped by backend"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.feedback": {
+      "from": "Parlay-ML + Compass shared feedback stream",
+      "method": "UDS ml.feedback",
+      "request": {
+        "user_id": "integer",
+        "chat_id": "ChatId?",
+        "token": "string? rec token",
+        "track_id": "string? canonical",
+        "signal": "1|-1",
+        "session_id": "string?",
+        "event_id": "string dedup",
+        "source": "ml|compass|core?"
+      },
+      "response": {
+        "status": "recorded|duplicate|queued",
+        "feedback_event": "object"
+      },
+      "service": "backend-go:ml -> ml-python (outbox when ML down)"
+    },
+    "ml.prefs": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.prefs",
+      "request": {
+        "user_id": "integer",
+        "action": "get|never|anchor|adventurous|push_opt_in|digest_opt_in",
+        "track_id": "string? canonical",
+        "token": "string?",
+        "level": "integer 0..10?",
+        "enabled": "boolean?",
+        "chat_id": "ChatId?"
+      },
+      "response": {
+        "user_id": "integer",
+        "blacklist": "string[]",
+        "anchor": "string",
+        "adventurous": "integer",
+        "push_opt_in": "boolean",
+        "digest_opt_in": "boolean"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.why": {
+      "from": "Parlay-ML why_in_words",
+      "method": "UDS ml.why",
+      "request": {
+        "user_id": "integer",
+        "token": "string?",
+        "track_id": "string?"
+      },
+      "response": {
+        "track_id": "string",
+        "why_text": "string",
+        "drivers": "object"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.dossier": {
+      "from": "Parlay-ML Gate",
+      "method": "UDS ml.dossier",
+      "request": {
+        "user_id": "integer",
+        "token": "string?",
+        "track_id": "string?"
+      },
+      "response": {
+        "dossier": "object"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.feel_like": {
+      "from": "Parlay-ML Gate",
+      "method": "UDS ml.feel_like",
+      "request": {
+        "user_id": "integer",
+        "query": "string"
+      },
+      "response": {
+        "items": "[{token,track:Track,why_text}]"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.listen_to": {
+      "from": "Parlay-ML Gate ears",
+      "method": "UDS ml.listen_to",
+      "request": {
+        "user_id": "integer",
+        "query": "string",
+        "chat_id": "ChatId?"
+      },
+      "response": {
+        "status": "accepted (MlListenDone event follows)"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.status": {
+      "from": "Parlay-ML ops",
+      "method": "UDS ml.status",
+      "request": {},
+      "response": {
+        "connected": "boolean",
+        "outbox_depth": "integer",
+        "ml": "object?"
+      },
+      "service": "backend-go:ml"
+    },
+    "ml.digest": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.digest",
+      "request": {
+        "user_id": "integer"
+      },
+      "response": {
+        "text": "string"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.journal": {
+      "from": "Parlay-ML companion",
+      "method": "UDS ml.journal",
+      "request": {
+        "user_id": "integer"
+      },
+      "response": {
+        "days": "object[]"
+      },
+      "service": "backend-go:ml -> ml-python"
+    },
+    "ml.resolve": {
+      "from": "rec token store (64-byte callback data)",
+      "method": "UDS ml.resolve",
+      "request": {
+        "token": "string"
+      },
+      "response": {
+        "track": "Track",
+        "session_id": "string",
+        "why_text": "string"
+      },
+      "service": "backend-go:ml"
     }
   },
   "description": "Single contract for all Parlay actions. UDS + JSON: the core calls each action by name over one persistent Unix domain socket (data/parlay-backend.sock); there are no HTTP routes and no per-service endpoints. Error envelope everywhere: {ok:false, error:{code, message}}. Success: {ok:true, data:{...}}.",
@@ -1063,7 +1227,8 @@
     "v0.3.0 (Phase 9): IPC-1 vc.now_playing UI fields, IPC-2 vc.progress, IPC-3 search Track fields, IPC-4 download.progress, IPC-5 lyrics fields, IPC-6 chat.settings, IPC-7 spotify.details/analyze. download.spotify_playlist gains file_paths (files mode). radio.status response corrected to the radio-js shape.",
     "v0.3.1 (Phase 9 gaps): search.inline request gains optional chat_id (np/s/l modes only — the core passes the chat the inline user is playing in; without it those modes return empty results); netease.lyrics response gains lrc_path (the .lrc file the service wrote under the download dir, empty string when the write fails); every download.* POST response gains run_id (12-hex progress-run id — the core reads it from the response for the IPC-4 snapshot. Live polling DURING the transfer is still not possible: the downloaders POST blocks until the transfer completes, so the run_id is only known after the POST returns.)",
     "Phase 4 (2026-11-03, Worker C): retargeted to the unified backend — every action's service is backend-go:<package> (the 12-service HTTP mesh is gone); method is the UDS action name; protocol is UDS + JSON. Action set and request/response shapes unchanged (still 65 actions, 56 contract + 9 OD-3). chat.settings records the canonical values: play_mode everyone|admins (default everyone), autoplay_lang default \"\" (any language).",
-    "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in."
+    "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in.",
+    "Unification step 6: ml.* actions proxy backend-go -> ml-python (data/parlay-ml.sock, same envelope); backend is sole ML client/broker, interaction outbox in bbolt, RecReady/CompanionMessage/MlListenDone events re-emitted to core. Canonical track identity <source>:<id>."
   ],
   "title": "Parlay IPC contract",
   "transport": {

@@ -1,7 +1,8 @@
 # Parlay — docker-compose.yml
 #
-# The 2-process engine (FINAL-ARCHITECTURE.md): the Go unified
-# backend + the C++ core, talking over one persistent UDS socket in
+# The 3-process engine (unification step 6): the Go unified
+# backend + the C++ core + ml-python (NeuroSync/Gate), talking over
+# persistent UDS sockets in
 # the shared data volume. No inter-service HTTP, no Mongo/Redis,
 # no per-service ports.
 #
@@ -69,6 +70,7 @@ services:
       - .env
     environment:
       - PARLAY_DATA_DIR=/data
+      - PARLAY_ML_SOCKET=/data/parlay-ml.sock
       # slskd (opt-in): the backend talks to the slskd service when
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
@@ -87,6 +89,11 @@ services:
     # behaviour), never block backend startup.
     depends_on:
       bgutil:
+        condition: service_started
+      # service_started, not healthy: ML down degrades ml.* to
+      # engine_unavailable (outbox keeps recording), never blocks
+      # backend startup or playback.
+      ml-python:
         condition: service_started
     healthcheck:
       test: ["CMD", "test", "-S", "/data/parlay-backend.sock"]
@@ -140,6 +147,36 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  # ml-python (step 6): NeuroSync recommender + Gate. Third
+  # process, own UDS socket /data/parlay-ml.sock, backend-go is the
+  # sole client/broker. NO env_file: ML must never see BOT_TOKEN or
+  # any Telegram credential; pushes leave as RecReady /
+  # CompanionMessage events via backend -> core rich cards.
+  ml-python:
+    build:
+      context: .
+      dockerfile: services/ml-python/Dockerfile
+      args:
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
+    environment:
+      - PARLAY_DATA_DIR=/data
+      - PARLAY_ML_SOCKET=/data/parlay-ml.sock
+      - PARLAY_OWNER_ID=${PARLAY_OWNER_ID:-0}
+      - PARLAY_ML_DISCOVERY=${PARLAY_ML_DISCOVERY:-1}
+    volumes:
+      - parlay-data:/data
+    healthcheck:
+      test: ["CMD", "test", "-S", "/data/parlay-ml.sock"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
 
   # Soulseek daemon for the backend's Soulseek resolver.
   # Opt-in: only started with --profile full. No healthcheck: slskd

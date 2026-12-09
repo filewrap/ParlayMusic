@@ -320,6 +320,16 @@ func (c *Config) SocketPath() string {
 	return filepath.Join(c.Backend.DataDir, "parlay-backend.sock")
 }
 
+// MlSocketPath is the ml-python UDS socket (unification step 6):
+// PARLAY_ML_SOCKET env, else <data_dir>/parlay-ml.sock. The backend
+// is the sole client; core never connects here.
+func (c *Config) MlSocketPath() string {
+	if v := os.Getenv("PARLAY_ML_SOCKET"); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return filepath.Join(c.Backend.DataDir, "parlay-ml.sock")
+}
+
 // SocketPathSplitWarning reports the [backend] uds_path vs [ipc]
 // socket_path split hazard (Phase 4 §6 item 3, warned at startup
 // since Phase 6): the core never reads [backend] uds_path, so when

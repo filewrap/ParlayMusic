@@ -40,12 +40,15 @@ var (
 	bucketDownloads = []byte("downloads")
 	bucketDLPrefs   = []byte("dlprefs")
 	bucketLibrary   = []byte("library")
+	bucketMlOutbox  = []byte("ml_outbox")
+	bucketMlRecs    = []byte("ml_rec_items")
 )
 
 var topBuckets = [][]byte{
 	bucketRooms, bucketQueue, bucketVotes, bucketShares,
 	bucketSpotify, bucketSettings, bucketRadio,
 	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
+	bucketMlOutbox, bucketMlRecs,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

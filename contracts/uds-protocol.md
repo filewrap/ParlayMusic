@@ -415,6 +415,28 @@ empty room → `not_found`. The call is fire-and-forget from the
 core: a failure is a stderr line, never a card failure and never
 an owner error DM.
 
+### §4.4 ML companion actions (rows 71–81, unification step 6)
+
+`ml.recommend`, `ml.feedback`, `ml.prefs`, `ml.why`, `ml.dossier`,
+`ml.feel_like`, `ml.listen_to`, `ml.status`, `ml.digest`,
+`ml.journal`, `ml.resolve` — core → backend-go only. Backend is
+the sole client/broker of ml-python (`data/parlay-ml.sock`, same
+length-prefixed JSON envelope); core never connects to ML and ML
+holds no Telegram token. Playback interactions
+(TrackStarted/Advanced/Ended with completion inputs, end reason,
+requested_by, chat_id) and `catalog.upsert` ride a durable bbolt
+outbox in backend-go, drained at-least-once; ml-python dedups by
+`event_id`. Canonical track identity is `<source>:<id>`; seed rows
+(`owner_*`, `preview:*`, `synthetic:*`) are dropped by the backend
+before any rec item reaches core, and every surviving item carries
+a short `token` (backend rec-token store) for 64-byte callback
+data (`pl:ml:<verb>:<token>`). `ml.feedback` queues into the
+outbox when ML is down; other `ml.*` answer `engine_unavailable`.
+`ml.listen_to` answers `{status:"accepted"}` immediately; the
+result arrives as an `MlListenDone` event. Shared feedback event
+format (ML + Compass): `{event_id, user_id, chat_id, track_id,
+signal, session_id, source, ts}`.
+
 ## §5. Backend-initiated events
 
 The backend pushes these over the same socket whenever they happen
@@ -428,6 +450,9 @@ The backend pushes these over the same socket whenever they happen
 | `QueueEmpty` | `chat_id` | The queue drained (autoplay decision point). |
 | `DownloadReady` | `run_id`, `file_path`, `track`, `chat_id` | An async download finished (Phase 3+; `download.*` POSTs are synchronous until then). |
 | `VoiceError` | `chat_id`, `code`, `message` | Voice-call failure the core should surface (e.g. join failed, stream error). |
+| `RecReady` | `user_id`, `chat_id`, `session_id`, `mood`, `items:[{token,rank,why_text,track}]` | ml-python pushed recommendations (opted-in users); backend enriched tokens, core renders the ML PICK card. |
+| `CompanionMessage` | `user_id`, `chat_id`, `kind` (digest/heard/streak), `text` | ml-python companion push; core renders a rich card. |
+| `MlListenDone` | `user_id`, `chat_id`, `ok`, `caption`/`error` | Gate listen finished. |
 | `PlayProgress` | `chat_id`, `play_status_id`, `stage`, `title`, `artist`, `duration_str`, `source`, `has_thumbnail` | One vc.play's staged progress (`resolved` / `thumbnail` / `joining`), emitted mid-request so the core can edit that play's status message live. Only when the play body carried `play_status_id`; the core ignores it for a status it no longer tracks. |
 
 Event frames carry `chat_id` at top level as well as in `data`.

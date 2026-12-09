@@ -152,6 +152,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	}
 	h.applyMuteIfNeeded(chatID)
 	h.events.TrackStarted(chatID, track)
+	h.recordStarted(chatID, track, by, "play")
 	snap, _ = h.rooms.Snapshot(chatID)
 	h.maybePrefetch(chatID, snap)
 	return map[string]any{
@@ -254,6 +255,10 @@ func (h *Handlers) vcStop(ctx context.Context, req uds.Request) (any, error) {
 	}
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
+	if snap, ok := h.rooms.Snapshot(chatID); ok && snap.Track != nil && h.ml != nil {
+		by := int64(0)
+		h.ml.RecordEnded(chatID, *snap.Track, by, snap.PositionSec, "stop")
+	}
 	if _, err := h.rooms.Stop(chatID); err != nil {
 		return nil, mapRoomErr(err)
 	}
@@ -549,7 +554,11 @@ func (h *Handlers) vcAutoplaySkip(ctx context.Context, req uds.Request) (any, er
 		return nil, errEngineUnavailable("voice bind failed: %v", berr)
 	}
 	h.applyMuteIfNeeded(chatID)
+	if h.ml != nil {
+		h.ml.RecordEnded(chatID, last, 0, snap.PositionSec, "autoplay_pick")
+	}
 	h.events.TrackStarted(chatID, pick)
+	h.recordStarted(chatID, pick, 0, "autoplay_pick")
 	snap, _ = h.rooms.Snapshot(chatID)
 	h.maybePrefetch(chatID, snap)
 	return nowPlayingResp(snap), nil
@@ -1128,6 +1137,7 @@ func (h *Handlers) vcRadioStart(ctx context.Context, chatID int64, stationRef st
 		h.applyMuteIfNeeded(chatID)
 	}
 	h.events.TrackStarted(chatID, track)
+	h.recordStarted(chatID, track, 0, "radio")
 	snap, _ = h.rooms.Snapshot(chatID)
 	return map[string]any{"now_playing": snap, "vc_handoff": handoff}, nil
 }
@@ -1272,6 +1282,7 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 	// DSP decodes it in Phase 5. TrackStarted still fires — the
 	// room started the track.
 	h.events.TrackStarted(chatID, track)
+	h.recordStarted(chatID, track, by, "file")
 	snap, _ = h.rooms.Snapshot(chatID)
 	return map[string]any{
 		"now_playing": snap, "queued": false,

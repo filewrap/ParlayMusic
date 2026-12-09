@@ -48,6 +48,7 @@ import (
 	"parlay/backend-go/internal/httpapi"
 	"parlay/backend-go/internal/library"
 	"parlay/backend-go/internal/lyrics"
+	"parlay/backend-go/internal/ml"
 	"parlay/backend-go/internal/netease"
 	"parlay/backend-go/internal/quality"
 	"parlay/backend-go/internal/radio"
@@ -209,6 +210,10 @@ func run() error {
 	}
 
 	deps := app.New(st, cfg, reg, voiceMgr, server, rooms, lyr)
+	// ml-python broker (step 6): sole ML client; outbox flusher
+	// runs for the process lifetime. ML down never blocks startup.
+	deps.ML = ml.New(cfg.MlSocketPath(), st, server)
+	deps.ML.Start(context.Background())
 
 	registerAll(server, deps)
 
@@ -272,4 +277,7 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	radio.Register(server, deps)
 	netease.Register(server, deps)
 	quality.Register(server, deps)
+	if deps.ML != nil {
+		ml.Register(server, deps.ML)
+	}
 }
