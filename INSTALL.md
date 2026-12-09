@@ -20,13 +20,13 @@ covers the **repo-checkout install** on a plain Linux VPS.
 | RAM | 2 GB minimum (core + backend + yt-dlp daemon + slskd) |
 | Disk | ~500 MB for the install, plus room for downloads under `data/` |
 | Network | Outbound HTTPS (Telegram, YouTube/Spotify/NetEase, slskd upstream); **open UDP + direct TCP to Telegram DCs** if you want live voice chat (see Troubleshooting) |
-| Tools | `curl`, `tar`, `python3` (+ `venv`/`pip`), `ffmpeg`, `go` 1.23+, `cmake`, `g++` (C++20) |
+| Tools | `curl`, `tar`, `python3` (+ `venv`/`pip`), `ffmpeg`, `go` 1.23+, `cmake`, `g++` (C++20), `gperf`, OpenSSL + zlib headers (TDLib build), ALSA + PulseAudio headers (ntgcalls build), Rust/`cargo` (parlay-dsp) |
 | Accounts | A Telegram bot token from [@BotFather](https://t.me/BotFather), Telegram `API_ID`/`API_HASH` from [my.telegram.org](https://my.telegram.org) (needed for the TDLib voice backend), a Soulseek account if you want Soulseek downloads |
 
 Install the tools on Debian/Ubuntu:
 
 ```bash
-sudo apt update && sudo apt install -y curl tar python3 python3-venv python3-pip ffmpeg libopus0 cmake g++
+sudo apt update && sudo apt install -y curl tar python3 python3-venv python3-pip ffmpeg libopus0 cmake g++ gperf libssl-dev zlib1g-dev libasound2-dev libpulse-dev patch
 # libopus0 is explicit (Phase 5): libparlay_dsp.so links libopus.so.0
 # directly; ffmpeg normally pulls it in, but a static ffmpeg would not.
 # go 1.23+ (https://go.dev/dl/ — no distro package is new enough on 22.04):
@@ -46,10 +46,30 @@ cp parlay.toml.example parlay.toml   # optional: defaults apply without it
 python3 -m venv scripts/yt-dlp-venv
 scripts/yt-dlp-venv/bin/pip install -U yt-dlp
 
+# Native dependencies (REQUIRED on a fresh clone): TDLib 1.8.69 and
+# patched ntgcalls 3.0.5 are not in git (phase4/ and refs/ are
+# gitignored). This downloads both pinned sources, verifies their
+# SHA-256 checksums, applies the ntgcalls Opus patch, and builds
+# phase4/tdlib-src/build/libtdjson.so.1.8.69 +
+# refs/ntgcalls/shared-output/lib/libntgcalls.so. First run takes
+# several minutes; re-runs are no-ops while the pins match.
+# (Behind a proxy: prefix with http_proxy=... https_proxy=...)
+./scripts/fetch-deps.sh
+python3 scripts/check-td-schema.py   # rich emitter vs vendored 1.8.69 schema
+
+# Rust DSP engine (the backend links it with -tags parlaydsp)
+(cd services/parlay-dsp && cargo build --release --locked)
+
 # build both processes
-cd services/backend-go && go build -o parlay-backend ./cmd/backend && cd ../..
+cd services/backend-go && CGO_ENABLED=1 go build -tags parlaydsp -o parlay-backend ./cmd/backend && cd ../..
 cd services/core-cpp && cmake -B build && cmake --build build && cd ../..
 ```
+
+Or skip the manual build entirely: `docker compose up --build`
+builds both images from a fresh clone — the Dockerfiles run
+`scripts/fetch-deps.sh` (TDLib/ntgcalls) and `cargo build`
+(parlay-dsp) inside the image builds, so no prebuilt `.so` needs to
+exist in the checkout. Credentials still come from `.env`.
 
 Then start, backend first (it creates the UDS socket the core
 connects to), core second:

@@ -1,0 +1,17 @@
+# Build context is the repo root for both Dockerfiles. Native deps
+# (TDLib/ntgcalls/DSP) are fetched+built inside the images by
+# scripts/fetch-deps.sh / cargo, so local build trees must never
+# leak into the context — a stale local .so would silently shadow
+# the pinned build.
+.git
+.env
+.deps-cache/
+data/
+refs/
+phase4/
+**/target/
+**/build/
+**/node_modules/
+**/.venv/
+scripts/yt-dlp-venv/
+*.log
