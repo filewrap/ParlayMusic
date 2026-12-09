@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/app"
+	"parlay/backend-go/internal/compass"
 	"parlay/backend-go/internal/config"
 	"parlay/backend-go/internal/download"
 	"parlay/backend-go/internal/dsp"
@@ -272,4 +273,6 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	radio.Register(server, deps)
 	netease.Register(server, deps)
 	quality.Register(server, deps)
+	// Step 5: Compass broker + membership/activity intake.
+	compass.Register(server, deps.Store, deps.Config.Backend.DataDir)
 }

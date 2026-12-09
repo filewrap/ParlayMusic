@@ -56,6 +56,13 @@ var allContractActions = []string{
 	// Rows 67–70 (play-next, per-chat download cancel, card
 	// report, PO-token health).
 	"vc.play_next", "download.cancel_chat", "vc.card", "po.status",
+	// Step 5: Compass broker + membership/activity (16 actions).
+	"compass.prefs", "compass.status", "compass.suggestions",
+	"compass.feedback", "compass.reset", "compass.delete",
+	"compass.consent", "compass.event", "compass.delivery_result",
+	"membership.event", "membership.list",
+	"activity.update", "activity.get", "activity.list",
+	"activity.transport", "activity.reset",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -67,8 +74,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 70 {
-		t.Fatalf("allContractActions has %d entries, want 70 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 86 {
+		t.Fatalf("allContractActions has %d entries, want 86 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -105,10 +112,10 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 
 	registerAll(server, deps)
 
-	// Exactly 70 contract actions + the protocol-level ping.
+	// Exactly 86 contract actions + the protocol-level ping.
 	actions := server.Actions()
-	if len(actions) != 71 {
-		t.Fatalf("registered %d actions, want 71 (70 contract + ping): %v", len(actions), actions)
+	if len(actions) != 87 {
+		t.Fatalf("registered %d actions, want 87 (86 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {

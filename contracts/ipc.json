@@ -12,7 +12,9 @@
         "recognized": "boolean",
         "track": "Track (when recognized)",
         "name": "string",
-        "artists": ["string"],
+        "artists": [
+          "string"
+        ],
         "album": "string",
         "source": "string (spotify|deezer|audd)"
       },
@@ -28,7 +30,9 @@
       },
       "response": {
         "cleared": "boolean",
-        "names": ["string"]
+        "names": [
+          "string"
+        ]
       },
       "service": "backend-go:library",
       "ported": "Phase 3 Wave 2 (OD-3)"
@@ -93,7 +97,9 @@
       "response": {
         "cancelled": "boolean (true when at least one run was live)",
         "chat_id": "ChatId",
-        "run_ids": ["string (backend ids of the cancelled runs)"]
+        "run_ids": [
+          "string (backend ids of the cancelled runs)"
+        ]
       },
       "service": "backend-go:download"
     },
@@ -369,7 +375,9 @@
         "requested_by": "UserId"
       },
       "response": {
-        "tracks": ["Track"],
+        "tracks": [
+          "Track"
+        ],
         "source_track": "Track"
       },
       "service": "backend-go:download",
@@ -1054,6 +1062,253 @@
         "now_playing": "NowPlaying"
       },
       "service": "backend-go:handlers"
+    },
+    "compass.prefs": {
+      "from": "Parlay bot.py /compass on|off|count + rooms gateway preferences",
+      "method": "UDS compass.prefs",
+      "request": {
+        "user_id": "UserId",
+        "op": "on|off|count|set",
+        "count": "integer 1-10 (count/set)",
+        "enabled": "boolean (set)",
+        "quiet_start": "integer hour 0-23 (set, with quiet_end)",
+        "quiet_end": "integer hour 0-23 (set)",
+        "timezone": "IANA timezone (set, default UTC)",
+        "is_private": "boolean (on: must be true, DM only)"
+      },
+      "response": {
+        "preference": "{user_id, enabled, recommendation_count, quiet_start, quiet_end, timezone, dislikes_since_reset, paused}",
+        "op": "string (echo)"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.status": {
+      "from": "Parlay ml service status + bot consent",
+      "method": "UDS compass.status",
+      "request": {
+        "user_id": "UserId (optional)"
+      },
+      "response": {
+        "model_version": "string",
+        "preference": "object|null (when user_id given)",
+        "consent": "boolean (private-delivery consent)"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.suggestions": {
+      "from": "Parlay bot.py /compass suggestions + inline compass",
+      "method": "UDS compass.suggestions",
+      "request": {
+        "user_id": "UserId",
+        "limit": "integer 1-10 (default 10)"
+      },
+      "response": {
+        "items": [
+          "{id (canonical <source>:<id>), title, source_url, score, reason, model_version, plus_token, minus_token} — recommending exposes the items (exposure-bound feedback)"
+        ]
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.feedback": {
+      "from": "Parlay bot.py compass_feedback callbacks + gateway feedback",
+      "method": "UDS compass.feedback",
+      "request": {
+        "user_id": "UserId",
+        "token": "string (owner-bound callback token, tap form)",
+        "track_id": "string (gateway form)",
+        "positive": "boolean (gateway form)",
+        "event_id": "string (gateway form, idempotency)"
+      },
+      "response": {
+        "accepted": "boolean (false = already recorded for this exposure)"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.reset": {
+      "from": "Parlay bot.py /compass reset",
+      "method": "UDS compass.reset",
+      "request": {
+        "user_id": "UserId"
+      },
+      "response": {
+        "ok": "boolean"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.delete": {
+      "from": "Parlay bot.py /compass delete (also drops consent + callback tokens)",
+      "method": "UDS compass.delete",
+      "request": {
+        "user_id": "UserId"
+      },
+      "response": {
+        "ok": "boolean"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.consent": {
+      "from": "Parlay bot.py /start DM consent (bot_dm_consent)",
+      "method": "UDS compass.consent",
+      "request": {
+        "user_id": "UserId",
+        "eligible": "boolean"
+      },
+      "response": {
+        "ok": "boolean",
+        "eligible": "boolean"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.event": {
+      "from": "Parlay app play/room action events + gateway interactions; appended to shared feedback_outbox",
+      "method": "UDS compass.event",
+      "request": {
+        "user_id": "UserId",
+        "track_id": "string canonical <source>:<id>",
+        "event_type": "play|listen|like|positive|click|dislike|negative|skip",
+        "event_id": "string (idempotency)",
+        "context": "object (optional)",
+        "track": "{title, artist, source_url, tags, source} optional ingest"
+      },
+      "response": {
+        "accepted": "boolean"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "compass.delivery_result": {
+      "from": "Core verdict after DMing hourly CompassDelivery rich card",
+      "method": "UDS compass.delivery_result",
+      "request": {
+        "delivery_id": "string",
+        "user_id": "UserId",
+        "ok": "boolean",
+        "blocked": "boolean (true disables the user + clears consent)"
+      },
+      "response": {
+        "ok": "boolean",
+        "forwarded": "boolean (reached ml-python)"
+      },
+      "service": "backend-go:compass (broker to ml-python compass worker)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "membership.event": {
+      "from": "Parlay membership watcher (assistant/bot add-remove audit)",
+      "method": "UDS membership.event",
+      "request": {
+        "account_id": "UserId (assistant or bot)",
+        "action": "added|removed",
+        "chat_id": "ChatId",
+        "chat_title": "string",
+        "adder_id": "UserId (added only, 0/absent = unknown)",
+        "adder_name": "string",
+        "at": "integer unix seconds (optional)"
+      },
+      "response": {
+        "audit": "{seq, account_id, action, chat_id, chat_title, adder_id, adder_name, at}"
+      },
+      "service": "backend-go:compass (membership_audit bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "membership.list": {
+      "from": "Membership audit read (owner/sudo surface)",
+      "method": "UDS membership.list",
+      "request": {
+        "limit": "integer (default 20, max 100)"
+      },
+      "response": {
+        "audit": [
+          "newest first audit rows"
+        ]
+      },
+      "service": "backend-go:compass (membership_audit bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "activity.update": {
+      "from": "Parlay activity.py partial _save merge + one-shot unavailable notify",
+      "method": "UDS activity.update",
+      "request": {
+        "account_id": "UserId (assistant)",
+        "chat_id": "ChatId",
+        "call_id": "integer (optional)",
+        "access_hash": "integer (optional)",
+        "call_state": "active|inactive|unknown (optional)",
+        "membership": "joined|left|unknown (optional)",
+        "transport": "boolean (optional)",
+        "version": "integer (optional)",
+        "unavailable_reason": "string (optional, empty clears)"
+      },
+      "response": {
+        "activity": "stored row",
+        "status_text": "string (Parlay status_text)",
+        "notify_unavailable": "boolean (reason changed)"
+      },
+      "service": "backend-go:compass (vc_activity bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "activity.get": {
+      "from": "Parlay activity status_text for /status",
+      "method": "UDS activity.get",
+      "request": {
+        "account_id": "UserId",
+        "chat_id": "ChatId"
+      },
+      "response": {
+        "found": "boolean",
+        "activity": "row (when found)",
+        "status_text": "string"
+      },
+      "service": "backend-go:compass (vc_activity bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "activity.list": {
+      "from": "VC activity rows for an account (call->chat lookup)",
+      "method": "UDS activity.list",
+      "request": {
+        "account_id": "UserId"
+      },
+      "response": {
+        "activity": [
+          "rows"
+        ]
+      },
+      "service": "backend-go:compass (vc_activity bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "activity.transport": {
+      "from": "Parlay activity set_transport",
+      "method": "UDS activity.transport",
+      "request": {
+        "account_id": "UserId",
+        "chat_id": "ChatId",
+        "connected": "boolean"
+      },
+      "response": {
+        "activity": "stored row",
+        "status_text": "string",
+        "notify_unavailable": "boolean"
+      },
+      "service": "backend-go:compass (vc_activity bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
+    },
+    "activity.reset": {
+      "from": "Parlay ActivityTracker.start transport clear (core start)",
+      "method": "UDS activity.reset",
+      "request": {
+        "account_id": "UserId"
+      },
+      "response": {
+        "ok": "boolean"
+      },
+      "service": "backend-go:compass (vc_activity bbolt bucket)",
+      "ported": "Unification step 5 (Compass + membership/activity)"
     }
   },
   "description": "Single contract for all Parlay actions. UDS + JSON: the core calls each action by name over one persistent Unix domain socket (data/parlay-backend.sock); there are no HTTP routes and no per-service endpoints. Error envelope everywhere: {ok:false, error:{code, message}}. Success: {ok:true, data:{...}}.",
@@ -1063,7 +1318,8 @@
     "v0.3.0 (Phase 9): IPC-1 vc.now_playing UI fields, IPC-2 vc.progress, IPC-3 search Track fields, IPC-4 download.progress, IPC-5 lyrics fields, IPC-6 chat.settings, IPC-7 spotify.details/analyze. download.spotify_playlist gains file_paths (files mode). radio.status response corrected to the radio-js shape.",
     "v0.3.1 (Phase 9 gaps): search.inline request gains optional chat_id (np/s/l modes only — the core passes the chat the inline user is playing in; without it those modes return empty results); netease.lyrics response gains lrc_path (the .lrc file the service wrote under the download dir, empty string when the write fails); every download.* POST response gains run_id (12-hex progress-run id — the core reads it from the response for the IPC-4 snapshot. Live polling DURING the transfer is still not possible: the downloaders POST blocks until the transfer completes, so the run_id is only known after the POST returns.)",
     "Phase 4 (2026-11-03, Worker C): retargeted to the unified backend — every action's service is backend-go:<package> (the 12-service HTTP mesh is gone); method is the UDS action name; protocol is UDS + JSON. Action set and request/response shapes unchanged (still 65 actions, 56 contract + 9 OD-3). chat.settings records the canonical values: play_mode everyone|admins (default everyone), autoplay_lang default \"\" (any language).",
-    "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in."
+    "Opus quality surface (2026-11-05): 66 actions (56 contract + 9 OD-3 + quality.get). chat.settings gains the 7 per-chat quality overrides (quality_bitrate_bps, quality_frame_ms, quality_complexity, quality_vbr, quality_fec, quality_dtx, quality_dsp_enabled; null = no override, fall through to parlay.toml [quality]); a JSON null set clears the override. quality.get returns the effective Opus config (store override > [quality] explicit keys > voice_profile preset > built-in default 192k/20ms), the winning level per field, the library's stored config, and applies_on \"next join\" — nothing about a running encoder changes mid-call. quality_dsp_enabled / [quality] dsp_enabled (default on) is the Opus DSP switch: off means stock encoder behavior, no custom Opus config applied, every other quality setting ignored — quality.get then reports the stock defaults with numeric sources \"stock\" and dsp_enabled false; the backend restores the stock defaults at the pre-join hook so no earlier chat's applied config leaks in.",
+    "Unification step 5 (Compass + membership/activity): 86 actions (70 + 9 compass.* + 2 membership.* + 5 activity.*). Backend broker internal/compass is the sole client of ml-python (data/parlay-ml.sock, same envelope; compass.* there is documented in services/ml-python/compass/INTEGRATION.md). Hourly delivery is a backend->core CompassDelivery event {chat_id=user_id, user_id, delivery_id, title, items[] with plus/minus tokens}; core DMs the rich card and answers compass.delivery_result. Feedback/play events append to the bbolt feedback_outbox shared with Parlay-ML (one stream, no double-push)."
   ],
   "title": "Parlay IPC contract",
   "transport": {
