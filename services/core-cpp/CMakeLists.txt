@@ -30,8 +30,9 @@ set(TDJSON_LIB
     CACHE FILEPATH "libtdjson.so.1.8.69 to link at build time")
 if(NOT EXISTS "${TDJSON_LIB}")
     message(FATAL_ERROR
-        "libtdjson not found at ${TDJSON_LIB} — build phase4/tdlib-src "
-        "first, or pass -DTDJSON_LIB=<path>. The core cannot link "
+        "libtdjson not found at ${TDJSON_LIB} — run "
+        "scripts/fetch-deps.sh tdlib from the repo root first (pinned "
+        "TDLib 1.8.69), or pass -DTDJSON_LIB=<path>. The core cannot link "
         "without TDLib (Phase 2: no dlopen fallback).")
 endif()
 get_filename_component(TDJSON_DIR "${TDJSON_LIB}" DIRECTORY)

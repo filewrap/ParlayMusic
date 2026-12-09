@@ -41,6 +41,9 @@
 # (SPOTIFY_REDIRECT_URI in .env); the callback is completed manually
 # via the backend's spotify auth action — no local listener.
 #
+# Native deps are fetched+built inside the images from pinned,
+# checksum-verified sources (scripts/fetch-deps.sh; parlay-dsp via
+# cargo), so a fresh clone builds with no prebuilt .so in the tree.
 # Docker is NOT installed in the sandbox, so `docker compose up` has
 # never run here; validate with `docker compose config` on a host
 # with Docker before trusting it end to end.
@@ -53,6 +56,15 @@ services:
     build:
       context: .
       dockerfile: services/backend-go/Dockerfile
+      args:
+        # Proxy passthrough for fetch-deps.sh/apt/cargo/go inside the
+        # image builds (no-op when unset on the host).
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
     env_file:
       - .env
     environment:
@@ -101,6 +113,15 @@ services:
     build:
       context: .
       dockerfile: services/core-cpp/Dockerfile
+      args:
+        # Proxy passthrough for fetch-deps.sh/apt/cargo/go inside the
+        # image builds (no-op when unset on the host).
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
     env_file:
       - .env
     environment:

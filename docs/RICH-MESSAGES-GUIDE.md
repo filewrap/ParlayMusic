@@ -47,9 +47,14 @@ Two facts that explain most of Parlay's history with this feature:
 
 ## 2. The TDLib types (the only ones you need)
 
-All of these live in TDLib's schema file
-(`phase4/tdlib-src/td/generate/scheme/td_api.tl`). The names below are
-the exact constructor names — copy them verbatim, including case.
+All of these live in TDLib's schema file, vendored in this repo at
+`contracts/td_api.tl` (byte-identical to
+`td/generate/scheme/td_api.tl` at the pinned TDLib 1.8.69 commit
+`0e88653d`; `scripts/fetch-deps.sh` builds that exact TDLib into the
+gitignored `phase4/tdlib-src/` and refuses to build if the schemas
+differ). The names below are the exact constructor names — copy them
+verbatim, including case. `python3 scripts/check-td-schema.py`
+verifies the emitter against this schema field by field.
 
 | Type | What it is |
 |---|---|
@@ -437,6 +442,11 @@ absent. `align: null` on a button row means full-width buttons.
 
 ## 12. Verifying a change
 
+- Schema first: `python3 scripts/check-td-schema.py` — fails if the
+  emitter's constructors/fields drift from the vendored 1.8.69
+  schema (e.g. expandable blockquote is `text:RichText` in 1.8.69;
+  later upstream changed it to `blocks:` — do not follow upstream
+  without moving the TDLib pin in `scripts/fetch-deps.sh`).
 - Build the production target only:
   `cmake --build services/core-cpp/build --target parlay-core`.
   (A bare build also builds the test executables — do not do that.)
@@ -453,9 +463,12 @@ absent. `align: null` on a button row means full-width buttons.
 
 ## Sources
 
-- TDLib schema + implementation, in-repo:
-  `phase4/tdlib-src/td/generate/scheme/td_api.tl` (L128–154,
-  L6577–6670, L6683), `td/telegram/RichMessage.cpp`,
+- TDLib schema, vendored in-repo: `contracts/td_api.tl` (L128–154,
+  L6577–6670, L6683; TDLib 1.8.69, commit `0e88653d` — see
+  `scripts/fetch-deps.sh` for the pin). Implementation files below
+  are in the fetched TDLib tree (`phase4/tdlib-src/`, gitignored,
+  present only after `./scripts/fetch-deps.sh tdlib`):
+  `td/telegram/RichMessage.cpp`,
   `td/telegram/RichMessageMedia.cpp`, `td/telegram/WebPageBlock.cpp`
   (block validation, empty-RichText → nullptr),
   `td/telegram/MessageContent.cpp`,
