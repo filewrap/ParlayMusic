@@ -89,6 +89,8 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("download.cancel", svc.handleCancel)
 	s.Register("download.cancel_chat", svc.handleCancelChat)
 	s.Register("download.prefs", svc.handlePrefs)
+	s.Register("download.cleanup", svc.handleCleanup)
+	svc.StartIdleCleanup(context.Background())
 	s.Register("mix.generate", svc.handleMix)
 }
 

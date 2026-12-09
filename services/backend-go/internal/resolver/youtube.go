@@ -12,9 +12,12 @@
 //     configuration. The daemon tries cookieless first and only uses
 //     the configured cookie file for an authentication-gated retry.
 //
-// There is deliberately no NubCoders, ANDROID, or anonymous third-party
-// stream fallback here. A resolver success must identify a source whose
-// media URL can actually be opened; otherwise the request fails honestly.
+// There is deliberately no NubCoders or ANDROID stream fallback
+// here. The one third-party lane is the operator-configured
+// Invidious/Piped source (public_sources.go, step 7): config-gated,
+// cookieless, last in the chain. A resolver success must identify
+// a source whose media URL can actually be opened; otherwise the
+// request fails honestly.
 //
 // WEB player is UNPLAYABLE (metadata only), so the player call uses
 // ANDROID_VR; search uses ANDROID first — WEB
@@ -85,6 +88,11 @@ type YouTubeResolver struct {
 	// sidecar degrades to the old tokenless behavior — Token just
 	// returns "" — so this field is never nil-checked at use sites.
 	pot *pot.Client
+	// public is the config-gated Invidious/Piped lane (step 7):
+	// last fallback after native InnerTube and the daemon, only
+	// when the operator configured instances. Nil/disabled = the
+	// chain is exactly as before.
+	public *PublicResolver
 }
 
 // NewYouTubeResolver builds a YouTube resolver. ytdlp may be nil —
@@ -172,9 +180,14 @@ func (y *YouTubeResolver) Resolve(ctx context.Context, query string) (Track, err
 		if y.ytdlp != nil {
 			if dt, derr := y.resolveViaDaemon(ctx, vid); derr == nil {
 				return dt, nil
+			} else if pt, perr := y.publicFallback(ctx, vid); perr == nil {
+				return pt, nil
 			} else {
 				return Track{}, fmt.Errorf("youtube resolve failed for %s: native ANDROID_VR (%v); PO-token yt-dlp also failed: %v", vid, err, derr)
 			}
+		}
+		if pt, perr := y.publicFallback(ctx, vid); perr == nil {
+			return pt, nil
 		}
 		return Track{}, err
 	}
@@ -204,6 +217,9 @@ func (y *YouTubeResolver) Resolve(ctx context.Context, query string) (Track, err
 		} else {
 			log.Printf("youtube: resolve daemon failed in %s: %v", time.Since(dstart), derr)
 		}
+	}
+	if pt, perr := y.publicFallback(ctx, tracks[0].ID); perr == nil {
+		return pt, nil
 	}
 	return Track{}, engineUnavailable(SourceYouTube, "video %s resolved as metadata only; no verified audio stream", tracks[0].ID)
 }
@@ -273,7 +289,32 @@ func (y *YouTubeResolver) Search(ctx context.Context, query string, limit int) (
 		}
 	}
 
+	// 4. Config-gated Invidious/Piped search (step 7), only when
+	// the operator configured instances.
+	if y.public.Enabled() {
+		if tracks, err := y.public.Search(ctx, query, limit); err == nil && len(tracks) > 0 {
+			log.Printf("youtube: search public-source ok (%d tracks)", len(tracks))
+			return tracks, nil
+		} else if err != nil {
+			log.Printf("youtube: search public-source failed: %v", err)
+		}
+	}
+
 	return nil, engineUnavailable(SourceYouTube, "no YouTube results for %q", query)
+}
+
+// publicFallback is the step-7 Invidious/Piped last resort for one
+// video id; disabled (no instances configured) answers an error
+// the caller ignores in favour of its own honest failure.
+func (y *YouTubeResolver) publicFallback(ctx context.Context, vid string) (Track, error) {
+	if !y.public.Enabled() {
+		return Track{}, engineUnavailable(SourcePublic, "not configured")
+	}
+	track, err := y.public.ResolveVideoID(ctx, vid)
+	if err == nil {
+		log.Printf("youtube: resolve public-source ok for %s", vid)
+	}
+	return track, err
 }
 
 // fetchVideo resolves one video id via the ANDROID_VR player call,

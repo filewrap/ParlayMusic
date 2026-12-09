@@ -103,6 +103,22 @@
       },
       "service": "backend-go:download"
     },
+    "download.cleanup": {
+      "from": "unification step 7: TgMusicBot idle-download cleanup + music-bot-navidrome /cleanup",
+      "method": "UDS download.cleanup",
+      "request": {
+        "dry_run": "boolean (optional, default false)"
+      },
+      "response": {
+        "removed": "integer",
+        "bytes": "integer",
+        "kept": "integer",
+        "dry_run": "boolean",
+        "idle_hours": "integer"
+      },
+      "service": "backend-go:download",
+      "ported": "Step 7 (orphan files idle past PARLAY_DOWNLOAD_IDLE_HOURS, default 2; library-indexed and live-run files protected)"
+    },
     "download.deezer": {
       "method": "UDS download.deezer",
       "request": {
@@ -342,6 +358,17 @@
       },
       "service": "backend-go:library",
       "ported": "Phase 3 Wave 2 (OD-3)"
+    },
+    "library.stats": {
+      "from": "unification step 7: music-bot-navidrome /status idea",
+      "method": "UDS library.stats",
+      "request": {},
+      "response": {
+        "cached_songs": "integer",
+        "cached_bytes": "integer"
+      },
+      "service": "backend-go:library",
+      "ported": "Step 7 (real /status counts, stale entries excluded)"
     },
     "library.scan": {
       "from": "phase3/actions-inventory.md §9-E5 (OD-3)",

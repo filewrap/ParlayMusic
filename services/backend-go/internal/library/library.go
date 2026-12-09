@@ -15,6 +15,7 @@
 package library
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -272,6 +273,7 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("library.scan", svc.handleScan)
 	s.Register("library.sharescan", svc.handleShareScan)
 	s.Register("cache.clear", svc.handleCacheClear)
+	s.Register("library.stats", svc.handleStats)
 }
 
 // dataDir returns the Parlay data directory for path validation.
@@ -295,4 +297,21 @@ func (s *Service) underDataDir(path string) bool {
 		return false
 	}
 	return absPath != absData && strings.HasPrefix(absPath, absData+string(os.PathSeparator))
+}
+
+// Stats is the library.stats response: indexed-file count and
+// total bytes, stale entries (file gone) excluded. Backs the
+// core /status card with real counts (Navidrome-bot /status idea,
+// step 7) instead of the old hardcoded zeros.
+func (idx *Index) Stats() (count int, bytes int64) {
+	for _, e := range idx.Search("") {
+		count++
+		bytes += e.SizeBytes
+	}
+	return count, bytes
+}
+
+func (s *Service) handleStats(_ context.Context, _ uds.Request) (any, error) {
+	count, bytes := s.index.Stats()
+	return map[string]any{"cached_songs": count, "cached_bytes": bytes}, nil
 }

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/pushgate"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 )
@@ -52,6 +53,9 @@ type Broker struct {
 	// internal/compass via SetEventHandler); nil = emit to core
 	// raw (compass broker not registered).
 	compassHandler func(event string, data json.RawMessage)
+	// gate is the shared recommendation-push cooldown (step 7):
+	// RecReady and CompassDelivery arbitrate through one window.
+	gate *pushgate.Gate
 }
 
 type mlResponse struct {
@@ -64,7 +68,8 @@ type mlResponse struct {
 // New builds a broker; Start launches the outbox flusher.
 func New(socketPath string, st *store.Store, server *uds.Server) *Broker {
 	return &Broker{socketPath: socketPath, st: st, server: server,
-		pending: map[int64]chan mlResponse{}, flushCh: make(chan struct{}, 1)}
+		pending: map[int64]chan mlResponse{}, flushCh: make(chan struct{}, 1),
+		gate: pushgate.Shared()}
 }
 
 // Start drains the outbox now and every 5s (ML may come up later).
@@ -199,6 +204,15 @@ func (b *Broker) onEvent(event string, chatID int64, data json.RawMessage) {
 		payload = map[string]any{}
 	}
 	if event == "RecReady" {
+		// Single push surface (step 7): if Compass already pushed
+		// to this user inside the cooldown window, suppress this
+		// card instead of double-pushing. No ack protocol exists
+		// for RecReady; the next hour re-ranks.
+		if uid, ok := payload["user_id"].(float64); ok && uid != 0 &&
+			!b.gate.TryPush(int64(uid), "ml") {
+			log.Printf("ml: RecReady for %d suppressed by shared push cooldown", int64(uid))
+			return
+		}
 		b.enrichItems(payload)
 	}
 	if cid, ok := payload["chat_id"].(float64); ok && cid != 0 {
