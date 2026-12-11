@@ -600,10 +600,17 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 // now ends the track (the feed error advances the room), it does
 // not silently reconnect.
 func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts dsp.Options) error {
+	return m.PlayAt(ctx, chatID, source, opts, 0)
+}
+
+// PlayAt is Play starting at a byte offset into an http(s) source
+// (Range request) — the seek path. MP3 frame sync makes a
+// proportional offset land within a frame of the target.
+func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts dsp.Options, offsetBytes int64) error {
 	if strings.TrimSpace(source) == "" {
 		return fmt.Errorf("voice: play chat %d: empty audio source", chatID)
 	}
-	r, err := openSource(ctx, source)
+	r, err := openSourceAt(ctx, source, offsetBytes)
 	if err != nil {
 		return fmt.Errorf("voice: play chat %d: %w", chatID, err)
 	}
@@ -636,6 +643,10 @@ func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts ds
 // FLAC "fLaC", OGG "OggS", WebM 0x1A, MP4 box size + "ftyp",
 // WAV "RIFF").
 func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
+	return openSourceAt(ctx, source, 0)
+}
+
+func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
 		// The body must outlive the vc.play request deadline: playback
 		// streams for minutes after the handler returns. Detach from
@@ -648,6 +659,9 @@ func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 			if err != nil {
 				spoolCancel()
 				return nil, fmt.Errorf("open stream URL: %w", err)
+			}
+			if offsetBytes > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offsetBytes))
 			}
 			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 			if u, perr := url.Parse(source); perr == nil && (strings.HasSuffix(u.Hostname(), "music.126.net") || strings.HasSuffix(u.Hostname(), "music.163.com")) {

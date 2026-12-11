@@ -151,7 +151,11 @@ func startDSPFeed(ctx context.Context, sink FrameSink, chatID int64, stream dsp.
 	if stream == nil {
 		return nil, errors.New("voice: dsp feed: nil DSP stream")
 	}
-	feedCtx, cancel := context.WithCancel(ctx)
+	// Detach from the caller's ctx: vc.play's handler ctx is
+	// cancelled when the handler returns, which killed the pump
+	// after exactly one frame — Now Playing card, silence in VC
+	// (2026-12-11). The feed lives until Stop/EOF, not the request.
+	feedCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	feed := &dspFeed{
 		sink:         sink,
 		chatID:       chatID,
@@ -231,6 +235,9 @@ func (f *dspFeed) pump(onEOF func(error)) {
 		f.mu.Unlock()
 		if framesSent == 1 {
 			log.Printf("voice: dsp feed chat %d sent first PCM frame (%d bytes)", f.chatID, len(frame))
+		}
+		if framesSent%1000 == 0 {
+			log.Printf("voice: dsp feed chat %d frames sent %d (%.0fs audio)", f.chatID, framesSent, float64(framesSent)/100)
 		}
 		frameIndex++
 		if transition {

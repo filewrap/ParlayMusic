@@ -484,6 +484,11 @@ func (h *Handlers) prefetchCancel(chatID int64) {
 // advance path still classifies the final error (Fatal/Rotate
 // end the session, anything else advances past the track).
 func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Track) (bool, error) {
+	return h.bindTrackAt(ctx, chatID, track, 0)
+}
+
+// bindTrackAt is bindTrack starting at a byte offset (seek).
+func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Track, offsetBytes int64) (bool, error) {
 	if !h.hasLiveCall(chatID) {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("no active voice call in this chat")
@@ -508,7 +513,7 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 				return false, lastErr
 			}
 		}
-		if err := h.tryBindOnce(ctx, chatID, track, opts); err == nil {
+		if err := h.tryBindOnceAt(ctx, chatID, track, opts, offsetBytes); err == nil {
 			// Do not call this a successful bind until the DSP has sent
 			// at least one real PCM frame to ntgcalls. A connected call or
 			// a running decoder goroutine alone can still produce silence.
@@ -539,8 +544,8 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 // attempt rather than failing the track — the prefetch is an
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
-func (h *Handlers) tryBindOnce(ctx context.Context, chatID int64, track model.Track, opts dsp.Options) error {
-	if h.prefetch != nil {
+func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, offsetBytes int64) error {
+	if offsetBytes == 0 && h.prefetch != nil {
 		if stream, ok := h.prefetch.Take(chatID, track.ID); ok {
 			if err := h.deps.Voice.PlayStream(ctx, chatID, stream.Reader(), opts); err != nil {
 				// Prefetched handle failed: fall back to the
@@ -552,7 +557,7 @@ func (h *Handlers) tryBindOnce(ctx context.Context, chatID int64, track model.Tr
 			}
 		}
 	}
-	return h.deps.Voice.Play(ctx, chatID, track.StreamURL, opts)
+	return h.deps.Voice.PlayAt(ctx, chatID, track.StreamURL, opts, offsetBytes)
 }
 
 // sleepCtx sleeps d, or returns false early when ctx is done. A

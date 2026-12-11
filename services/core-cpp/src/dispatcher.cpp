@@ -2720,6 +2720,29 @@ Json Dispatcher::onJoinRequest(const Json& request) {
 }
 
 // MAIN THREAD ONLY: run queued outbound work, then pending joins.
+void Dispatcher::tickProgressCards() {
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_progress_tick_ < std::chrono::seconds(15)) return;
+    last_progress_tick_ = now;
+    for (const std::string& key : store_.keys("card:")) {
+        int64_t chat_id = 0;
+        try {
+            chat_id = std::stoll(key.substr(5));
+        } catch (...) {
+            continue;
+        }
+        if (!callActive(chat_id)) continue;
+        if (play_status_.find(chat_id) != play_status_.end()) continue;
+        Json np, track;
+        if (!nowPlaying(chat_id, np, track)) continue;
+        bool paused = false;
+        if (const Json* pp = np.find("paused")) paused = pp->asBool();
+        if (const Json* pp = np.find("is_paused")) paused = pp->asBool();
+        if (paused) continue;
+        editNowPlayingCard(chat_id, np);
+    }
+}
+
 void Dispatcher::processPendingWork() {
     std::vector<std::function<void()>> work;
     {
@@ -2736,6 +2759,7 @@ void Dispatcher::processPendingWork() {
     }
     // Throttled /play status edits whose window has elapsed.
     flushPlayStatusEdits();
+    tickProgressCards();
     std::vector<PendingJoin> joins;
     {
         std::lock_guard<std::mutex> lk(joins_mu_);
@@ -3096,6 +3120,23 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     InlineKeyboard kb = ui_texts::playerKeyboard(
         chat_id, paused, autoplay, loop, ct.token, true, pos, dur,
         settingsFor(chat_id).thumbnails);
+    // Rich edit with the photo block: a plain text edit strips the
+    // thumbnail the send put there (seek tap ate it, 2026-12-11).
+    std::string thumb = effectiveThumb(chat_id, trackThumb(track));
+    if (!is_photo && (thumb.empty() || rich::isUsableInputFile(thumb))) {
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        rich_ui::RichCard card = rich_ui::nowPlayingCard(
+            rct, "", thumbnailsOn(chat_id) ? thumb : std::string(),
+            paused, kb, text);
+        std::string rerr;
+        if (card.ok &&
+            tg_.editRichMessage(chat_id, message_id, card.message, kb,
+                                &rerr))
+            return;
+        std::cerr << "[card] rich refresh edit failed in chat "
+                  << chat_id << ": " << rerr << "; text edit\n";
+    }
     std::string err;
     editCard(chat_id, message_id, is_photo, text, kb, &err);
 }
@@ -11767,6 +11808,36 @@ int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
         {"caption", ft},
     });
     return sendWithContent(chat_id, content, inlineMarkup(kb), 0, error_out);
+}
+
+bool TdLibTelegramSender::editRichMessage(int64_t chat_id,
+                                          int64_t message_id,
+                                          const rich::RichMessage& msg,
+                                          const InlineKeyboard& kb,
+                                          std::string* error_out) {
+    std::string err;
+    Json content = msg.buildContentForSender(sender_is_bot_, &err);
+    if (content.isNull()) {
+        if (error_out) *error_out = err;
+        return false;
+    }
+    Json req = Json::objectOf({
+        {"@type", Json("editMessageText")},
+        {"chat_id", Json(chat_id)},
+        {"message_id", Json(message_id)},
+        {"reply_markup", inlineMarkup(kb)},
+        {"input_message_content", content},
+    });
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull()) {
+        if (error_out) *error_out = "editRichMessage timed out";
+        return false;
+    }
+    if (TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
 }
 
 bool TdLibTelegramSender::editMessageText(int64_t chat_id,

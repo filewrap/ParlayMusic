@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,11 +318,19 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
-	if *p.PositionSec == 0 && hasCurrent {
-		// Replay: rebind the feed from the start.
+	if hasCurrent {
+		// Seek must move the AUDIO, not just the room clock
+		// (before: non-zero seek was clock-only, card lied).
+		// Rebind at a proportional byte offset (Range request;
+		// MP3 frame sync lands within a frame of target).
 		if _, ok := h.deps.Voice.Get(chatID); ok {
-			if _, berr := h.bindTrack(ctx, chatID, before); berr != nil {
-				_, _ = h.rooms.SeekTo(chatID, 0) // clock already 0; keep the seek
+			var offset int64
+			if *p.PositionSec > 0 && before.DurationSec > 0 {
+				if total := streamContentLength(ctx, before.StreamURL); total > 0 {
+					offset = total * *p.PositionSec / before.DurationSec
+				}
+			}
+			if _, berr := h.bindTrackAt(ctx, chatID, before, offset); berr != nil {
 				h.events.VoiceError(chatID, "stream_error", berr.Error())
 				return nil, errEngineUnavailable("voice rebind failed: %v", berr)
 			}
@@ -1343,4 +1352,29 @@ func (h *Handlers) mustChatID(req uds.Request) (int64, error) {
 		return 0, err
 	}
 	return chatIDOf(req, p.ChatID)
+}
+
+// streamContentLength HEADs a stream URL for its total size (seek
+// offset math). 0 when unknown — seek then rebinds from start
+// rather than guessing.
+func streamContentLength(ctx context.Context, url string) int64 {
+	if !strings.HasPrefix(url, "http") {
+		return 0
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Referer", "https://music.163.com/")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0
+	}
+	return resp.ContentLength
 }

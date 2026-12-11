@@ -159,6 +159,16 @@ public:
                                  const std::string& text,
                                  const InlineKeyboard& kb,
                                  std::string* error_out = nullptr) = 0;
+    // Edit a message to a built RichMessage (photo block survives —
+    // a text edit strips it, which ate the now-playing thumbnail
+    // on seek refresh, 2026-12-11). Default: unsupported.
+    virtual bool editRichMessage(int64_t, int64_t,
+                                 const rich::RichMessage&,
+                                 const InlineKeyboard&,
+                                 std::string* error_out = nullptr) {
+        if (error_out) *error_out = "editRichMessage unsupported";
+        return false;
+    }
     // Edit a photo message's caption (classic HTML formattedText)
     // and/or its keyboard.
     virtual bool editMessageCaption(int64_t chat_id, int64_t message_id,
@@ -275,6 +285,10 @@ public:
                       std::string* error_out = nullptr) override;
     bool editMessageText(int64_t chat_id, int64_t message_id,
                          const std::string& text, const InlineKeyboard& kb,
+                         std::string* error_out = nullptr) override;
+    bool editRichMessage(int64_t chat_id, int64_t message_id,
+                         const rich::RichMessage& msg,
+                         const InlineKeyboard& kb,
                          std::string* error_out = nullptr) override;
     bool editMessageCaption(int64_t chat_id, int64_t message_id,
                             const std::string& caption,
@@ -468,6 +482,10 @@ public:
     // this once per loop iteration; tests call it directly after
     // enqueueing.
     void processPendingWork();
+    // 15s now-playing progress refresh (seek bar must move while
+    // playing; before, it only changed on button taps).
+    void tickProgressCards();
+    std::chrono::steady_clock::time_point last_progress_tick_{};
     // Assistant-session TDLib update (main thread). Only
     // updateGroupCallParticipant is acted on: it feeds the
     // backend's live-voice speaker detection
