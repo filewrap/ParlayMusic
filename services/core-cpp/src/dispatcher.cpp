@@ -2946,11 +2946,15 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         std::string text = msg ? msg->asString() : "voice error";
         const Json* code = data.find("code");
         std::string err;
-        tg_.sendMessage(chat_id,
-                        "Voice error" +
-                            (code ? " (" + code->asString() + ")" : "") +
-                            ": " + text,
-                        err);
+        tg_.sendMessageHtml(
+            chat_id,
+            "<b>Could not play that</b>\n"
+            "Try again in a moment, or play another song.\n"
+            "<details><summary>Details</summary>" +
+                ui_texts::htmlEscape(
+                    (code ? code->asString() + ": " : "") + text) +
+                "</details>",
+            InlineKeyboard{}, 0, &err);
         return;
     }
     // DownloadReady and unknown events: no UI action (forward

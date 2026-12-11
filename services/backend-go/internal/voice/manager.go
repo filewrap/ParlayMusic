@@ -757,6 +757,8 @@ func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, ca
 	// Seek within downloaded bytes is instant; seek past them (MP4
 	// moov probe) waits for the download to reach there.
 	br := bufio.NewReader(r)
+	head, _ := br.Peek(12)
+	isMP4 := len(head) >= 8 && string(head[4:8]) == "ftyp"
 	b, err := br.Peek(1)
 	if err != nil {
 		_ = r.Close()
@@ -791,6 +793,19 @@ func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, ca
 	if err := pf.waitDownloaded(ctx, initialSpoolBytes); err != nil {
 		_ = pf.Close()
 		return nil, fmt.Errorf("open stream: spool media: %w", err)
+	}
+	if isMP4 {
+		// MP4/M4A (JioSaavn _320.mp4): symphonia isomp4 probe
+		// seeks for moov, often at EOF; feeding it a still-
+		// growing stream fails probe ("stream is not seekable")
+		// before first frame (live 2026-12-11). Spool the whole
+		// file first — CDN is fast, deadline is 120s — then the
+		// DSP feeder pushes from disk and probe seeks freely.
+		if err := pf.waitDownloaded(ctx, 1<<62); err != nil {
+			_ = pf.Close()
+			return nil, fmt.Errorf("open stream: spool mp4: %w", err)
+		}
+		log.Printf("voice: mp4 spool complete %s %d bytes", display, pf.downloadedBytes())
 	}
 	log.Printf("voice: progressive spool %s buffered %d bytes, download continues", display, pf.downloadedBytes())
 	return pf, nil
