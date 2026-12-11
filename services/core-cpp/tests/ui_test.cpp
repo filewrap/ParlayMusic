@@ -342,6 +342,19 @@ int main() {
     // --- start / settings templates --------------------------------------
     CHECK(contains(kStartPm, "Parlay") || contains(kStartPm, "music"),
           "kStartPm: mentions the bot");
+    {
+        std::string start = fmt(kStartPm, {{"user", "Kailash"},
+                                           {"bot", "IshitaMusicBot"}});
+        CHECK(contains(start, "Hey Kailash"), "kStartPm: {user} fills");
+        CHECK(!contains(start, "{user}") && !contains(start, "{bot}"),
+              "kStartPm: no placeholder survives fmt");
+        CHECK(contains(start, "@IshitaMusicBot"),
+              "kStartPm: bot username fills");
+        CHECK(contains(start, "<details>") && contains(start, "<mark>"),
+              "kStartPm: rich details + badge marks present");
+        std::string help = fmt(kHelpMenu, {{"support", "https://t.me/x"}});
+        CHECK(!contains(help, "{support}"), "kHelpMenu: {support} fills");
+    }
     CHECK(contains(fmt(kSettingsText, {{"title", "G"}, {"id", "-1001"}}),
                   "Group:"),
           "kSettingsText: title + id placeholders fill");

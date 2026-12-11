@@ -709,6 +709,26 @@ static void emitDispatchToIpc(int64_t total_us, int64_t dispatch_to_post_us,
     telemetry::emit("t_dispatch_to_ipc", total_us, f);
 }
 
+// Template substitution for the start/help/stopped cards. These were
+// sent raw, so "{user}"/"{support}" rendered literally on the phone.
+std::string Dispatcher::startPmText(const TgUser& user) const {
+    std::string name = user.first_name.empty() ? "there" : user.first_name;
+    return ui_texts::fmt(ui_texts::kStartPm,
+                         {{"user", ui_texts::htmlEscape(name)},
+                          {"bot", ui_texts::htmlEscape(bot_username_)}});
+}
+std::string Dispatcher::helpMenuText() const {
+    std::string support = cfg_.support_url.empty()
+                              ? "https://t.me/" + bot_username_
+                              : cfg_.support_url;
+    return ui_texts::fmt(ui_texts::kHelpMenu, {{"support", support}});
+}
+std::string Dispatcher::stoppedCardText(const TgCallbackQuery& cq) const {
+    std::string name = cq.from.first_name.empty() ? "you" : cq.from.first_name;
+    return ui_texts::fmt(ui_texts::kStoppedCard,
+                         {{"user", ui_texts::htmlEscape(name)}});
+}
+
 void Dispatcher::handleMessage(const TgMessage& msg) {
     // Phase 1 telemetry: command receipt. The routing CommandContext
     // below carries this into the handlers; t_dispatch_to_ipc
@@ -739,13 +759,13 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 ctx.message = msg;
                 ctx.message.message_id = 0;
                 ctx.command = "start";
-                replyHtml(ctx, ui_texts::kOwnerJoined);
+                replyHtml(ctx, ui_texts::fmt(ui_texts::kOwnerJoined, {{"user", ui_texts::htmlEscape(u.first_name)}}));
             } else if (isSudo(u.id)) {
                 CommandContext ctx;
                 ctx.message = msg;
                 ctx.message.message_id = 0;
                 ctx.command = "start";
-                replyHtml(ctx, ui_texts::kSudoJoined);
+                replyHtml(ctx, ui_texts::fmt(ui_texts::kSudoJoined, {{"user", ui_texts::htmlEscape(u.first_name)}}));
             }
         }
     }
@@ -925,7 +945,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         CommandContext ctx;
         ctx.message = msg;
         ctx.command = "start";
-        replyKb(ctx, ui_texts::kStartPm,
+        replyKb(ctx, startPmText(msg.from),
                 ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                           cfg_.support_url,
                                           cfg_.source_url));
@@ -960,7 +980,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
             ctx.message = msg;
             if (label == "Music") {
                 ctx.command = "start";
-                replyKb(ctx, ui_texts::kStartPm,
+                replyKb(ctx, startPmText(msg.from),
                         ui_texts::startPmKeyboard(
                             bot_username_, cfg_.updates_url,
                             cfg_.support_url, cfg_.source_url));
@@ -1040,7 +1060,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         // Maintenance: only sudo passes.
         if (maintenanceOn() && !isSudo(msg.from.id)) {
             auto reason = store_.get("maint_reason");
-            std::string text = ui_texts::kMaintUser;
+            std::string text = ui_texts::fmt(ui_texts::kMaintUser, {{"reason", ""}});
             if (reason && !reason->empty())
                 text += "\n" +
                         ui_texts::fmt(ui_texts::kMaintReasonLine,
@@ -3223,7 +3243,7 @@ void Dispatcher::onStart(const CommandContext& ctx) {
                              "Broadcast, maintenance and owner-only "
                              "controls."}},
                            ui_texts::helpMenuKeyboard(),
-                           ui_texts::kHelpMenu));
+                           helpMenuText()));
         } else {
             replyHtml(ctx, ui_texts::kHelpGroup);
         }
@@ -3294,18 +3314,18 @@ void Dispatcher::onStart(const CommandContext& ctx) {
             // Rich HTML + declared media (addMedia); classic start
             // text + styled keyboard as fallback.
             replyRich(ctx, rich_ui::htmlPhotoCard(
-                               ui_texts::kStartPm, cfg_.start_img,
+                               startPmText(ctx.message.from), cfg_.start_img,
                                ui_texts::startPmKeyboard(
                                    bot_username_, cfg_.updates_url,
                                    cfg_.support_url, cfg_.source_url),
-                               ui_texts::kStartPm));
+                               startPmText(ctx.message.from)));
         } else if (!cfg_.start_img.empty()) {
-            replyPhoto(ctx, cfg_.start_img, ui_texts::kStartPm,
+            replyPhoto(ctx, cfg_.start_img, startPmText(ctx.message.from),
                        ui_texts::startPmKeyboard(
                            bot_username_, cfg_.updates_url, cfg_.support_url,
                            cfg_.source_url));
         } else {
-            replyKb(ctx, ui_texts::kStartPm,
+            replyKb(ctx, startPmText(ctx.message.from),
                     ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                               cfg_.support_url,
                                               cfg_.source_url));
@@ -3359,7 +3379,7 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
                              "Broadcast, maintenance and owner-only "
                              "controls."}},
                            ui_texts::helpMenuKeyboard(),
-                           ui_texts::kHelpMenu));
+                           helpMenuText()));
 }
 
 // --- handlers: playback ------------------------------------------------------
@@ -9720,7 +9740,7 @@ void Dispatcher::cbHelp(const TgCallbackQuery& cq,
     std::string topic = parts.size() > 2 ? parts[2] : "";
     if (topic.empty() || topic == "main") {
         answerCb(cq, ui_texts::kHelpBackToast);
-        editCbCard(cq, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+        editCbCard(cq, helpMenuText(), ui_texts::helpMenuKeyboard());
         return;
     }
     std::string text = ui_texts::helpTopicText(topic);
@@ -9734,7 +9754,7 @@ void Dispatcher::cbHelp(const TgCallbackQuery& cq,
 
 void Dispatcher::cbStart(const TgCallbackQuery& cq) {
     // Back from the help menu (or any card) to the start card.
-    editCbCard(cq, ui_texts::kStartPm,
+    editCbCard(cq, startPmText(cq.from),
                ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                          cfg_.support_url, cfg_.source_url));
     answerCb(cq, "");
@@ -9806,7 +9826,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
                 return;
             }
             answerCb(cq, ui_texts::kToastStopped);
-            editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+            editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
             return;
         }
         answerCb(cq, ui_texts::kToastUnknownAction, true);
@@ -9922,7 +9942,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
                 return;
             }
             answerCb(cq, ui_texts::kToastStopped);
-            editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+            editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
             return;
         }
         answerCb(cq, "");
@@ -9948,7 +9968,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
             if (is_panel)
                 refreshPanel(cq, chat_id);
             else
-                editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+                editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
         }
         return;
     }
@@ -10373,7 +10393,7 @@ void Dispatcher::cbLang(const TgCallbackQuery& cq,
     }
     // Return to the menu the picker came from.
     if (origin == "help") {
-        editCbCard(cq, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+        editCbCard(cq, helpMenuText(), ui_texts::helpMenuKeyboard());
     } else if (origin == "settings") {
         std::string title;
         auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
@@ -10383,7 +10403,7 @@ void Dispatcher::cbLang(const TgCallbackQuery& cq,
                                       {"id", std::to_string(cq.chat_id)}}),
                    ui_texts::settingsKeyboard(chatSettings(cq.chat_id)));
     } else {
-        editCbCard(cq, ui_texts::kStartPm,
+        editCbCard(cq, startPmText(cq.from),
                    ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                              cfg_.support_url,
                                              cfg_.source_url));

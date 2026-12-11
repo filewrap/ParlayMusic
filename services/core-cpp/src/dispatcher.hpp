@@ -407,6 +407,9 @@ public:
     // Handle one incoming message. Non-commands and denied commands are
     // answered (or ignored) here, never by the caller.
     void handleMessage(const TgMessage& msg);
+    std::string startPmText(const TgUser& user) const;
+    std::string helpMenuText() const;
+    std::string stoppedCardText(const TgCallbackQuery& cq) const;
 
     // Handle one callback_query update (Phase 9, UI_INVENTORY.md §1):
     // the "pl:<domain>:<verb>[:<arg>…]" namespace only. Unknown

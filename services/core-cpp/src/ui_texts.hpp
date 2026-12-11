@@ -244,6 +244,8 @@ inline const char* kCbSetMain = "pl:set:main";
 // the caller. {bot} = bot username (no @).
 inline const char* kStartPm =
     "<h1>Parlay</h1>\n"
+    "<p><mark>Music</mark> <mark>Live Voice</mark> <mark>Rooms</mark> "
+    "<mark>Mini App</mark></p>\n"
     "\n"
     "Hey {user} — I stream music in your Telegram voice &amp; video chats "
     "from YouTube, Spotify, SoundCloud, Apple Music, NetEase and more. "
@@ -252,7 +254,14 @@ inline const char* kStartPm =
     "<b>Enjoy high-quality audio, fast downloads and smooth playback "
     "everywhere.</b>\n"
     "\n"
-    "<i>Tap the buttons below to add me or explore commands.</i>";
+    "<details><summary>What I can do</summary>"
+    "<ul><li><b>/play</b> any song or link in a voice chat</li>"
+    "<li><b>/room</b> shared listening room + Mini App player</li>"
+    "<li><b>/live</b> talk to the AI voice in the call</li>"
+    "<li><b>/compass</b> and <b>/recs</b> picks tuned to your taste</li></ul>"
+    "</details>\n"
+    "<blockquote>Tap the buttons below to add @{bot} to your group "
+    "or explore commands.</blockquote>";
 
 // Group start card (Yukki wins, §2).
 inline const char* kStartGroup =

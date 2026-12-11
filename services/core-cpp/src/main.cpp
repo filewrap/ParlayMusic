@@ -455,7 +455,7 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         dispatcher.handleMessage(msg);
         return true;
     }
-    if (t == "updateCallbackQuery") {
+    if (t == "updateNewCallbackQuery") {
         parlay::TgCallbackQuery cq;
         const parlay::Json* id = upd.find("id");
         cq.id = tdIdString(id);

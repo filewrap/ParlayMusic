@@ -141,6 +141,17 @@ def main():
         # buttonStyleJson returns bare constructor names.
         for name in re.findall(r'return Json\("(buttonStyle[A-Za-z]+)"\)', text):
             emitted.setdefault(name, rel)
+    # 2b. Update routing names in main.cpp must exist in the schema.
+    # (updateCallbackQuery vs updateNewCallbackQuery once made every
+    # inline button dead on the live bot.)
+    main_text = (ROOT / "services/core-cpp/src/main.cpp").read_text(encoding="utf-8")
+    for name in sorted(set(re.findall(r't == "(update[A-Za-z]+)"', main_text))):
+        if name not in ctors:
+            failures.append(
+                f"main.cpp routes update {name} which is not in the schema "
+                "(that update will never arrive)")
+        else:
+            print(f"  ok update route {name}")
     unknown = sorted(n for n in emitted if n not in ctors)
     for name in unknown:
         failures.append(f"emitter produces @{name} ({emitted[name]}) which is not in the schema")
