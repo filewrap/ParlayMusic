@@ -561,7 +561,7 @@ void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
                 data ? *data : Json(Json::Object{}));
         return;
     }
-    if (t == "join_request") {
+    if (t == "join_request" || t == "leave_request") {
         // Handled on a worker thread: the handler may block on TDLib
         // (Wave 2) and must never stall the reader — responses for
         // other in-flight requests keep flowing.

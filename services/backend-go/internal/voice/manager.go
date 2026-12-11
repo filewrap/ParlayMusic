@@ -30,6 +30,12 @@ import (
 // {remote_sdp, group_call_id}.
 type JoinFunc func(ctx context.Context, chatID int64, localSDP string) (remoteSDP string, groupCallID int64, err error)
 
+// LeaveFunc leaves the Telegram group call for one chat: the core
+// runs TDLib leaveGroupCall on the assistant session. Stopping
+// ntgcalls alone does NOT remove the assistant participant —
+// without this, /end silences audio but the assistant stays in VC.
+type LeaveFunc func(ctx context.Context, chatID int64, groupCallID int64) error
+
 // CallState is the lifecycle state of one chat's call.
 type CallState int
 
@@ -118,6 +124,7 @@ var ErrNoFeed = errors.New("voice: no live feed in this chat")
 type Manager struct {
 	client *Client
 	join   JoinFunc
+	leave  LeaveFunc
 
 	// dspEngine is the parlay-dsp engine the feeds decode with,
 	// installed by SetDSP (main.go, from dsp.New()). A nil engine
@@ -214,6 +221,11 @@ func NewManager(client *Client, join JoinFunc) *Manager {
 	})
 	return m
 }
+
+// SetLeaveFunc wires the TDLib leaveGroupCall half (main.go, via
+// the UDS LeaveRequest). Without it Stop can only tear down
+// ntgcalls and the assistant participant stays in the call.
+func (m *Manager) SetLeaveFunc(f LeaveFunc) { m.leave = f }
 
 // RegisterAssistant adds id to the rotation registry, if it is
 // not already there. It is the seam for N assistants — but
@@ -1280,16 +1292,35 @@ func (m *Manager) Stop(chatID int64) error {
 	}
 	feed := call.feed
 	call.feed = nil
+	groupCallID := call.GroupCallID
 	delete(m.calls, chatID)
 	m.mu.Unlock()
 	m.runCallStopHook(chatID)
 	if feed != nil {
 		feed.Stop()
 	}
+	var stopErr error
 	if err := m.client.Stop(chatID); err != nil {
-		return fmt.Errorf("voice: stop chat %d: %w", chatID, err)
+		stopErr = fmt.Errorf("voice: stop chat %d: %w", chatID, err)
 	}
-	return nil
+	// Leave the Telegram group call itself: ntgcalls Stop only
+	// kills the media leg, the assistant participant remains
+	// joined until TDLib leaveGroupCall runs in the core.
+	if m.leave != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := m.leave(ctx, chatID, groupCallID); err != nil {
+			log.Printf("voice: leave group call chat %d (group_call_id %d): %v", chatID, groupCallID, err)
+			if stopErr == nil {
+				stopErr = fmt.Errorf("voice: leave chat %d: %w", chatID, err)
+			}
+		} else {
+			log.Printf("voice: left group call chat %d (group_call_id %d)", chatID, groupCallID)
+		}
+	} else {
+		log.Printf("voice: WARNING no LeaveFunc wired; assistant stays in VC chat %d", chatID)
+	}
+	return stopErr
 }
 
 // Get returns a copy of the call record for chatID, if one exists.

@@ -2695,6 +2695,51 @@ void Dispatcher::onBackendEvent(const std::string& event, const Json& data) {
 // Previously enqueued to main thread, which caused a distributed deadlock
 // when main thread was blocked inside vcCall("play").
 Json Dispatcher::onJoinRequest(const Json& request) {
+    const Json* rtype = request.find("type");
+    if (rtype && rtype->asString() == "leave_request") {
+        const Json* chat = request.find("chat_id");
+        const Json* gcid_j = request.find("group_call_id");
+        int64_t chat_id = chat ? chat->asInt() : 0;
+        int32_t gcid = gcid_j ? static_cast<int32_t>(gcid_j->asInt(0)) : 0;
+        std::string err;
+        if (gcid == 0 && chat_id != 0) gcid = groupCallId(chat_id, err);
+        bool left = false;
+        if (gcid != 0 && assistant_.available()) {
+            Json req = Json::objectOf({
+                {"@type", Json("leaveGroupCall")},
+                {"group_call_id", Json(static_cast<int64_t>(gcid))},
+            });
+            Json resp = assistant_.call(req, 15.0);
+            const Json* type = resp.find("@type");
+            if (!resp.isNull() && !(type && type->asString() == "error")) {
+                left = true;
+            } else {
+                const Json* msg = resp.find("message");
+                err = msg ? msg->asString() : "leaveGroupCall timed out";
+                // Not joined anymore is the desired end state.
+                if (err.find("GROUPCALL") != std::string::npos ||
+                    err.find("not joined") != std::string::npos)
+                    left = true;
+            }
+        }
+        if (chat_id != 0) {
+            setCallActive(chat_id, false);
+            if (gcid != 0) group_call_chats_.erase(gcid);
+        }
+        std::cerr << "[voice] leaveGroupCall chat " << chat_id
+                  << " group_call_id " << gcid << " left=" << left
+                  << (err.empty() ? "" : " err=" + err) << "\n";
+        if (!left) {
+            return Json::objectOf(
+                {{"ok", Json(false)},
+                 {"error", Json::objectOf(
+                               {{"code", Json("internal")},
+                                {"message", Json(err.empty() ? "leave failed" : err)}})}});
+        }
+        return Json::objectOf(
+            {{"ok", Json(true)},
+             {"data", Json::objectOf({{"left", Json(true)}})}});
+    }
     const Json* chat = request.find("chat_id");
     const Json* sdp = request.find("local_sdp");
     if (!chat || !sdp || sdp->asString().empty()) {

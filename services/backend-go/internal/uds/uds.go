@@ -683,3 +683,59 @@ func (s *Server) RequestJoin(ctx context.Context, chatID int64, localSDP string)
 		return remoteSDP, groupCallID, nil
 	}
 }
+
+// RequestLeave sends a backend-initiated LeaveRequest: the core
+// runs TDLib leaveGroupCall on the assistant session so the
+// assistant participant actually leaves the voice chat. Reuses
+// the join pending-response map (same request_id space).
+func (s *Server) RequestLeave(ctx context.Context, chatID int64, groupCallID int64) error {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c == nil {
+		return errors.New("uds: no core connected for LeaveRequest")
+	}
+	id := s.nextJoinID.Add(1) - 1
+	frame, err := json.Marshal(map[string]any{
+		"type": "leave_request", "request_id": id, "chat_id": chatID,
+		"group_call_id": groupCallID,
+	})
+	if err != nil {
+		return err
+	}
+	ch := make(chan joinResult, 1)
+	s.joinsMu.Lock()
+	s.pendingJoins[id] = ch
+	s.joinsMu.Unlock()
+	defer func() {
+		s.joinsMu.Lock()
+		delete(s.pendingJoins, id)
+		s.joinsMu.Unlock()
+	}()
+	log.Printf("uds: sending LeaveRequest %d for chat %d (group_call_id %d)", id, chatID, groupCallID)
+	s.writeFrame(c, frame)
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("uds: LeaveRequest %d: %w", id, ctx.Err())
+	case res := <-ch:
+		if res.err != nil {
+			return res.err
+		}
+		// Core wraps handler result: data = {ok, data|error}.
+		var inner struct {
+			OK    *bool `json:"ok"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(res.data, &inner) == nil && inner.OK != nil && !*inner.OK {
+			msg := "leave failed"
+			if inner.Error != nil && inner.Error.Message != "" {
+				msg = inner.Error.Message
+			}
+			return errors.New(msg)
+		}
+		log.Printf("uds: LeaveRequest %d response ok", id)
+		return nil
+	}
+}

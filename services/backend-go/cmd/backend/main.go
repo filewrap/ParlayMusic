@@ -180,6 +180,9 @@ func run() error {
 	voiceMgr := voice.NewManager(client, func(ctx context.Context, chatID int64, localSDP string) (string, int64, error) {
 		return server.RequestJoin(ctx, chatID, localSDP)
 	})
+	voiceMgr.SetLeaveFunc(func(ctx context.Context, chatID int64, groupCallID int64) error {
+		return server.RequestLeave(ctx, chatID, groupCallID)
+	})
 	// Pre-join Opus apply: before every join (before
 	// CreateCall creates the encoder), resolve the effective
 	// config for the joining chat — its stored quality_*

@@ -1071,7 +1071,7 @@ inline std::string stateCardText(const std::string& state,
 }
 
 inline const char* kStoppedCard =
-    "<b>Playback stopped.</b>\nRequested by: {user}";
+    "<b>Playback stopped.</b>\nLeft the voice chat.\nRequested by: {user}";
 
 // Queued card (Yukki wins, §4).
 inline std::string queuedText(int index, const CardTrack& t) {
