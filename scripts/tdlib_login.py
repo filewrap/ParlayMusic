@@ -70,9 +70,36 @@ import time
 DEFAULT_DATA_DIR = "data"
 
 
+def docker_volume_session_dir():
+    """Compose runs core with PARLAY_DATA_DIR=/data on the named volume
+    parlay-data, so a host-side login into ./data/tdlib writes a session
+    core never sees. When that volume exists, target it directly."""
+    import shutil
+    import subprocess
+    if not shutil.which("docker"):
+        return None
+    for name in ("parlay-unify_parlay-data", "parlay-data"):
+        try:
+            out = subprocess.run(
+                ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name],
+                capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        mount = out.stdout.strip()
+        if out.returncode == 0 and mount and os.path.isdir(mount):
+            return os.path.join(mount, "tdlib")
+    return None
+
+
 def default_session_dir():
-    data_dir = os.environ.get("PARLAY_DATA_DIR", DEFAULT_DATA_DIR)
-    return os.path.join(data_dir, "tdlib")
+    if os.environ.get("TD_SESSION_DIR"):
+        return os.environ["TD_SESSION_DIR"]
+    if os.environ.get("PARLAY_DATA_DIR"):
+        return os.path.join(os.environ["PARLAY_DATA_DIR"], "tdlib")
+    vol = docker_volume_session_dir()
+    if vol:
+        return vol
+    return os.path.join(DEFAULT_DATA_DIR, "tdlib")
 
 
 def repo_root():
@@ -753,11 +780,19 @@ def main(argv=None):
             sys.stderr.write("ERROR: getMe failed %s: %s\n"
                              % (me.get("code"), me.get("message")))
             return 1
+        # Layer 232+ user objects: usernames is an object
+        # {active_usernames: [...], disabled_usernames: [...], editable_username}
         username = ""
-        for u in me.get("usernames") or []:
-            if u.get("is_active"):
-                username = u.get("username", "")
-                break
+        usernames = me.get("usernames") or {}
+        if isinstance(usernames, dict):
+            active = usernames.get("active_usernames") or []
+            if active:
+                username = active[0]
+        elif isinstance(usernames, list):
+            for u in usernames:
+                if isinstance(u, dict) and u.get("is_active"):
+                    username = u.get("username", "")
+                    break
         print("Logged in as: %s %s (id %s)%s"
               % (me.get("first_name", ""),
                  me.get("last_name", ""),
