@@ -244,24 +244,12 @@ inline const char* kCbSetMain = "pl:set:main";
 // the caller. {bot} = bot username (no @).
 inline const char* kStartPm =
     "<h1>Parlay</h1>\n"
-    "<p><mark>Music</mark> <mark>Live Voice</mark> <mark>Rooms</mark> "
-    "<mark>Mini App</mark></p>\n"
     "\n"
-    "Hey {user} — I stream music in your Telegram voice &amp; video chats "
-    "from YouTube, Spotify, SoundCloud, Apple Music, NetEase and more. "
-    "Queue, loop, shuffle, seek and control speed with a live queue.\n"
+    "Hey {user} — music for your Telegram voice chats, from YouTube, "
+    "Spotify, SoundCloud, Apple Music, NetEase and more.\n"
     "\n"
-    "<b>Enjoy high-quality audio, fast downloads and smooth playback "
-    "everywhere.</b>\n"
-    "\n"
-    "<details><summary>What I can do</summary>"
-    "<ul><li><b>/play</b> any song or link in a voice chat</li>"
-    "<li><b>/room</b> shared listening room + Mini App player</li>"
-    "<li><b>/live</b> talk to the AI voice in the call</li>"
-    "<li><b>/compass</b> and <b>/recs</b> picks tuned to your taste</li></ul>"
-    "</details>\n"
-    "<blockquote>Tap the buttons below to add @{bot} to your group "
-    "or explore commands.</blockquote>";
+    "Queue, loop, shuffle and seek, with shared listening rooms, a "
+    "Mini App player and live AI voice in the call.";
 
 // Group start card (Yukki wins, §2).
 inline const char* kStartGroup =
@@ -320,33 +308,16 @@ inline const char* kAbout =
 // Start-card keyboards (§2, §13). Rows are built by the dispatcher so
 // the Updates/Support/Source buttons can be omitted when unconfigured.
 inline InlineKeyboard startPmKeyboard(const std::string& bot_username,
-                                      const std::string& updates_url,
-                                      const std::string& support_url,
-                                      const std::string& source_url) {
+                                      const std::string& /*updates_url*/,
+                                      const std::string& /*support_url*/,
+                                      const std::string& /*source_url*/) {
     InlineKeyboard kb;
-    kb.push_back({InlineButton::link(
-        "Add Me to Your Group",
-        "https://t.me/" + bot_username + "?startgroup&admin=invite_users")});
-    kb.push_back(
-        {InlineButton::callback("Help & Commands", kCbHelpMain, ButtonStyle::Primary)});
-    std::vector<InlineButton> row;
-    if (!updates_url.empty()) row.push_back(InlineButton::link("Updates", updates_url));
-    if (!support_url.empty()) row.push_back(InlineButton::link("Support", support_url));
-    if (!row.empty()) kb.push_back(std::move(row));
-    std::vector<InlineButton> row2;
-    row2.push_back(InlineButton::callback("Language", kCbLangSelect));
-    if (!source_url.empty())
-        row2.push_back(InlineButton::link("Source Code", source_url));
-    kb.push_back(std::move(row2));
-    // Inline shortcuts (navidrome §7.2.2 + lemonic §6.1, §13).
-    kb.push_back({InlineButton::switchInline("Search", "", true),
-                  InlineButton::switchInline("Library", "lib ", true),
-                  InlineButton::switchInline("Delete", "del ", true, ButtonStyle::Danger)});
-    kb.push_back({InlineButton::switchInline("Playing", "np", true),
-                  InlineButton::switchInline("Lyrics", "l", true),
-                  InlineButton::switchInline("Share", "s", true, ButtonStyle::Link)});
-    kb.push_back(
-        {InlineButton::switchInline("Send playing to…", "np", false, ButtonStyle::Link)});
+    if (!bot_username.empty())
+        kb.push_back({InlineButton::link(
+            "Add Me to Your Group",
+            "https://t.me/" + bot_username + "?startgroup&admin=invite_users")});
+    kb.push_back({InlineButton::callback("Help & Commands", kCbHelpMain,
+                                         ButtonStyle::Primary)});
     return kb;
 }
 
@@ -363,34 +334,25 @@ inline InlineKeyboard startGroupKeyboard(const std::string& updates_url,
 // --- §3 /help (menu + topics) ----------------------------------------------
 // Menu text (Yukki wins, §3). {support} = support URL.
 inline const char* kHelpMenu =
-    "<h1>Help Menu</h1>\n"
+    "<h1>Help</h1>\n"
     "\n"
-    "Browse commands by category: <b>Public</b> for everyone, plus "
-    "<b>Admin</b>, <b>Sudo</b> and <b>Owner</b> for higher access levels.\n"
+    "Pick a section. Music commands run in a group voice chat; "
+    "rooms, Compass and settings work here in DM too.\n"
     "\n"
-    "<i>Tip: run <code>/help &lt;command&gt;</code> to get detailed help "
-    "for any single command.</i>\n"
-    "\n"
-    "<i>For any issues or support, contact our <a href=\"{support}\">"
-    "support chat</a>.</i>";
+    "<i>Tip: <code>/help &lt;command&gt;</code> shows one command in "
+    "detail.</i>";
 
-// 12 topic buttons (Parvati's breadth, Yukki's 4 are a subset), 3 per
-// row; back row returns to the start card (§3).
 inline InlineKeyboard helpMenuKeyboard() {
     using B = InlineButton;
     return {
-        {B::callback("Admin", cbHelp("admins")),
-         B::callback("Auth", cbHelp("auth")),
-         B::callback("Broadcast", cbHelp("bcast"))},
-        {B::callback("Play", cbHelp("play")),
-         B::callback("Sudo", cbHelp("sudoers")),
-         B::callback("Restrict", cbHelp("restrict"))},
-        {B::callback("Thumbnail", cbHelp("thumb")),
-         B::callback("Start", cbHelp("start")),
-         B::callback("Autoplay", cbHelp("autoplay"))},
-        {B::callback("Playlist", cbHelp("playlist")),
-         B::callback("VC Logs", cbHelp("vclogs")),
-         B::callback("Playback Buttons", cbHelp("inline"))},
+        {B::callback("Basic", cbHelp("start")),
+         B::callback("Music", cbHelp("play"))},
+        {B::callback("Queue", cbHelp("queue")),
+         B::callback("Rooms", cbHelp("rooms"))},
+        {B::callback("Live Voice", cbHelp("live")),
+         B::callback("Compass", cbHelp("compass"))},
+        {B::callback("Settings", cbHelp("settings")),
+         B::callback("Admin", cbHelp("admins"))},
         {B::callback("Back", kCbStart)},
     };
 }
@@ -400,6 +362,70 @@ inline InlineKeyboard helpTopicKeyboard() {
     return {{InlineButton::callback("Back", kCbHelpMain)}};
 }
 
+inline const char* kHelpQueue =
+    "<h2>Queue</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/queue</b> — upcoming tracks</li>"
+    "<li><b>/playing</b> — now playing card</li>"
+    "<li><b>/skip</b> — next track</li>"
+    "<li><b>/loop [0-10]</b> — repeat the current track</li>"
+    "<li><b>/shuffle</b> — shuffle the queue</li>"
+    "<li><b>/move</b> — move a track to another position</li>"
+    "<li><b>/remove</b> — remove a track from the queue</li>"
+    "<li><b>/clear</b> — empty the queue</li>"
+    "<li><b>/seek</b> / <b>/seekback</b> — jump in the track</li>"
+    "<li><b>/speed [0.50-4.00]</b> — playback speed</li>"
+    "</ul>";
+
+inline const char* kHelpRooms =
+    "<h2>Rooms &amp; Mini App</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/room</b> — open a shared listening room</li>"
+    "<li><b>/rooms</b> — your rooms</li>"
+    "</ul>\n"
+    "\n"
+    "A room opens the Mini App player: everyone in the room hears "
+    "the same track, in sync, and can queue together.";
+
+inline const char* kHelpLive =
+    "<h2>Live Voice</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/live join</b> — AI voice joins the voice chat</li>"
+    "<li><b>/live stop</b> — AI voice leaves, music resumes</li>"
+    "<li><b>/live status</b> — transport, model and voice</li>"
+    "<li><b>/tem [1-30]</b> — pick a voice template</li>"
+    "</ul>\n"
+    "\n"
+    "Music pauses while the AI is talking and picks up where it "
+    "left off.";
+
+inline const char* kHelpCompass =
+    "<h2>Compass &amp; Picks</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/compass on</b> / <b>/compass off</b> — recommendations</li>"
+    "<li><b>/compass suggestions</b> — picks for you</li>"
+    "<li><b>/recs</b> — tracks matched to your taste</li>"
+    "<li><b>/mood</b> — picks for the current mood</li>"
+    "<li><b>/why</b> — why the last pick was chosen</li>"
+    "</ul>\n"
+    "\n"
+    "Tap + or - on a pick to teach it your taste.";
+
+inline const char* kHelpSettings =
+    "<h2>Settings</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/settings</b> — group settings panel</li>"
+    "<li><b>/lang</b> — your language</li>"
+    "<li><b>/playmode</b> — who can use /play</li>"
+    "<li><b>/auth</b> — authorize a user for playback control</li>"
+    "<li><b>/reload</b> — refresh the admin cache</li>"
+    "</ul>";
+
 // Topic pages: Parvati/Yukki merged, small-caps converted to normal
 // English + Bot API HTML (tables → lines), §3. Channel variants note
 // (Yukki): "Channel variants (e.g. /cpause, /cskip) act on the linked
@@ -407,16 +433,16 @@ inline InlineKeyboard helpTopicKeyboard() {
 inline const char* kHelpPlay =
     "<h2>Play &amp; Channel Play</h2>\n"
     "\n"
-    "<blockquote>• <b>/play</b> : start audio streaming in chat.\n"
-    "• <b>/vplay</b> : start video streaming in chat.\n"
-    "• <b>/playforce</b> : instant play (overrides queue).</blockquote>\n"
+    "<ul><li><b>/play</b> : start audio streaming in chat.\n"
+    "</li><li><b>/vplay</b> : start video streaming in chat.\n"
+    "</li><li><b>/playforce</b> : instant play (overrides queue).</li></ul>\n"
     "\n"
     "<h2>Channel Play</h2>\n"
     "\n"
-    "<blockquote>• <b>/cplay</b> : audio stream in linked channel.\n"
-    "• <b>/cvplay</b> : video stream in linked channel.\n"
-    "• <b>/cplayforce</b> : force stream in linked channel.\n"
-    "• <b>/channelplay [id]</b> : connect channel to this group.</blockquote>\n"
+    "<ul><li><b>/cplay</b> : audio stream in linked channel.\n"
+    "</li><li><b>/cvplay</b> : video stream in linked channel.\n"
+    "</li><li><b>/cplayforce</b> : force stream in linked channel.\n"
+    "</li><li><b>/channelplay [id]</b> : connect channel to this group.</li></ul>\n"
     "\n"
     "Send a music link to download it. Add <b>re</b> after the link to "
     "force re-download. Every download and upload import carries a "
@@ -428,29 +454,29 @@ inline const char* kHelpAdmins =
     "<blockquote><b>Just add c as a prefix to the commands to control "
     "channel streaming.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>/pause</b> : halt the currently active stream.\n"
-    "• <b>/resume</b> : restart the paused playback.\n"
-    "• <b>/skip</b> : play the next track in the queue.\n"
-    "• <b>/askip</b> : play the next track in the autoplay queue.\n"
-    "• <b>/stop</b> : cease the stream and empty queue.\n"
-    "• <b>/mute</b> : mute playback in videochat.\n"
-    "• <b>/unmute</b> : unmute playback in videochat.\n"
-    "• <b>/queue</b> : view the list of upcoming tracks.\n"
-    "• <b>/jump</b> : jump to a given time in track.\n"
-    "• <b>/move</b> : move a queued track to another position.\n"
-    "• <b>/clear</b> : clear all songs from queue.\n"
-    "• <b>/remove</b> : remove a specific track from queue.\n"
-    "• <b>/loop [1-10]</b> : repeat the currently playing song.\n"
-    "• <b>/shuffle</b> : randomize the queued playlist.\n"
-    "• <b>/seek [secs]</b> : forward seek to a specific time.\n"
-    "• <b>/seekback [secs]</b> : reverse seek to a specific time.\n"
-    "• <b>/speed</b> : modify playback speed (0.50x - 4.00x).\n"
-    "• <b>/playmode</b> : control who can use /play cmd.\n"
-    "• <b>/cmddelete</b> : toggle automatic deletion of bot commands.\n"
-    "• <b>/join</b> : join the assistant to the voice chat.\n"
-    "• <b>/live join|stop|status</b> : Gemini Live AI voice in the VC.\n"
-    "• <b>/tem [1-30]</b> : pick the live-voice template (voice).\n"
-    "• <b>/reload</b> : refresh the admin cache.</blockquote>\n"
+    "<ul><li><b>/pause</b> : halt the currently active stream.\n"
+    "</li><li><b>/resume</b> : restart the paused playback.\n"
+    "</li><li><b>/skip</b> : play the next track in the queue.\n"
+    "</li><li><b>/askip</b> : play the next track in the autoplay queue.\n"
+    "</li><li><b>/stop</b> : cease the stream and empty queue.\n"
+    "</li><li><b>/mute</b> : mute playback in videochat.\n"
+    "</li><li><b>/unmute</b> : unmute playback in videochat.\n"
+    "</li><li><b>/queue</b> : view the list of upcoming tracks.\n"
+    "</li><li><b>/jump</b> : jump to a given time in track.\n"
+    "</li><li><b>/move</b> : move a queued track to another position.\n"
+    "</li><li><b>/clear</b> : clear all songs from queue.\n"
+    "</li><li><b>/remove</b> : remove a specific track from queue.\n"
+    "</li><li><b>/loop [1-10]</b> : repeat the currently playing song.\n"
+    "</li><li><b>/shuffle</b> : randomize the queued playlist.\n"
+    "</li><li><b>/seek [secs]</b> : forward seek to a specific time.\n"
+    "</li><li><b>/seekback [secs]</b> : reverse seek to a specific time.\n"
+    "</li><li><b>/speed</b> : modify playback speed (0.50x - 4.00x).\n"
+    "</li><li><b>/playmode</b> : control who can use /play cmd.\n"
+    "</li><li><b>/cmddelete</b> : toggle automatic deletion of bot commands.\n"
+    "</li><li><b>/join</b> : join the assistant to the voice chat.\n"
+    "</li><li><b>/live join|stop|status</b> : Gemini Live AI voice in the VC.\n"
+    "</li><li><b>/tem [1-30]</b> : pick the live-voice template (voice).\n"
+    "</li><li><b>/reload</b> : refresh the admin cache.</li></ul>\n"
     "\n"
     "Channel variants (e.g. /cpause, /cskip) act on the linked channel's "
     "voice chat.";
@@ -458,17 +484,17 @@ inline const char* kHelpAdmins =
 inline const char* kHelpOwner =
     "<h2>Owner Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/addsudo</b> : add a new sudo user to bot.\n"
-    "• <b>/delsudo</b> : remove a user from sudo list.\n"
-    "• <b>/blockuser [username | id]</b> : stop user from using bot.\n"
-    "• <b>/unblockuser [username | id]</b> : allow the blocked user.\n"
-    "• <b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
-    "• <b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
-    "• <b>/blacklisted</b> : show all blacklisted groups &amp; users.\n"
-    "• <b>/broadcast</b> : send a message to all chats.\n"
-    "• <b>/maintenance</b> : [enable | disable] maintenance mode.\n"
-    "• <b>/restart</b> : restart the bot.\n"
-    "• <b>/sh</b> : run shell commands.</blockquote>";
+    "<ul><li><b>/addsudo</b> : add a new sudo user to bot.\n"
+    "</li><li><b>/delsudo</b> : remove a user from sudo list.\n"
+    "</li><li><b>/blockuser [username | id]</b> : stop user from using bot.\n"
+    "</li><li><b>/unblockuser [username | id]</b> : allow the blocked user.\n"
+    "</li><li><b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
+    "</li><li><b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
+    "</li><li><b>/blacklisted</b> : show all blacklisted groups &amp; users.\n"
+    "</li><li><b>/broadcast</b> : send a message to all chats.\n"
+    "</li><li><b>/maintenance</b> : [enable | disable] maintenance mode.\n"
+    "</li><li><b>/restart</b> : restart the bot.\n"
+    "</li><li><b>/sh</b> : run shell commands.</li></ul>";
 
 inline const char* kHelpSudoers =
     "<h2>System &amp; Sudo Management</h2>\n"
@@ -476,24 +502,24 @@ inline const char* kHelpSudoers =
     "<blockquote><b>Manage logs, and administrative privileges of your "
     "bot.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Bot logs &amp; maintenance</b> :\n"
-    "• <b>/logs</b> : get real-time logs of the bot.\n"
-    "• <b>/logger</b> : [enable | disable] bot activity logging.\n"
-    "• <b>/maintenance</b> : [enable | disable] maintenance mode.\n"
-    "• <b>/eval</b> : execute code snippets.\n"
-    "• <b>/sh</b> : run shell commands.</blockquote>\n"
+    "<ul><li><b>Bot logs &amp; maintenance</b> :\n"
+    "</li><li><b>/logs</b> : get real-time logs of the bot.\n"
+    "</li><li><b>/logger</b> : [enable | disable] bot activity logging.\n"
+    "</li><li><b>/maintenance</b> : [enable | disable] maintenance mode.\n"
+    "</li><li><b>/eval</b> : execute code snippets.\n"
+    "</li><li><b>/sh</b> : run shell commands.</li></ul>\n"
     "\n"
     "<h2>Active Streams</h2>\n"
     "\n"
-    "<blockquote>• <b>/activevoice</b> : view ongoing audio sessions.\n"
-    "• <b>/ac</b> : view all combined active streams.</blockquote>\n"
+    "<ul><li><b>/activevoice</b> : view ongoing audio sessions.\n"
+    "</li><li><b>/ac</b> : view all combined active streams.</li></ul>\n"
     "\n"
-    "<blockquote>• <b>Sudo list management</b> :\n"
-    "• <b>/addsudo</b> : add a new sudo user to bot.\n"
-    "• <b>/rmsudo</b> : remove a user from sudo list.\n"
-    "• <b>/sudolist</b> : check all authorized sudo users.\n"
+    "<ul><li><b>Sudo list management</b> :\n"
+    "</li><li><b>/addsudo</b> : add a new sudo user to bot.\n"
+    "</li><li><b>/rmsudo</b> : remove a user from sudo list.\n"
+    "</li><li><b>/sudolist</b> : check all authorized sudo users.\n"
     "\n"
-    "• These commands are highly sensitive, use with care.</blockquote>";
+    "</li><li>These commands are highly sensitive, use with care.</li></ul>";
 
 inline const char* kHelpAuth =
     "<h2>Auth Users</h2>\n"
@@ -501,24 +527,24 @@ inline const char* kHelpAuth =
     "<blockquote><b>Auth users are granted admin privileges without "
     "requiring group admin status to manage streams.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>/auth [user]</b> : add user to authorized list.\n"
-    "• <b>/unauth [user]</b> : remove user from authorized list.\n"
-    "• <b>/authlist</b> : display all authorized members.</blockquote>";
+    "<ul><li><b>/auth [user]</b> : add user to authorized list.\n"
+    "</li><li><b>/unauth [user]</b> : remove user from authorized list.\n"
+    "</li><li><b>/authlist</b> : display all authorized members.</li></ul>";
 
 inline const char* kHelpBcast =
     "<h2>Broadcast Feature [only for sudoers]</h2>\n"
     "\n"
-    "<blockquote>• <b>/broadcast [message or reply]</b> : send to all "
+    "<ul><li><b>/broadcast [message or reply]</b> : send to all "
     "chats.\n"
     "\n"
-    "• <b>Modes</b> :\n"
+    "</li><li><b>Modes</b> :\n"
     "<b>-pin</b> : pin the message\n"
     "<b>-pinloud</b> : pin + notify members\n"
     "<b>-user</b> : broadcast to started users\n"
     "<b>-assistant</b> : send via assistant\n"
     "<b>-nobot</b> : don't send from bot\n"
     "\n"
-    "<b>Example:</b> /broadcast -user -pin testing broadcast</blockquote>";
+    "<b>Example:</b> /broadcast -user -pin testing broadcast</li></ul>";
 
 inline const char* kHelpRestrict =
     "<h2>Blacklist &amp; Global Ban</h2>\n"
@@ -526,65 +552,70 @@ inline const char* kHelpRestrict =
     "<blockquote><b>Restrict specific chats or users from using the bot "
     "globally.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Chat blacklist</b> :\n"
-    "• <b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
-    "• <b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
-    "• <b>/blacklisted</b> : show all blacklisted groups &amp; "
-    "users.</blockquote>\n"
+    "<ul><li><b>Chat blacklist</b> :\n"
+    "</li><li><b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
+    "</li><li><b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
+    "</li><li><b>/blacklisted</b> : show all blacklisted groups &amp; "
+    "users.</li></ul>\n"
     "\n"
-    "<blockquote>• <b>User block</b> :\n"
-    "• <b>/blockuser [username | id]</b> : stop user from using bot.\n"
-    "• <b>/unblockuser [username | id]</b> : allow the blocked user.\n"
-    "• <b>/blacklisted</b> : view the list of all blocked users.</blockquote>";
+    "<ul><li><b>User block</b> :\n"
+    "</li><li><b>/blockuser [username | id]</b> : stop user from using bot.\n"
+    "</li><li><b>/unblockuser [username | id]</b> : allow the blocked user.\n"
+    "</li><li><b>/blacklisted</b> : view the list of all blocked users.</li></ul>";
 
 inline const char* kHelpThumb =
     "<h2>Thumbnail Settings</h2>\n"
     "\n"
-    "<blockquote>• <b>/nothumb</b> : manage stream visual settings.\n"
+    "<ul><li><b>/nothumb</b> : manage stream visual settings.\n"
     "\n"
     "<b>Toggle album art display. Disabling it reduces data load and "
     "maintains a minimalist chat look.</b>\n"
     "\n"
-    "• <b>Options</b> :\n"
-    "• <b>enable</b> : display artwork with stream info.\n"
-    "• <b>disable</b> : send pure text-based updates.\n"
-    "• <b>close</b> : dismiss the configuration.\n"
+    "</li><li><b>Options</b> :\n"
+    "</li><li><b>enable</b> : display artwork with stream info.\n"
+    "</li><li><b>disable</b> : send pure text-based updates.\n"
+    "</li><li><b>close</b> : dismiss the configuration.\n"
     "\n"
-    "• Settings are saved individually per chat.</blockquote>";
+    "</li><li>Settings are saved individually per chat.</li></ul>";
 
 inline const char* kHelpStart =
     "<h2>Basic Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/start</b> : initialize the music service.\n"
-    "• <b>/help</b> : access the command guidelines.\n"
-    "• <b>/ping</b> : measure system latency and ping.\n"
-    "• <b>/repo</b> : get the source code repo.\n"
-    "• <b>/position</b> : show current track's timestamp.\n"
-    "• <b>/reload</b> : refresh admin data cache.\n"
-    "• <b>/settings</b> : adjust configuration options.\n"
-    "• <b>/lang</b> : select your preferred language.\n"
-    "• <b>/bug</b> : report an issue or problem.\n"
-    "• <b>/json</b> : show message JSON structure.\n"
-    "• <b>/sudolist</b> : view the list of sudo admins.\n"
-    "• <b>/stats</b> : view comprehensive bot metrics.</blockquote>";
+    "<ul><li><b>/start</b> : initialize the music service.\n"
+    "</li><li><b>/help</b> : access the command guidelines.\n"
+    "</li><li><b>/ping</b> : measure system latency and ping.\n"
+    "</li><li><b>/repo</b> : get the source code repo.\n"
+    "</li><li><b>/position</b> : show current track's timestamp.\n"
+    "</li><li><b>/reload</b> : refresh admin data cache.\n"
+    "</li><li><b>/settings</b> : adjust configuration options.\n"
+    "</li><li><b>/lang</b> : select your preferred language.\n"
+    "</li><li><b>/bug</b> : report an issue or problem.\n"
+    "</li><li><b>/json</b> : show message JSON structure.\n"
+    "</li><li><b>/sudolist</b> : view the list of sudo admins.\n"
+    "</li><li><b>/stats</b> : view comprehensive bot metrics.\n"
+    "</li><li><b>/play [song]</b> : play in a group voice chat.\n"
+    "</li><li><b>/queue</b> : upcoming tracks.\n"
+    "</li><li><b>/skip</b> : next track.\n"
+    "</li><li><b>/room</b> : shared listening room.\n"
+    "</li><li><b>/live join</b> : AI voice in the call.</li></ul>";
 
 inline const char* kHelpAutoplay =
     "<h2>Autoplay Control</h2>\n"
     "\n"
-    "<blockquote>• <b>/autoplay</b> : toggle the autoplay settings panel.\n"
-    "• <b>/skip</b> : play the next track in the autoplay queue.</blockquote>\n"
+    "<ul><li><b>/autoplay</b> : toggle the autoplay settings panel.\n"
+    "</li><li><b>/skip</b> : play the next track in the autoplay queue.</li></ul>\n"
     "\n"
     "<h2>What is Autoplay?</h2>\n"
     "\n"
-    "<blockquote><b>Autoplay seamlessly adds related tracks to the queue "
+    "<ul><li><b>Autoplay seamlessly adds related tracks to the queue "
     "based on your current playlist for non-stop music.</b>\n"
     "\n"
-    "• <b>Panel options</b> :\n"
-    "• <b>enable</b> : activate smart recommendations.\n"
-    "• <b>disable</b> : deactivate smart recommendations.\n"
-    "• <b>close</b> : exit the control panel.\n"
+    "</li><li><b>Panel options</b> :\n"
+    "</li><li><b>enable</b> : activate smart recommendations.\n"
+    "</li><li><b>disable</b> : deactivate smart recommendations.\n"
+    "</li><li><b>close</b> : exit the control panel.\n"
     "\n"
-    "• <b>Note</b> : requires at least one active song to function.</blockquote>";
+    "</li><li><b>Note</b> : requires at least one active song to function.</li></ul>";
 
 inline const char* kHelpPlaylist =
     "<h2>Playlist Commands</h2>\n"
@@ -592,12 +623,12 @@ inline const char* kHelpPlaylist =
     "<blockquote><b>Create, organize, and manage your personal "
     "playlists.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>/createplaylist</b> : create a new playlist.\n"
-    "• <b>/deleteplaylist</b> : delete one of your playlists.\n"
-    "• <b>/addtoplaylist</b> : add a track to a playlist.\n"
-    "• <b>/removefromplaylist</b> : remove a track from a playlist.\n"
-    "• <b>/playlistinfo</b> : display information about a playlist.\n"
-    "• <b>/myplaylists</b> : list all of your playlists.</blockquote>\n"
+    "<ul><li><b>/createplaylist</b> : create a new playlist.\n"
+    "</li><li><b>/deleteplaylist</b> : delete one of your playlists.\n"
+    "</li><li><b>/addtoplaylist</b> : add a track to a playlist.\n"
+    "</li><li><b>/removefromplaylist</b> : remove a track from a playlist.\n"
+    "</li><li><b>/playlistinfo</b> : display information about a playlist.\n"
+    "</li><li><b>/myplaylists</b> : list all of your playlists.</li></ul>\n"
     "\n"
     "Your personal playlist: <code>/addplaylist [song]</code> saves a song, "
     "<code>/playlist</code> lists it, <code>/playplaylist</code> plays it "
@@ -606,11 +637,11 @@ inline const char* kHelpPlaylist =
 inline const char* kHelpVclogs =
     "<h2>VC Logger Module</h2>\n"
     "\n"
-    "<blockquote>• <b>/vclogger [on|off]</b> : toggle join / leave alerts.\n"
-    "• <b>/vcstatus</b> : verify the current logger state.\n"
+    "<ul><li><b>/vclogger [on|off]</b> : toggle join / leave alerts.\n"
+    "</li><li><b>/vcstatus</b> : verify the current logger state.\n"
     "\n"
-    "• Tracks user IDs during VC activity.\n"
-    "• Alerts are cleaned automatically after 5 sec.</blockquote>";
+    "</li><li>Tracks user IDs during VC activity.\n"
+    "</li><li>Alerts are cleaned automatically after 5 sec.</li></ul>";
 
 inline const char* kHelpInline =
     "<h2>Bot Play Button Details</h2>\n"
@@ -618,18 +649,18 @@ inline const char* kHelpInline =
     "<blockquote><b>Manage your music playback directly through inline "
     "buttons with ease.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Playback controls</b> :\n"
-    "• <b>Resume</b> : resume the paused stream.\n"
-    "• <b>Pause</b> : pause the ongoing stream.\n"
-    "• <b>Replay</b> : replay the current song from start.\n"
-    "• <b>Skip</b> : skip the current track and play next.\n"
-    "• <b>Stop</b> : stop the playback and clear queue.\n"
+    "<ul><li><b>Playback controls</b> :\n"
+    "</li><li><b>Resume</b> : resume the paused stream.\n"
+    "</li><li><b>Pause</b> : pause the ongoing stream.\n"
+    "</li><li><b>Replay</b> : replay the current song from start.\n"
+    "</li><li><b>Skip</b> : skip the current track and play next.\n"
+    "</li><li><b>Stop</b> : stop the playback and clear queue.\n"
     "\n"
-    "• <b>Seek and navigation</b> :\n"
-    "• <b>-15s</b> : seek backward by 15 seconds.\n"
-    "• <b>15s+</b> : seek forward by 15 seconds.\n"
+    "</li><li><b>Seek and navigation</b> :\n"
+    "</li><li><b>-15s</b> : seek backward by 15 seconds.\n"
+    "</li><li><b>15s+</b> : seek forward by 15 seconds.\n"
     "\n"
-    "• All buttons only for group admins.</blockquote>\n"
+    "</li><li>All buttons only for group admins.</li></ul>\n"
     "\n"
     "Send a music link to download it. Add <b>re</b> after the link to "
     "force re-download. In inline mode, type <code>@{bot} </code> followed "
@@ -642,16 +673,16 @@ inline const char* kHelpInline =
 inline const char* kHelpRadio =
     "<h2>Radio Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/new</b> : create your radio.\n"
-    "• <b>/destroy</b> : destroy your radio.\n"
-    "• <b>/manage</b> : check your radio status.\n"
-    "• <b>/play [song|URL]</b> : play a song or stream.\n"
-    "• <b>/pause</b> / <b>/resume</b> : pause / resume playback.\n"
-    "• <b>/skip</b> : skip the current song.\n"
-    "• <b>/stop</b> : stop the player.\n"
-    "• <b>/queue</b> : view the radio queue.\n"
-    "• <b>/autoplay [on|off]</b> : toggle autoplay.\n"
-    "• <b>/loop [queue|single|none]</b> : set the loop type.</blockquote>";
+    "<ul><li><b>/new</b> : create your radio.\n"
+    "</li><li><b>/destroy</b> : destroy your radio.\n"
+    "</li><li><b>/manage</b> : check your radio status.\n"
+    "</li><li><b>/play [song|URL]</b> : play a song or stream.\n"
+    "</li><li><b>/pause</b> / <b>/resume</b> : pause / resume playback.\n"
+    "</li><li><b>/skip</b> : skip the current song.\n"
+    "</li><li><b>/stop</b> : stop the player.\n"
+    "</li><li><b>/queue</b> : view the radio queue.\n"
+    "</li><li><b>/autoplay [on|off]</b> : toggle autoplay.\n"
+    "</li><li><b>/loop [queue|single|none]</b> : set the loop type.</li></ul>";
 
 inline const char* kSearchHelp =
     "You can search for tracks, albums and playlists.\n"
@@ -683,6 +714,11 @@ inline std::string helpTopicText(const std::string& topic) {
     if (topic == "vclogs") return kHelpVclogs;
     if (topic == "inline") return kHelpInline;
     if (topic == "radio") return kHelpRadio;
+    if (topic == "queue") return kHelpQueue;
+    if (topic == "rooms") return kHelpRooms;
+    if (topic == "live") return kHelpLive;
+    if (topic == "compass") return kHelpCompass;
+    if (topic == "settings") return kHelpSettings;
     if (topic == "search") return kSearchHelp;
     return "";
 }
@@ -704,6 +740,11 @@ inline std::string helpTopicTitle(const std::string& topic) {
     if (topic == "vclogs") return "VC Logger";
     if (topic == "inline") return "Playback Buttons";
     if (topic == "radio") return "Radio Commands";
+    if (topic == "queue") return "Queue";
+    if (topic == "rooms") return "Rooms & Mini App";
+    if (topic == "live") return "Live Voice";
+    if (topic == "compass") return "Compass & Picks";
+    if (topic == "settings") return "Settings";
     if (topic == "search") return "Search Commands";
     return "";
 }

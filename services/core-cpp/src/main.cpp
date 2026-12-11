@@ -159,8 +159,7 @@ parlay::TgUser tdUser(parlay::TdLibClient& bot, int64_t user_id,
     if (!resp.isNull() && !parlay::TdLibClient::isError(resp)) {
         const parlay::Json* fn = resp.find("first_name");
         if (fn) user.first_name = fn->asString();
-        const parlay::Json* un = resp.find("username");
-        if (un) user.username = un->asString();
+        user.username = parlay::TdLibClient::usernameFromUserJson(resp);
         const parlay::Json* ty = resp.find("type");
         const parlay::Json* tt = ty ? ty->find("@type") : nullptr;
         user.is_bot = tt && tt->asString() == "userTypeBot";
@@ -461,6 +460,7 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         cq.id = tdIdString(id);
         const parlay::Json* uid = upd.find("sender_user_id");
         cq.from.id = uid ? uid->asInt() : 0;
+        if (cq.from.id != 0) cq.from = tdUser(bot, cq.from.id, cache);
         const parlay::Json* chat_id = upd.find("chat_id");
         cq.chat_id = chat_id ? chat_id->asInt() : 0;
         const parlay::Json* mid = upd.find("message_id");

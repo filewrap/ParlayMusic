@@ -573,8 +573,7 @@ bool TdLibClient::getMe(int64_t& id_out, std::string& username_out) {
         return false;
     }
     id_out = id->asInt();
-    const Json* username = resp.find("username");
-    username_out = username ? username->asString() : std::string();
+    username_out = usernameFromUserJson(resp);
     return true;
 }
 

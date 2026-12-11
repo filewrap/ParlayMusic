@@ -343,17 +343,30 @@ int main() {
     CHECK(contains(kStartPm, "Parlay") || contains(kStartPm, "music"),
           "kStartPm: mentions the bot");
     {
-        std::string start = fmt(kStartPm, {{"user", "Kailash"},
-                                           {"bot", "IshitaMusicBot"}});
+        std::string start = fmt(kStartPm, {{"user", "Kailash"}});
         CHECK(contains(start, "Hey Kailash"), "kStartPm: {user} fills");
-        CHECK(!contains(start, "{user}") && !contains(start, "{bot}"),
-              "kStartPm: no placeholder survives fmt");
-        CHECK(contains(start, "@IshitaMusicBot"),
-              "kStartPm: bot username fills");
-        CHECK(contains(start, "<details>") && contains(start, "<mark>"),
-              "kStartPm: rich details + badge marks present");
-        std::string help = fmt(kHelpMenu, {{"support", "https://t.me/x"}});
-        CHECK(!contains(help, "{support}"), "kHelpMenu: {support} fills");
+        CHECK(!contains(start, "{") && !contains(start, "add @ "),
+              "kStartPm: no placeholder or empty username survives");
+        CHECK(!contains(start, "<mark>") && !contains(start, "<details>") &&
+                  !contains(start, "<blockquote>"),
+              "kStartPm: clean card, no highlight/details/blockquote");
+        auto kb = startPmKeyboard("IshitaMusicBot", "", "", "");
+        CHECK(kb.size() == 2, "startPmKeyboard: Add + Help only");
+        CHECK(startPmKeyboard("", "", "", "").size() == 1,
+              "startPmKeyboard: no broken Add link without username");
+        for (const char* topic :
+             {"start", "play", "queue", "rooms", "live", "compass",
+              "settings", "admins"}) {
+            std::string page = fmt(helpTopicText(topic),
+                                   {{"bot", "IshitaMusicBot"}});
+            CHECK(!page.empty() && !contains(page, "{") &&
+                      !contains(page, "add @ "),
+                  "help topic: filled, no placeholder survives");
+            CHECK(!helpTopicTitle(topic).empty(),
+                  "help topic: title present");
+        }
+        CHECK(contains(helpTopicText("start"), "<li>"),
+              "help basic: real list items, not stuffed blockquote");
     }
     CHECK(contains(fmt(kSettingsText, {{"title", "G"}, {"id", "-1001"}}),
                   "Group:"),

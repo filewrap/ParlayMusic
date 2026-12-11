@@ -160,6 +160,25 @@ public:
     // phone/code/password/token at all. Virtual: see the seam note above.
     virtual bool authorize(double timeout_sec = 60.0);
 
+    // Username from a TDLib user object. Layer 232 has no flat
+    // "username" field: it is usernames.active_usernames[0] (with
+    // editable_username as the settable one). Reading resp["username"]
+    // silently yielded "" live ("add @ to your group", empty
+    // Add-to-Group link). Flat field kept as fallback.
+    static std::string usernameFromUserJson(const Json& user) {
+        if (const Json* un = user.find("username"))
+            if (!un->asString().empty()) return un->asString();
+        const Json* uns = user.find("usernames");
+        if (!uns) return std::string();
+        if (const Json* active = uns->find("active_usernames"))
+            if (active->isArray() && active->size() > 0)
+                if (const Json* first = active->at(0))
+                    if (!first->asString().empty()) return first->asString();
+        if (const Json* ed = uns->find("editable_username"))
+            return ed->asString();
+        return std::string();
+    }
+
     // getMe on this session: fills the account's user id and username
     // from the TDLib user object. False + lastError() on any failure
     // (including a TDLib error object — the exact message is kept).

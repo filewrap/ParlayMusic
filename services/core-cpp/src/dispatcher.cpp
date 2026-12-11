@@ -1033,12 +1033,21 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
     }
     if (!checkRateLimit(ctx)) return;
 
+    bool known_wrong_scope = false;
+    Scope known_scope = Scope::Any;
     for (const auto& r : routes_) {
         if (std::find(r.cmds.begin(), r.cmds.end(), ctx.command) ==
             r.cmds.end())
             continue;
-        if (r.scope == Scope::Group && !isGroup(ctx)) continue;
-        if (r.scope == Scope::Private && !isPrivate(ctx)) continue;
+        if ((r.scope == Scope::Group && !isGroup(ctx)) ||
+            (r.scope == Scope::Private && !isPrivate(ctx))) {
+            // Real command, wrong chat type: remember it so the
+            // fallthrough answers honestly instead of the misleading
+            // "Command /play doesn't exist" a DM /play used to get.
+            known_wrong_scope = true;
+            known_scope = r.scope;
+            continue;
+        }
         // Perm gates fail silently (NoxBeats dispatch_message).
         if (r.perm == Perm::Sudo && !isSudo(msg.from.id)) return;
         if (r.perm == Perm::Owner && !isOwner(msg.from.id)) return;
@@ -1092,6 +1101,31 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 scheduleDelete(msg.chat.id, msg.message_id, mins);
         }
         return;  // first match wins
+    }
+    if (known_wrong_scope) {
+        std::string cmd = "/" + ctx.command;
+        if (known_scope == Scope::Group) {
+            replyHtml(ctx,
+                      "<b>" + ui_texts::htmlEscape(cmd) +
+                          " works in a group voice chat.</b>\n"
+                          "\n"
+                          "Add me to a group, start a voice chat there, "
+                          "then run <code>" +
+                          ui_texts::htmlEscape(cmd) +
+                          "</code> in that group. The assistant joins "
+                          "the call and plays.\n"
+                          "\n"
+                          "Here in DM, try /room for a shared listening "
+                          "room, or /help for everything else.");
+        } else {
+            replyHtml(ctx,
+                      "<b>" + ui_texts::htmlEscape(cmd) +
+                          " works in DM.</b>\n"
+                          "\n"
+                          "Open a private chat with me and run it "
+                          "there.");
+        }
+        return;
     }
     // Unknown command: the refined §3 reply (row C92) — the command
     // doesn't exist, use /help. Never silent, never a crash. The
@@ -3228,22 +3262,7 @@ void Dispatcher::onStart(const CommandContext& ctx) {
     // Deep links: /start help | /start pm_help -> the help menu.
     if (arg == "help" || arg == "pm_help") {
         if (isPrivate(ctx)) {
-            replyRich(ctx, rich_ui::helpCard(
-                           "Help Menu",
-                           "Browse commands by category using the "
-                           "buttons below. Run /help <command> for "
-                           "detailed help for any single command.",
-                           {{"Public",
-                             "Play, queue, search, lyrics and playlist "
-                             "commands for everyone."},
-                            {"Admin",
-                             "Playback control, settings and auth "
-                             "management for group admins."},
-                            {"Sudo and Owner",
-                             "Broadcast, maintenance and owner-only "
-                             "controls."}},
-                           ui_texts::helpMenuKeyboard(),
-                           helpMenuText()));
+            replyKb(ctx, helpMenuText(), ui_texts::helpMenuKeyboard());
         } else {
             replyHtml(ctx, ui_texts::kHelpGroup);
         }
@@ -3350,7 +3369,9 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
     if (!arg.empty()) {
         // /help <topic> or /help <command>: topic pages first, then
         // the per-command table (§3).
-        std::string topic_text = ui_texts::helpTopicText(arg);
+        std::string topic_text = ui_texts::fmt(
+            ui_texts::helpTopicText(arg),
+            {{"bot", ui_texts::htmlEscape(bot_username_)}});
         if (!topic_text.empty()) {
             replyKb(ctx, topic_text, ui_texts::helpTopicKeyboard());
             return;
@@ -3364,22 +3385,7 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
                                      {{"cmd", ui_texts::htmlEscape(arg)}}));
         return;
     }
-    replyRich(ctx, rich_ui::helpCard(
-                           "Help Menu",
-                           "Browse commands by category using the "
-                           "buttons below. Run /help <command> for "
-                           "detailed help for any single command.",
-                           {{"Public",
-                             "Play, queue, search, lyrics and playlist "
-                             "commands for everyone."},
-                            {"Admin",
-                             "Playback control, settings and auth "
-                             "management for group admins."},
-                            {"Sudo and Owner",
-                             "Broadcast, maintenance and owner-only "
-                             "controls."}},
-                           ui_texts::helpMenuKeyboard(),
-                           helpMenuText()));
+    replyKb(ctx, helpMenuText(), ui_texts::helpMenuKeyboard());
 }
 
 // --- handlers: playback ------------------------------------------------------
@@ -9743,7 +9749,9 @@ void Dispatcher::cbHelp(const TgCallbackQuery& cq,
         editCbCard(cq, helpMenuText(), ui_texts::helpMenuKeyboard());
         return;
     }
-    std::string text = ui_texts::helpTopicText(topic);
+    std::string text = ui_texts::fmt(
+        ui_texts::helpTopicText(topic),
+        {{"bot", ui_texts::htmlEscape(bot_username_)}});
     if (text.empty()) {
         answerCb(cq, ui_texts::kHelpUnknownCategory, true);
         return;
@@ -12361,9 +12369,8 @@ std::string TdLibTelegramSender::getUserMention(int64_t user_id) {
     if (resp.isNull() || TdLibClient::isError(resp))
         return std::to_string(user_id);
     const Json* first = resp.find("first_name");
-    const Json* username = resp.find("username");
     std::string name = first ? first->asString() : "";
-    std::string uname = username ? username->asString() : "";
+    std::string uname = TdLibClient::usernameFromUserJson(resp);
     if (name.empty()) return std::to_string(user_id);
     if (!uname.empty()) return name + " (@" + uname + ")";
     return name;
