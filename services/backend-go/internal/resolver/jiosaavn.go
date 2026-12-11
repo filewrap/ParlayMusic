@@ -24,6 +24,8 @@ package resolver
 
 import (
 	"context"
+	"crypto/des"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"strings"
@@ -124,6 +126,119 @@ func jioSaavnTrack(r jioSaavnRaw) Track {
 	return t
 }
 
+
+// --- Official JioSaavn API (primary; proxy URLs 404 from VPS) ---
+// The jsvn-tgvc proxy returns unsigned aac.saavncdn.com URLs that
+// 404 from this host (verified 2026-12-11, every quality, any
+// headers). The official api.php search + song.getDetails +
+// DES-ECB decrypt of encrypted_media_url (key "38346591", the
+// well-known web-player key) yields a signed CDN URL that streams
+// at full speed from the VPS (320k: 512KiB in 75ms measured).
+const jioSaavnOfficialBase = "https://www.jiosaavn.com/api.php?_format=json&_marker=0&api_version=4&ctx=web6dot0"
+
+var jioSaavnHeaders = map[string]string{
+	"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+	"Referer":    "https://www.jiosaavn.com/",
+}
+
+type jioOfficialSong struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle"`
+	Image    string `json:"image"`
+	PermaURL string `json:"perma_url"`
+	MoreInfo struct {
+		Duration          any    `json:"duration"`
+		EncryptedMediaURL string `json:"encrypted_media_url"`
+		Has320            string `json:"320kbps"`
+	} `json:"more_info"`
+}
+
+func decryptJioSaavnURL(enc string) string {
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil || len(raw) == 0 || len(raw)%8 != 0 {
+		return ""
+	}
+	c, err := des.NewCipher([]byte("38346591"))
+	if err != nil {
+		return ""
+	}
+	pt := make([]byte, len(raw))
+	for i := 0; i < len(raw); i += 8 {
+		c.Decrypt(pt[i:i+8], raw[i:i+8])
+	}
+	u := strings.TrimRight(string(pt), "\x00\x01\x02\x03\x04\x05\x06\x07\x08")
+	// Decrypted URL is the 96k variant; upgrade quality in path.
+	if strings.Contains(u, "_96.mp4") {
+		u = strings.Replace(u, "_96.mp4", "_320.mp4", 1)
+	}
+	return u
+}
+
+func (s jioOfficialSong) track() Track {
+	durSec := ParseDuration(s.MoreInfo.Duration)
+	artist := s.Subtitle
+	if i := strings.Index(artist, " - "); i > 0 {
+		artist = artist[:i]
+	}
+	if artist == "" {
+		artist = "Unknown"
+	}
+	img := strings.Replace(s.Image, "150x150", "500x500", 1)
+	return Track{
+		ID: "jsvn:" + s.ID, Title: cleanTitle(s.Title), Artist: artist,
+		Source: string(SourceJioSaavn), DurationSec: int64(durSec),
+		DurationStr: FormatDurationStr(durSec, false),
+		URL: s.PermaURL, Thumbnail: img,
+		StreamURL: decryptJioSaavnURL(s.MoreInfo.EncryptedMediaURL),
+	}
+}
+
+func (j *JioSaavnResolver) officialSearch(ctx context.Context, query string, limit int) ([]Track, error) {
+	u := jioSaavnOfficialBase + "&__call=search.getResults&p=1&n=" +
+		fmt.Sprint(limit) + "&q=" + url.QueryEscape(query)
+	var data struct {
+		Results []jioOfficialSong `json:"results"`
+	}
+	if err := getJSON(ctx, u, jioSaavnHeaders, &data); err != nil {
+		return nil, err
+	}
+	if len(data.Results) == 0 {
+		return nil, engineUnavailable(SourceJioSaavn, "no JioSaavn results for %q", query)
+	}
+	// Search payload has no encrypted_media_url: fetch details per id.
+	ids := make([]string, len(data.Results))
+	for i, r := range data.Results {
+		ids[i] = r.ID
+	}
+	details, err := j.officialDetails(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return details, nil
+}
+
+func (j *JioSaavnResolver) officialDetails(ctx context.Context, ids []string) ([]Track, error) {
+	u := jioSaavnOfficialBase + "&__call=song.getDetails&pids=" +
+		url.QueryEscape(strings.Join(ids, ","))
+	var data struct {
+		Songs []jioOfficialSong `json:"songs"`
+	}
+	if err := getJSON(ctx, u, jioSaavnHeaders, &data); err != nil {
+		return nil, err
+	}
+	var tracks []Track
+	for _, s := range data.Songs {
+		if t := s.track(); t.StreamURL != "" {
+			tracks = append(tracks, t)
+		}
+	}
+	if len(tracks) == 0 {
+		return nil, engineUnavailable(SourceJioSaavn, "JioSaavn details carried no stream URL")
+	}
+	return tracks, nil
+}
+
 // Resolve handles jsvn:<id>, a bare JioSaavn id, or free text
 // (top search hit).
 func (j *JioSaavnResolver) Resolve(ctx context.Context, query string) (Track, error) {
@@ -140,6 +255,9 @@ func (j *JioSaavnResolver) Resolve(ctx context.Context, query string) (Track, er
 			return t, nil
 		}
 		// Not an id after all: fall through to search.
+	}
+	if tracks, err := j.officialSearch(ctx, q, 1); err == nil && len(tracks) > 0 {
+		return tracks[0], nil
 	}
 	tracks, err := j.Search(ctx, q, 1)
 	if err != nil {
@@ -161,6 +279,9 @@ func (j *JioSaavnResolver) Search(ctx context.Context, query string, limit int) 
 	q := strings.TrimSpace(strings.TrimPrefix(query, "jiosaavn:"))
 	if q == "" {
 		return nil, engineUnavailable(SourceJioSaavn, "empty search query")
+	}
+	if tracks, err := j.officialSearch(ctx, q, limit); err == nil {
+		return tracks, nil
 	}
 	var errs []string
 	for _, base := range jioSaavnBases {
@@ -203,6 +324,9 @@ func (j *JioSaavnResolver) Search(ctx context.Context, query string, limit int) 
 
 // resolveSong runs one /song?id= call (0.32 s measured).
 func (j *JioSaavnResolver) resolveSong(ctx context.Context, id string) (Track, error) {
+	if tracks, err := j.officialDetails(ctx, []string{id}); err == nil && len(tracks) > 0 {
+		return tracks[0], nil
+	}
 	var errs []string
 	for _, base := range jioSaavnBases {
 		var songURL string

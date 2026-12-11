@@ -74,13 +74,16 @@ const mixPickerTimeout = 30 * time.Second
 // newMixPicker builds the autoplay picker around the registry.
 func newMixPicker(reg *resolver.Registry) room.Picker {
 	return func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
-		videoID := mixVideoID(last)
-		if videoID == "" {
-			// Only YouTube tracks autoplay (all three engines).
-			return model.Track{}, nil
-		}
 		ctx, cancel := context.WithTimeout(ctx, mixPickerTimeout)
 		defer cancel()
+		videoID := mixVideoID(last)
+		if videoID == "" {
+			// Non-YouTube seed (JioSaavn/NetEase — the normal
+			// ladder result now): autoplay used to stop dead
+			// here. Similar-search through the registry ladder
+			// and pick a different track by same artist/title.
+			return pickSimilarViaLadder(ctx, reg, last, exclude)
+		}
 		var lastErr error
 		anyFetched := false
 		// Tier 1: YouTube radio mix.
@@ -323,4 +326,58 @@ func digMix(node any, keys ...string) any {
 		cur = m[k]
 	}
 	return cur
+}
+
+// pickSimilarViaLadder is the autoplay tier for non-YouTube seeds:
+// search "<artist> <title>" variants on JioSaavn/NetEase, filter
+// excluded + the seed itself, shuffle top candidates, resolve
+// first playable. Keeps the call joined; advance binds it.
+func pickSimilarViaLadder(ctx context.Context, reg *resolver.Registry, last model.Track, exclude map[string]bool) (model.Track, error) {
+	queries := []string{}
+	if last.Artist != "" && last.Artist != "Unknown" {
+		queries = append(queries, last.Artist+" songs", last.Artist)
+	}
+	if t := cleanTitleForSimilar(last.Title); t != "" {
+		queries = append(queries, t+" similar songs")
+	}
+	var cands []model.Track
+	seen := map[string]bool{last.ID: true}
+	for _, q := range queries {
+		for _, src := range []resolver.Source{resolver.SourceJioSaavn, resolver.SourceNetEase} {
+			results, err := reg.Search(ctx, src, q, 8)
+			if err != nil {
+				continue
+			}
+			for _, t := range results {
+				if t.ID == "" || seen[t.ID] || exclude[t.ID] {
+					continue
+				}
+				seen[t.ID] = true
+				cands = append(cands, t)
+			}
+		}
+		if len(cands) >= 8 {
+			break
+		}
+	}
+	if len(cands) == 0 {
+		// Last resort: free-text ladder resolve of artist query.
+		if len(queries) > 0 {
+			if t, err := reg.Resolve(ctx, queries[0]); err == nil &&
+				t.ID != "" && t.ID != last.ID && t.StreamURL != "" {
+				return t, nil
+			}
+		}
+		return model.Track{}, nil
+	}
+	rand.Shuffle(len(cands), func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
+	for _, c := range cands {
+		if c.StreamURL != "" {
+			return c, nil
+		}
+		if t, err := reg.ResolveTrack(ctx, c); err == nil && t.StreamURL != "" {
+			return t, nil
+		}
+	}
+	return model.Track{}, nil
 }

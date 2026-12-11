@@ -30,7 +30,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
+	"sync"
 	"strings"
 	"time"
 
@@ -155,7 +157,9 @@ type Registry struct {
 	cache       *Cache
 	// Typed handles for the resolvers Configure() wires [backend]
 	// values into (Q10); the map above is the dispatch table.
-	youtube   *YouTubeResolver
+	healthMu sync.Mutex
+	health   map[Source]*sourceHealth
+	youtube  *YouTubeResolver
 	deezer    *DeezerResolver
 	navidrome *NavidromeResolver
 	soulseek  *SoulseekResolver
@@ -217,6 +221,104 @@ func (r *Registry) POStatus(ctx context.Context) pot.Status {
 	return r.youtube.POStatus(ctx)
 }
 
+
+// --- Source health memory ---
+// Free-text ladder used to repeat the full failure chain every
+// play (YouTube bot-check -> JioSaavn 404 -> NetEase, ~9s wasted,
+// 2026-12-11). Health persists per source: last success tried
+// first, failures backed off 30m then re-probed. Persisted to
+// $PARLAY_DATA_DIR/source-health.json so restarts keep it.
+type sourceHealth struct {
+	Successes   int64 `json:"successes"`
+	Failures    int64 `json:"failures"`
+	LastSuccess int64 `json:"last_success_unix"`
+	LastFailure int64 `json:"last_failure_unix"`
+}
+
+const sourceBackoff = 30 * time.Minute
+
+func (r *Registry) healthPath() string {
+	dir := os.Getenv("PARLAY_DATA_DIR")
+	if dir == "" {
+		dir = "data"
+	}
+	return filepath.Join(dir, "source-health.json")
+}
+
+func (r *Registry) loadHealth() {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if r.health != nil {
+		return
+	}
+	r.health = map[Source]*sourceHealth{}
+	if data, err := os.ReadFile(r.healthPath()); err == nil {
+		_ = json.Unmarshal(data, &r.health)
+	}
+}
+
+func (r *Registry) recordHealth(src Source, ok bool) {
+	r.loadHealth()
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	h := r.health[src]
+	if h == nil {
+		h = &sourceHealth{}
+		r.health[src] = h
+	}
+	if ok {
+		h.Successes++
+		h.LastSuccess = time.Now().Unix()
+	} else {
+		h.Failures++
+		h.LastFailure = time.Now().Unix()
+	}
+	if data, err := json.Marshal(r.health); err == nil {
+		_ = os.MkdirAll(filepath.Dir(r.healthPath()), 0o755)
+		_ = os.WriteFile(r.healthPath(), data, 0o644)
+	}
+}
+
+// ladderOrder sorts free-text sources: backed-off (failed within
+// TTL and no success since) last, then most recent success first.
+// Default preference jiosaavn > netease > deezer > youtube breaks
+// ties (Hindi catalogue + no bot-check first).
+func (r *Registry) ladderOrder() []Source {
+	r.loadHealth()
+	def := []Source{SourceJioSaavn, SourceNetEase, SourceDeezer, SourceYouTube}
+	rank := map[Source]int{}
+	for i, s := range def {
+		rank[s] = i
+	}
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	now := time.Now().Unix()
+	backedOff := func(src Source) bool {
+		h := r.health[src]
+		return h != nil && h.LastFailure > h.LastSuccess &&
+			now-h.LastFailure < int64(sourceBackoff.Seconds())
+	}
+	sort.SliceStable(def, func(i, j int) bool {
+		bi, bj := backedOff(def[i]), backedOff(def[j])
+		if bi != bj {
+			return bj
+		}
+		hi, hj := r.health[def[i]], r.health[def[j]]
+		var si, sj int64
+		if hi != nil {
+			si = hi.LastSuccess
+		}
+		if hj != nil {
+			sj = hj.LastSuccess
+		}
+		if si != sj {
+			return si > sj
+		}
+		return rank[def[i]] < rank[def[j]]
+	})
+	return def
+}
+
 // SetCache installs the TTL-aware resolved-track cache (nil
 // disables caching). main.go installs it once at boot, after the
 // store opens; a Registry without a cache resolves every query
@@ -255,21 +357,13 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 		}
 	}
 	src := ClassifyQuery(query)
-	res, err := r.ResolverFor(src)
-	if err != nil {
-		LogResolve(src, start, err)
-		return Track{}, err
-	}
-	track, err := res.Resolve(ctx, query)
-	if err != nil && src == SourceYouTube && ExtractYouTubeID(query) == "" &&
+	if src == SourceYouTube && ExtractYouTubeID(query) == "" &&
 		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(query)), "youtube:") {
-		// Free-text ladder fallback (2026-12-11 live: YouTube
-		// LOGIN_REQUIRED bot-checks the VPS IP on every client,
-		// PO token or not, so /play mehrama died metadata-only).
-		// A free-text query is a song name, not a YouTube
-		// commitment: try the other configured sources in ladder
-		// order before failing. URL/id queries stay YouTube-only.
-		for _, alt := range []Source{SourceJioSaavn, SourceNetEase, SourceDeezer} {
+		// Free-text: a song name, not a YouTube commitment. Try
+		// sources in health order (last working first, failures
+		// backed off) — no repeating the full failure chain.
+		var lastErr error
+		for _, alt := range r.ladderOrder() {
 			ares, aerr := r.ResolverFor(alt)
 			if aerr != nil {
 				continue
@@ -277,16 +371,32 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 			atrack, aerr := ares.Resolve(ctx, query)
 			if aerr == nil && atrack.StreamURL != "" &&
 				verifyStreamURL(ctx, atrack.StreamURL) {
-				log.Printf("resolve: youtube failed (%v); %s ladder fallback ok for %q", err, alt, query)
+				r.recordHealth(alt, true)
+				log.Printf("resolve: %s ladder ok for %q", alt, query)
 				if r.cache != nil {
 					r.cache.Put(atrack)
 				}
 				LogResolve(alt, start, nil)
 				return atrack, nil
 			}
-			log.Printf("resolve: %s ladder fallback failed for %q: %v", alt, query, aerr)
+			r.recordHealth(alt, false)
+			if aerr != nil {
+				lastErr = aerr
+			} else {
+				lastErr = fmt.Errorf("%s stream did not serve bytes", alt)
+			}
+			log.Printf("resolve: %s ladder failed for %q: %v", alt, query, lastErr)
 		}
+		LogResolve(src, start, lastErr)
+		return Track{}, lastErr
 	}
+	res, err := r.ResolverFor(src)
+	if err != nil {
+		LogResolve(src, start, err)
+		return Track{}, err
+	}
+	track, err := res.Resolve(ctx, query)
+	r.recordHealth(src, err == nil && track.StreamURL != "")
 	if err == nil && r.cache != nil {
 		r.cache.Put(track)
 	}
