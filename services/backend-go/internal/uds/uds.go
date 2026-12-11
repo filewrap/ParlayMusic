@@ -488,6 +488,13 @@ func (s *Server) handleRequest(c *conn, env envelope) {
 	if deadlineMs <= 0 {
 		deadlineMs = 30000
 	}
+	// vc.play carries resolve + join + initial stream buffer +
+	// first frames; 30s total proved too small live (2026-12-11:
+	// resolve 10.9s, spool ate the rest). Floor it at 120s.
+	if (req.Action == "vc.play" || req.Action == "vc.play_next" ||
+		req.Action == "vc.play_file") && deadlineMs < 120000 {
+		deadlineMs = 120000
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(deadlineMs)*time.Millisecond)
 	defer cancel()
 

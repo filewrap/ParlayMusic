@@ -637,27 +637,40 @@ func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts ds
 // WAV "RIFF").
 func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		// The body must outlive the vc.play request deadline: playback
+		// streams for minutes after the handler returns. Detach from
+		// the request context (own 10m cap); the returned reader's
+		// Close cancels it.
+		spoolCtx, spoolCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		var resp *http.Response
 		for attempt := 0; ; attempt++ {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+			req, err := http.NewRequestWithContext(spoolCtx, http.MethodGet, source, nil)
 			if err != nil {
+				spoolCancel()
 				return nil, fmt.Errorf("open stream URL: %w", err)
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+			if u, perr := url.Parse(source); perr == nil && (strings.HasSuffix(u.Hostname(), "music.126.net") || strings.HasSuffix(u.Hostname(), "music.163.com")) {
+				req.Header.Set("Referer", "https://music.163.com/")
 			}
 			resp, err = http.DefaultClient.Do(req)
 			if err != nil {
+				spoolCancel()
 				return nil, fmt.Errorf("open stream URL: %w", err)
 			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return validateMediaStream(resp.Body, source)
+				return validateMediaStream(ctx, resp.Body, source, spoolCancel)
 			}
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusForbidden || attempt >= 4 {
 				log.Printf("voice: open stream URL: HTTP %d (%s)", resp.StatusCode, streamURLShort(source))
+				spoolCancel()
 				return nil, fmt.Errorf("open stream URL: HTTP %d", resp.StatusCode)
 			}
 			log.Printf("voice: open stream URL: HTTP 403 on fresh signed URL, retry %d/4 in 2s", attempt+1)
 			select {
 			case <-ctx.Done():
+				spoolCancel()
 				return nil, fmt.Errorf("open stream URL: %w", ctx.Err())
 			case <-time.After(2 * time.Second):
 			}
@@ -667,7 +680,7 @@ func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open audio file: %w", err)
 	}
-	return validateMediaStream(f, source)
+	return validateMediaStream(ctx, f, source, nil)
 }
 
 // validateMediaStream peeks the first byte of r and rejects an
@@ -676,7 +689,7 @@ func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 // is replayed: the returned reader yields the whole stream from
 // the start, so the DSP reads exactly what it would have read.
 // The caller owns the returned ReadCloser; on error r is closed.
-func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) {
+func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, cancel context.CancelFunc) (io.ReadCloser, error) {
 	display := source
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
 		display = streamURLShort(source)
@@ -685,6 +698,9 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 	// capability for local files instead of hiding it behind a plain
 	// bufio.Reader.
 	if seeker, ok := r.(io.ReadSeeker); ok {
+		if cancel != nil {
+			defer cancel()
+		}
 		var first [1]byte
 		if _, err := seeker.Read(first[:]); err != nil {
 			_ = r.Close()
@@ -707,14 +723,20 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 		}{seeker, r}, nil
 	}
 
-	// HTTP bodies are forward-only. Spool them to a temporary file so
-	// WebM/Opus and MP4 probes can seek without making the decoder consume
-	// an already-buffered prefix. The request context still controls body
-	// reads, so a stalled source remains bounded by the caller's deadline.
+	// HTTP bodies are forward-only. Spool progressively to a temp
+	// file: a background goroutine downloads while the DSP reads
+	// what has landed. Playback starts after an initial buffer
+	// instead of after the whole track — a 66MB hires NetEase file
+	// spooling whole blew the 30s vc.play deadline (2026-12-11).
+	// Seek within downloaded bytes is instant; seek past them (MP4
+	// moov probe) waits for the download to reach there.
 	br := bufio.NewReader(r)
 	b, err := br.Peek(1)
 	if err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		if err == io.EOF {
 			return nil, fmt.Errorf("open stream: empty response (0 bytes) for %s", display)
 		}
@@ -722,27 +744,197 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 	}
 	if err := validateMediaFirstByte(b[0], display); err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, err
 	}
 	tmp, err := os.CreateTemp("", "parlay-audio-*")
 	if err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, fmt.Errorf("open stream: create seekable spool: %w", err)
 	}
-	path := tmp.Name()
-	if _, err := io.Copy(tmp, br); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(path)
-		_ = r.Close()
+	pf := &progressiveAudioFile{file: tmp, path: tmp.Name(), body: r, cancel: cancel}
+	pf.cond = sync.NewCond(&pf.mu)
+	go pf.download(br)
+	// Initial buffer: enough for probe + first frames. Bounded by
+	// the caller's ctx so a stalled CDN fails the bind honestly.
+	if err := pf.waitDownloaded(ctx, initialSpoolBytes); err != nil {
+		_ = pf.Close()
 		return nil, fmt.Errorf("open stream: spool media: %w", err)
 	}
-	_ = r.Close()
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("open stream: rewind seekable spool: %w", err)
+	log.Printf("voice: progressive spool %s buffered %d bytes, download continues", display, pf.downloadedBytes())
+	return pf, nil
+}
+
+const initialSpoolBytes = 512 << 10
+
+// progressiveAudioFile is a growing temp file fed by a background
+// download. Read blocks at the download frontier until more bytes
+// land or the download ends; Close cancels the download and removes
+// the file once the writer exits.
+type progressiveAudioFile struct {
+	file   *os.File
+	path   string
+	body   io.ReadCloser
+	cancel context.CancelFunc
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	downloaded int64
+	done       bool
+	dlErr      error
+	pos        int64
+	closed     bool
+}
+
+func (f *progressiveAudioFile) download(br *bufio.Reader) {
+	buf := make([]byte, 64<<10)
+	var err error
+	for {
+		var n int
+		n, err = br.Read(buf)
+		if n > 0 {
+			if _, werr := f.file.Write(buf[:n]); werr != nil {
+				err = werr
+				break
+			}
+			f.mu.Lock()
+			f.downloaded += int64(n)
+			f.cond.Broadcast()
+			f.mu.Unlock()
+		}
+		if err != nil {
+			break
+		}
 	}
-	return &temporaryAudioFile{File: tmp, path: path}, nil
+	_ = f.body.Close()
+	f.mu.Lock()
+	f.done = true
+	if err != io.EOF {
+		f.dlErr = err
+	}
+	closed := f.closed
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	if closed {
+		_ = f.file.Close()
+		_ = os.Remove(f.path)
+	}
+}
+
+func (f *progressiveAudioFile) downloadedBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.downloaded
+}
+
+// waitDownloaded blocks until at least n bytes landed, the download
+// finished, or ctx ends.
+func (f *progressiveAudioFile) waitDownloaded(ctx context.Context, n int64) error {
+	done := make(chan error, 1)
+	go func() {
+		f.mu.Lock()
+		for f.downloaded < n && !f.done {
+			f.cond.Wait()
+		}
+		err := f.dlErr
+		got := f.downloaded
+		f.mu.Unlock()
+		if got == 0 && err != nil {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
+}
+
+func (f *progressiveAudioFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	for f.pos >= f.downloaded && !f.done && !f.closed {
+		f.cond.Wait()
+	}
+	if f.closed {
+		f.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if f.pos >= f.downloaded {
+		err := f.dlErr
+		f.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	avail := f.downloaded - f.pos
+	if int64(len(p)) > avail {
+		p = p[:avail]
+	}
+	pos := f.pos
+	f.mu.Unlock()
+	n, err := f.file.ReadAt(p, pos)
+	f.mu.Lock()
+	f.pos += int64(n)
+	f.mu.Unlock()
+	if err == io.EOF && n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+func (f *progressiveAudioFile) Seek(offset int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var target int64
+	switch whence {
+	case io.SeekStart:
+		target = offset
+	case io.SeekCurrent:
+		target = f.pos + offset
+	case io.SeekEnd:
+		for !f.done && !f.closed {
+			f.cond.Wait()
+		}
+		target = f.downloaded + offset
+	default:
+		return 0, fmt.Errorf("seek: invalid whence %d", whence)
+	}
+	if target < 0 {
+		return 0, fmt.Errorf("seek: negative position %d", target)
+	}
+	f.pos = target
+	return target, nil
+}
+
+func (f *progressiveAudioFile) Close() error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return nil
+	}
+	f.closed = true
+	done := f.done
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	if f.cancel != nil {
+		f.cancel()
+	}
+	_ = f.body.Close()
+	if done {
+		_ = f.file.Close()
+		_ = os.Remove(f.path)
+	}
+	// If still downloading, download() removes the file on exit.
+	return nil
 }
 
 func validateMediaFirstByte(first byte, display string) error {

@@ -425,7 +425,7 @@ func (c *Client) SongURLWithLevel(id int64) (string, int64, string, error) {
 // anything else is rejected.
 func (c *Client) mirrorURL(id int64) (string, int64, error) {
 	req, err := http.NewRequest(http.MethodGet,
-		"https://music-api.gdstudio.xyz/api.php?types=url&id="+strconv.FormatInt(id, 10)+"&source=netease", nil)
+		"https://music-api.gdstudio.xyz/api.php?types=url&id="+strconv.FormatInt(id, 10)+"&source=netease&br=320", nil)
 	if err != nil {
 		return "", 0, err
 	}

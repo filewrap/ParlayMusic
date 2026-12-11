@@ -1615,6 +1615,11 @@ void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
                msg.find("nothing playing") != std::string::npos) {
         title = "Nothing playing";
         reason = "Start a voice chat and send /play <song> first.";
+    } else if (msg.find("deadline") != std::string::npos ||
+               msg.find("timed out") != std::string::npos ||
+               msg.find("timeout") != std::string::npos) {
+        title = "Taking too long";
+        reason = "That took too long to start. Try /play again.";
     } else if (msg.find("unavailable") != std::string::npos ||
                msg.find("not configured") != std::string::npos) {
         title = "Not available";
@@ -3569,16 +3574,11 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                     // (no owner DM: the failure is already shown to
                     // the user). If the edit fails (message gone),
                     // reply separately — never a silent drop.
-                    std::string err_text = ui_texts::htmlEscape(
-                        "Service error (" + r.error_code +
-                        "): " + r.error_message);
-                    if (!editPlayStatus(chat, status_id, err_text,
-                                        InlineKeyboard{}, true)) {
-                        dropPlayStatus(chat, status_id);
-                        replyError(ctx, r);
-                    } else {
-                        clearPlayStatus(chat, status_id);
-                    }
+                    // Clean user-facing card; raw engine text only
+                    // inside Details (replyError). Never edit the
+                    // status into a raw "Service error (...)" dump.
+                    dropPlayStatus(chat, status_id);
+                    replyError(ctx, r);
                     return;
                 }
                 finishPlay(ctx, chat, r, query, was_active, old_id,

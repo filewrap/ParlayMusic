@@ -643,16 +643,18 @@ func normWords(s string) []string {
 }
 
 // verifyStreamURL proves a fallback stream actually serves bytes
-// (JioSaavn CDN URLs 404 from the VPS despite resolving metadata,
-// 2026-12-11). Range-reads the first KiB; any error = not playable.
+// at sustained speed (JioSaavn CDN URLs 404 from the VPS despite
+// resolving metadata, 2026-12-11; NetEase hires spool blew the
+// play deadline). Range-reads 256KiB; any error = not playable.
 func verifyStreamURL(ctx context.Context, url string) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("Range", "bytes=0-1023")
+	req.Header.Set("Range", "bytes=0-262143")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
-	client := &http.Client{Timeout: 15 * time.Second}
+	req.Header.Set("Referer", "https://music.163.com/")
+	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return false
@@ -662,7 +664,10 @@ func verifyStreamURL(ctx context.Context, url string) bool {
 		resp.StatusCode != http.StatusPartialContent {
 		return false
 	}
-	buf := make([]byte, 1024)
-	n, _ := io.ReadFull(resp.Body, buf)
-	return n > 0
+	// Sustained throughput, not first bytes: require 64KiB inside
+	// the window (or a complete smaller body). A CDN that trickles
+	// would stall playback mid-track.
+	buf := make([]byte, 64<<10)
+	n, err := io.ReadFull(resp.Body, buf)
+	return n >= 64<<10 || (err == io.ErrUnexpectedEOF && n > 0)
 }

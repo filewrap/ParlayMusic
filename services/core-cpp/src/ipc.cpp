@@ -370,6 +370,11 @@ IpcClient::IpcClient(const Config& cfg, std::string socket_path)
     deadlines_["ping"] = 5000;
     // Live voice (step 3): join may wait on VC join + provider
     // open; reads/picks are quick.
+    // vc.play = resolve + join + initial buffer + first frames;
+    // 30s total blew live (resolve alone 10.9s, 2026-12-11).
+    deadlines_["vc.play"] = 120000;
+    deadlines_["vc.play_next"] = 120000;
+    deadlines_["vc.play_file"] = 120000;
     deadlines_["livevoice.join"] = 60000;
     deadlines_["livevoice.leave"] = 30000;
     deadlines_["livevoice.status"] = 10000;
