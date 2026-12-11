@@ -275,7 +275,8 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 				continue
 			}
 			atrack, aerr := ares.Resolve(ctx, query)
-			if aerr == nil && atrack.StreamURL != "" {
+			if aerr == nil && atrack.StreamURL != "" &&
+				verifyStreamURL(ctx, atrack.StreamURL) {
 				log.Printf("resolve: youtube failed (%v); %s ladder fallback ok for %q", err, alt, query)
 				if r.cache != nil {
 					r.cache.Put(atrack)
@@ -639,4 +640,29 @@ func normWords(s string) []string {
 	s = strings.ToLower(s)
 	s = nonWordRe.ReplaceAllString(s, " ")
 	return strings.Fields(s)
+}
+
+// verifyStreamURL proves a fallback stream actually serves bytes
+// (JioSaavn CDN URLs 404 from the VPS despite resolving metadata,
+// 2026-12-11). Range-reads the first KiB; any error = not playable.
+func verifyStreamURL(ctx context.Context, url string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Range", "bytes=0-1023")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK &&
+		resp.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	buf := make([]byte, 1024)
+	n, _ := io.ReadFull(resp.Body, buf)
+	return n > 0
 }
