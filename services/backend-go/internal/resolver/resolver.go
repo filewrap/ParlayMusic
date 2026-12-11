@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -260,6 +261,31 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 		return Track{}, err
 	}
 	track, err := res.Resolve(ctx, query)
+	if err != nil && src == SourceYouTube && ExtractYouTubeID(query) == "" &&
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(query)), "youtube:") {
+		// Free-text ladder fallback (2026-12-11 live: YouTube
+		// LOGIN_REQUIRED bot-checks the VPS IP on every client,
+		// PO token or not, so /play mehrama died metadata-only).
+		// A free-text query is a song name, not a YouTube
+		// commitment: try the other configured sources in ladder
+		// order before failing. URL/id queries stay YouTube-only.
+		for _, alt := range []Source{SourceJioSaavn, SourceNetEase, SourceDeezer} {
+			ares, aerr := r.ResolverFor(alt)
+			if aerr != nil {
+				continue
+			}
+			atrack, aerr := ares.Resolve(ctx, query)
+			if aerr == nil && atrack.StreamURL != "" {
+				log.Printf("resolve: youtube failed (%v); %s ladder fallback ok for %q", err, alt, query)
+				if r.cache != nil {
+					r.cache.Put(atrack)
+				}
+				LogResolve(alt, start, nil)
+				return atrack, nil
+			}
+			log.Printf("resolve: %s ladder fallback failed for %q: %v", alt, query, aerr)
+		}
+	}
 	if err == nil && r.cache != nil {
 		r.cache.Put(track)
 	}

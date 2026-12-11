@@ -1,11 +1,11 @@
 // tdlib_test.cpp — offline smoke test for the TDLib JSON client.
 // NO network to Telegram DCs, NO credentials.
 // Proves the JSON pipe is real by capturing REAL TDLib responses:
-//   1. td_execute getOption("version") -> optionValueString "1.8.69"
+//   1. td_execute getOption("version") -> optionValueString "1.8.72"
 //   2. getChat with no auth -> a real TDLib error object (401)
 //   3. authorize() with no credentials -> false + "not authorized: no
 //      credentials" (honest stop, no fake join)
-//   4. (Phase 5 scope update, A10) Every TDLib 1.8.69 authorization
+//   4. (Phase 5 scope update, A10) Every TDLib 1.8.72 authorization
 //      state is driven from env or fails honestly: phone / QR / code /
 //      password / email / email code / registration / other-device
 //      confirmation, plus premium-purchase + unknown states failing
@@ -40,7 +40,7 @@
 // Build (TDLib is linked at build time now — no -ldl needed):
 //   g++ -std=c++20 -Wall -Wextra -Wpedantic -I src tests/tdlib_test.cpp
 //     src/tdlib_client.cpp src/json.cpp src/config.cpp src/toml.cpp
-//     /home/hatch/workspace/parlay/phase4/tdlib-src/build/libtdjson.so.1.8.69
+//     /home/hatch/workspace/parlay/phase4/tdlib-src/build/libtdjson.so.1.8.72
 //     -Wl,-rpath,/home/hatch/workspace/parlay/phase4/tdlib-src/build
 //     -o /tmp/tdlib_test
 #include <cstdio>
@@ -165,7 +165,7 @@ int main() {
     // makeVoiceCall / TdLibVoiceCall no longer exist.
     // 5. Real ntgcalls offer: deleted with voice_call.cpp
     // (Phase 2). The core never touches ntgcalls any more.
-    // 6. Auth states (Phase 5 scope update, A10): every TDLib 1.8.69
+    // 6. Auth states (Phase 5 scope update, A10): every TDLib 1.8.72
     //    authorization state is driven from env or fails honestly.
     //    handleAuthState is exercised directly per state (the deeper
     //    states need a live DC round-trip to reach through authorize(),
@@ -436,7 +436,7 @@ int main() {
             CHECK(bot.available() && bot.isBot() &&
                       bot.kind() == parlay::SessionKind::Bot,
                   "bot client: available, isBot");
-            CHECK(bot.libPath() == "libtdjson.so.1.8.69",
+            CHECK(bot.libPath() == "libtdjson.so.1.8.72",
                   "bot client libPath is the linked SONAME");
             parlay::TdLibClient asst;
             CHECK(asst.available() && !asst.isBot() &&

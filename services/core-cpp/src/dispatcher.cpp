@@ -1039,15 +1039,14 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         if (std::find(r.cmds.begin(), r.cmds.end(), ctx.command) ==
             r.cmds.end())
             continue;
-        if ((r.scope == Scope::Group && !isGroup(ctx)) ||
-            (r.scope == Scope::Private && !isPrivate(ctx))) {
-            // Real command, wrong chat type: remember it so the
-            // fallthrough answers honestly instead of the misleading
-            // "Command /play doesn't exist" a DM /play used to get.
-            known_wrong_scope = true;
-            known_scope = r.scope;
-            continue;
-        }
+        // All commands everywhere (user order 2026-12-11): no
+        // DM-only or group-only scopes. Every registered command
+        // dispatches in DM and group alike; handlers that need a
+        // voice chat answer honestly at that point, never silent,
+        // never a DM-pointer refusal. r.scope is kept as metadata
+        // for help text only.
+        (void)known_wrong_scope;
+        (void)known_scope;
         // Perm gates fail silently (NoxBeats dispatch_message).
         if (r.perm == Perm::Sudo && !isSudo(msg.from.id)) return;
         if (r.perm == Perm::Owner && !isOwner(msg.from.id)) return;
@@ -1597,10 +1596,36 @@ int64_t Dispatcher::reply(const CommandContext& ctx, const std::string& text) {
 }
 
 void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
-    std::string classic = "Service error (" + r.error_code + "): " +
-                          ui_texts::htmlEscape(r.error_message);
-    replyRich(ctx, rich_ui::errorCard("Service error", r.error_message,
-                                      "Code: " + r.error_code, classic));
+    // Clean user-facing card; raw engine text lives in Details.
+    std::string msg = lowerStr(r.error_message);
+    std::string title = "Something went wrong";
+    std::string reason =
+        "That did not work just now. Try again in a moment.";
+    if (msg.find("resolve") != std::string::npos ||
+        msg.find("youtube") != std::string::npos ||
+        msg.find("metadata only") != std::string::npos ||
+        msg.find("no verified audio") != std::string::npos ||
+        msg.find("not playable") != std::string::npos) {
+        title = "Could not play that";
+        reason =
+            "I could not get a playable stream for that track. "
+            "Try another song, or send a direct link.";
+    } else if (msg.find("not in call") != std::string::npos ||
+               msg.find("no active") != std::string::npos ||
+               msg.find("nothing playing") != std::string::npos) {
+        title = "Nothing playing";
+        reason = "Start a voice chat and send /play <song> first.";
+    } else if (msg.find("unavailable") != std::string::npos ||
+               msg.find("not configured") != std::string::npos) {
+        title = "Not available";
+        reason = "That source is not available right now. "
+                 "Try another song or source.";
+    }
+    std::string classic = "<b>" + title + "</b>\n\n" + reason;
+    replyRich(ctx, rich_ui::errorCard(
+                       title, reason,
+                       "Code: " + r.error_code + "\n" + r.error_message,
+                       classic));
 }
 
 // --- Phase 9 reply helpers (Rich Messages + keyboards) ------------------
@@ -3261,11 +3286,9 @@ void Dispatcher::onStart(const CommandContext& ctx) {
     }
     // Deep links: /start help | /start pm_help -> the help menu.
     if (arg == "help" || arg == "pm_help") {
-        if (isPrivate(ctx)) {
-            replyKb(ctx, helpMenuText(), ui_texts::helpMenuKeyboard());
-        } else {
-            replyHtml(ctx, ui_texts::kHelpGroup);
-        }
+        replyKb(ctx, isPrivate(ctx) ? helpMenuText()
+                                     : std::string(ui_texts::kHelpGroup),
+                ui_texts::helpMenuKeyboard());
         return;
     }
     // Share deep link: /start share_<token> (share-rust mints
@@ -3356,13 +3379,9 @@ void Dispatcher::onStart(const CommandContext& ctx) {
 }
 
 void Dispatcher::onHelp(const CommandContext& ctx) {
-    // In a group, /help points at the DM (all four refs agree).
-    if (isGroup(ctx)) {
-        std::string url = "https://t.me/" + bot_username_ +
-                          "?start=pm_help";
-        InlineKeyboard kb = {
-            {InlineButton::link("Commands", url)}};
-        replyKb(ctx, ui_texts::kHelpGroup, kb);
+    // /help works in group and DM alike: same rich sections card.
+    if (isGroup(ctx) && trim(ctx.args).empty()) {
+        replyKb(ctx, ui_texts::kHelpGroup, ui_texts::helpMenuKeyboard());
         return;
     }
     std::string arg = lowerStr(trim(ctx.args));
@@ -3391,7 +3410,20 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
 // --- handlers: playback ------------------------------------------------------
 void Dispatcher::onPlay(const CommandContext& ctx) {
     if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
+        // DM /play: search + preview here; playback itself needs a
+        // group voice chat (or a room). Never a bare refusal.
+        std::string q = trim(ctx.args);
+        if (q.empty()) {
+            replyKb(ctx,
+                    "<h2>Play</h2>\n\nSend <code>/play &lt;song&gt;</code> "
+                    "and I will find it here. To hear it, add me to a "
+                    "group voice chat or open a listening room.",
+                    {{InlineButton::callback("Help & Commands",
+                                             ui_texts::kCbHelpMain,
+                                             ButtonStyle::Primary)}});
+            return;
+        }
+        onSearch(ctx);
         return;
     }
     // Flags: -f (force) -v (video) -s (shuffle, playplaylist only).
@@ -4021,10 +4053,6 @@ bool Dispatcher::applyVolume(const CommandContext& ctx, int64_t chat_id,
 // out-of-range inputs are refused honestly before any backend call;
 // with nothing in the call the answer is "Not in call."
 void Dispatcher::onVolume(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
     if (!canManageVc(ctx)) return;
     std::string arg = trim(ctx.args);
     if (arg.empty()) {
@@ -4077,10 +4105,7 @@ void Dispatcher::onVolume(const CommandContext& ctx) {
 // queued card, with the Play Now button). The fetching message is
 // edited in place with the outcome, so the chat sees one message.
 void Dispatcher::onMix(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
+    if (!isGroup(ctx)) { onSearch(ctx); return; }
     if (!playAllowed(ctx, false)) return;
     int64_t chat = vcTarget(ctx);
     std::string query = trim(ctx.args);
@@ -6154,10 +6179,6 @@ void Dispatcher::onRmPlaylist(const CommandContext& ctx) {
 }
 
 void Dispatcher::onPlayPlaylist(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
     if (!playAllowed(ctx, false)) return;
     Json list = playlistOf(store_, ctx.message.from.id);
     if (list.size() == 0) {
@@ -6476,15 +6497,13 @@ void Dispatcher::onPlaymode(const CommandContext& ctx) {
 }
 
 void Dispatcher::onSettings(const CommandContext& ctx) {
-    // Group only (§9): the panel edits this chat's settings.
-    if (isPrivate(ctx)) {
-        replyHtml(ctx, ui_texts::kSettingsGroupOnly);
-        return;
-    }
+    // Works in DM and group: edits this chat's settings.
     if (!adminCheck(ctx)) return;
     int64_t chat = vcTarget(ctx);
     std::string title = ctx.message.chat.title;
-    if (title.empty()) title = std::to_string(chat);
+    if (title.empty())
+        title = isPrivate(ctx) ? displayName(ctx.message.from)
+                               : std::to_string(chat);
     store_.set("chat_title:" + std::to_string(chat), title);
     ui_texts::ChatSettings s = chatSettings(chat);
     std::string text = ui_texts::fmt(ui_texts::kSettingsText,
@@ -6499,21 +6518,15 @@ void Dispatcher::onSettings(const CommandContext& ctx) {
                         {"Autoplay", s.autoplay ? "Enabled" : "Disabled"},
                         {"Thumbnails",
                          s.thumbnails ? "Enabled" : "Disabled"}},
-                       "Configure the bot's behavior in this group "
+                       "Configure the bot's behavior in this chat "
                        "using the buttons below. Label buttons explain "
                        "each setting; value buttons toggle or cycle it.",
                        ui_texts::settingsKeyboard(s), text));
 }
 
 void Dispatcher::onQuality(const CommandContext& ctx) {
-    // Group only (routing row C102): the quality card describes this
-    // chat's effective Opus config. Everyone may read it; changing a
-    // value goes through the menu buttons (admin-only callbacks) or
-    // /quality off|on (admin-only, below).
-    if (isPrivate(ctx)) {
-        replyHtml(ctx, ui_texts::kSettingsGroupOnly);
-        return;
-    }
+    // DM and group: the quality card describes this chat's
+    // effective Opus config.
     int64_t chat = vcTarget(ctx);
     auto args = splitArgs(ctx.args);
     if (!args.empty()) {
@@ -7458,10 +7471,7 @@ void Dispatcher::onPing(const CommandContext& ctx) {
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - boot_time_)
             .count());
-    double latency =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    (void)t0;
     // /proc-based stats (NoxBeats tools.cpp: cpu_percent, mem_total_gb,
     // disk, rss_mb).
     double cpu = 0;
@@ -7517,8 +7527,30 @@ void Dispatcher::onPing(const CommandContext& ctx) {
     std::string up_str = std::to_string(up / 3600) + "h " +
                          std::to_string((up / 60) % 60) + "m " +
                          std::to_string(up % 60) + "s";
-    std::snprintf(b, sizeof b, "%.1f", latency);
-    std::string lat_str = b;
+    // Real measured legs, never a fake 0ms:
+    //  handler: message receipt -> here
+    //  backend: IPC healthz roundtrip
+    //  telegram: placeholder send -> edit roundtrip (below)
+    auto fmt_ms = [](double ms) {
+        char buf[64];
+        if (ms < 1.0)
+            std::snprintf(buf, sizeof buf, "<1ms (%.0f\u00b5s)", ms * 1000.0);
+        else
+            std::snprintf(buf, sizeof buf, "%.1fms", ms);
+        return std::string(buf);
+    };
+    double handler_ms =
+        static_cast<double>(telemetry::nowUs() - receiptUs(ctx)) / 1000.0;
+    auto ipc_t0 = std::chrono::steady_clock::now();
+    bool backend_ok = ipc_.healthz(5);
+    double ipc_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ipc_t0)
+                        .count();
+    std::string lat_str =
+        "<b>Backend IPC:</b> <code>" +
+        (backend_ok ? fmt_ms(ipc_ms) : std::string("unreachable")) +
+        "</code>\n<b>Handler:</b> <code>" + fmt_ms(handler_ms) +
+        "</code>";
     std::snprintf(b, sizeof b, "%.1f", cpu);
     std::string cpu_str = std::string(b) + "%";
     std::snprintf(b, sizeof b, "%.1f", mem_used_pct);
@@ -7534,9 +7566,27 @@ void Dispatcher::onPing(const CommandContext& ctx) {
         up_str, ram_str, cpu_str, disk_str, "");
     if (!cfg_.ping_img.empty()) {
         replyPhoto(ctx, cfg_.ping_img, card, InlineKeyboard{});
-    } else {
-        replyHtml(ctx, card);
+        return;
     }
+    // Telegram leg: time the placeholder send, then edit it into
+    // the final card carrying that measured roundtrip.
+    auto send_t0 = std::chrono::steady_clock::now();
+    int64_t msg_id = replyHtml(ctx, "<b>Pinging\u2026</b>");
+    double tg_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - send_t0)
+                       .count();
+    if (msg_id <= 0) {
+        replyHtml(ctx, card);
+        return;
+    }
+    std::string final_card = ui_texts::pingCardText(
+        bot_username_.empty() ? "Parlay" : "@" + bot_username_,
+        "<b>Telegram:</b> <code>" + fmt_ms(tg_ms) + "</code>\n" + lat_str,
+        up_str, ram_str, cpu_str, disk_str, "");
+    std::string err;
+    if (!tg_.editMessageText(ctx.message.chat.id, msg_id, final_card,
+                             InlineKeyboard{}, &err))
+        replyHtml(ctx, final_card);
 }
 
 void Dispatcher::onStats(const CommandContext& ctx) {

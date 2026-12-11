@@ -21,7 +21,7 @@
 // Build: g++ -std=c++20 -I src tests/dispatcher_test.cpp
 //   src/dispatcher.cpp src/ipc.cpp src/store.cpp src/scram.cpp src/json.cpp
 //   src/config.cpp src/toml.cpp src/rate_limiter.cpp src/tdlib_client.cpp
-//   <path>/libtdjson.so.1.8.69 -Wl,-rpath,<dir>
+//   <path>/libtdjson.so.1.8.72 -Wl,-rpath,<dir>
 //   -o /tmp/dispatcher_test && /tmp/dispatcher_test
 // Exit 0 = all checks pass. No network: Telegram/IPC/TDLib are faked,
 // the Store uses its JSON file backend in a temp dir.

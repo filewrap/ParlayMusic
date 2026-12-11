@@ -209,6 +209,14 @@ def _extract(params):
     try:
         return ydl.extract_info(url, download=False)
     except Exception as exc:  # noqa: BLE001 - retry path below
+        if po_token:
+            # PO-token android_vr can bot-check while the default
+            # cookieless client set (visionos etc.) still passes;
+            # try it tokenless before cookies/failure.
+            try:
+                return _ydl().extract_info(url, download=False)
+            except Exception:
+                pass
         if not _needs_auth(str(exc)):
             raise
         ydl_c = _ydl_cookies()

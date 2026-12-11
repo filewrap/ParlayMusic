@@ -1,9 +1,9 @@
 # core-cpp image. Multi-stage: g++ 13 + CMake build, slim runtime.
 # libtdjson.so is linked at BUILD TIME (Phase 2): the build stage
-# fetches + builds pinned TDLib 1.8.69 via scripts/fetch-deps.sh
+# fetches + builds pinned TDLib 1.8.72 via scripts/fetch-deps.sh
 # (checksum-verified source; phase4/ is gitignored, so a fresh clone
 # has no prebuilt .so to copy — that COPY was the fresh-clone break)
-# into phase4/tdlib-src/build/libtdjson.so.1.8.69, the path the
+# into phase4/tdlib-src/build/libtdjson.so.1.8.72, the path the
 # CMakeLists defaults to. The runtime stage carries it in
 # /usr/local/lib — the binary's RUNPATH covers $ORIGIN/../lib, and
 # the binary lives in /usr/local/bin. There is no dlopen of
@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/services/core-cpp/build/parlay-core /usr/local/bin/parlay-core
-COPY --from=build /src/phase4/tdlib-src/build/libtdjson.so.1.8.69 /usr/local/lib/libtdjson.so.1.8.69
+COPY --from=build /src/phase4/tdlib-src/build/libtdjson.so.1.8.72 /usr/local/lib/libtdjson.so.1.8.72
 # gcc:13 build needs GLIBCXX_3.4.32; bookworm runtime libstdc++
 # stops at 3.4.30, so the core died at exec (step 9 E2E). Carry
 # the build stage's libstdc++ in /usr/local/lib (binary RUNPATH

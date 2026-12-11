@@ -253,16 +253,31 @@ inline const char* kStartPm =
 
 // Group start card (Yukki wins, §2).
 inline const char* kStartGroup =
-    "<b>Parlay</b>\n"
+    "<h2>Parlay</h2>\n"
     "\n"
-    "I stream music in your Telegram voice &amp; video chats from YouTube, "
-    "Spotify, SoundCloud, Apple Music, NetEase and more — with queue, loop, "
-    "shuffle, seek and speed control.\n"
+    "Music for this group's voice chat — queue, loop, shuffle and "
+    "seek, shared listening rooms, a Mini App player and live AI "
+    "voice in the call.\n"
     "\n"
-    "<i>Try a command… if you think you can handle me.</i>";
+    "<ul>"
+    "<li><b>/play</b> &lt;song or link&gt; — play or queue a track</li>"
+    "<li><b>/queue</b> — upcoming tracks</li>"
+    "<li><b>/room</b> — shared listening room</li>"
+    "<li><b>/help</b> — every command, by section</li>"
+    "</ul>";
 
 inline const char* kBotAdded =
-    "Thanks for adding me! Use /play [song] to start playing music.";
+    "<h2>Thanks for adding me</h2>\n"
+    "\n"
+    "I stream music in your voice chat. Start a voice chat, then:\n"
+    "\n"
+    "<ul>"
+    "<li><b>/play</b> &lt;song or link&gt; — play or queue a track</li>"
+    "<li><b>/queue</b> — see what is coming next</li>"
+    "<li><b>/skip</b> — jump to the next track</li>"
+    "<li><b>/room</b> — shared listening room in the Mini App</li>"
+    "<li><b>/help</b> — every command, by section</li>"
+    "</ul>";
 inline const char* kDemoted =
     "<h2>Permission Lost</h2>\n"
     "\n"
@@ -324,6 +339,8 @@ inline InlineKeyboard startPmKeyboard(const std::string& bot_username,
 inline InlineKeyboard startGroupKeyboard(const std::string& updates_url,
                                          const std::string& support_url) {
     InlineKeyboard kb;
+    kb.push_back({InlineButton::callback("Help & Commands", kCbHelpMain,
+                                         ButtonStyle::Primary)});
     std::vector<InlineButton> row;
     if (!updates_url.empty()) row.push_back(InlineButton::link("Updates", updates_url));
     if (!support_url.empty()) row.push_back(InlineButton::link("Support", support_url));
@@ -750,8 +767,10 @@ inline std::string helpTopicTitle(const std::string& topic) {
 }
 
 inline const char* kHelpGroup =
-    "Hi! For bot help and commands, please DM me directly — I'm more "
-    "responsive in private chats!";
+    "<h1>Help</h1>\n"
+    "\n"
+    "Pick a section. Every command works here in the group and "
+    "in DM.";
 inline const char* kHelpUnknownCmd =
     "<i>No help found for command <code>{cmd}</code></i>";
 inline const char* kHelpBackToast = "Returning to main menu...";
@@ -1872,7 +1891,7 @@ inline const char* kSettingsSaveFailed =
     "Could not save settings — the backend is unreachable. Nothing "
     "was changed.";
 inline const char* kSettingsGroupOnly =
-    "These settings are available only in groups.";
+    "Settings for this chat.";
 
 // Autoplay card (Tina wins, §9).
 inline std::string autoplayCardText(bool enabled) {
@@ -2014,13 +2033,8 @@ inline const char* kSettingsMusicDlScreen =
     "<b>Note:</b> The actual size is compressed and you can't download a "
     "music file of more than <em>200MB</em> via chat.\n"
     "<b>Supported formats</b>\n"
-    "- MP3\n"
-    "- FLAC\n"
-    "- WMA\n"
-    "- WAV\n"
-    "- OGG\n"
-    "- AIFF\n"
-    "- ALAC";
+    "<ul><li>MP3</li><li>FLAC</li><li>WMA</li><li>WAV</li>"
+    "<li>OGG</li><li>AIFF</li><li>ALAC</li></ul>";
 inline InlineKeyboard settingsToggleKeyboard(const std::string& key,
                                              bool enabled) {
     using B = InlineButton;
@@ -2168,36 +2182,41 @@ inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
         const char* label;
     };
     static const QualityPreset kQualityPresets[] = {
-        {"ultra_320k", 320, "Ultra 320 kbps"},
-        {"high_256k", 256, "High 256 kbps"},
-        {"standard_192k", 192, "Standard 192 kbps"},
+        {"ultra_320k", 320, "Ultra 320k"},
+        {"high_256k", 256, "High 256k"},
+        {"standard_192k", 192, "Std 192k"},
     };
     std::vector<B> presets;
     for (const QualityPreset& p : kQualityPresets) {
         std::string text = p.label;
         if (q.dsp_enabled && q.effective.bitrate_bps == p.kbps * 1000)
-            text += " (current)";
+            text += " \u2713";
         presets.push_back(B::callback(text, cbSetQualityPreset(p.name)));
     }
     std::vector<B> bitrates;
     for (int kbps : {128, 160, 192, 256, 320}) {
-        std::string label = std::to_string(kbps) + " kbps";
-        if (q.effective.bitrate_bps == kbps * 1000) label += " (current)";
+        std::string label = std::to_string(kbps) + "k";
+        if (q.effective.bitrate_bps == kbps * 1000) label += " \u2713";
         bitrates.push_back(B::callback(label, cbSetQualityBr(kbps)));
     }
     std::vector<B> frames;
     for (int ms : {10, 20, 40, 60}) {
-        std::string label = std::to_string(ms) + " ms";
-        if (q.effective.frame_ms == ms) label += " (current)";
+        std::string label = std::to_string(ms) + "ms";
+        if (q.effective.frame_ms == ms) label += " \u2713";
         frames.push_back(B::callback(label, cbSetQualityFr(ms)));
     }
+    // Rows split so labels never truncate on phone width:
+    // presets 3, bitrates 3+2, frames 4 short labels.
+    std::vector<B> br1(bitrates.begin(), bitrates.begin() + 3);
+    std::vector<B> br2(bitrates.begin() + 3, bitrates.end());
     return {presets,
-            bitrates,
+            br1,
+            br2,
             frames,
-            {B::callback(q.dsp_enabled ? "DSP: On — tap to turn off"
-                                       : "DSP: Off — tap to turn on",
+            {B::callback(q.dsp_enabled ? "DSP: On"
+                                       : "DSP: Off",
                          cbSetQualityDsp(!q.dsp_enabled))},
-            {B::callback("Reset to config file", cbSet("quality:reset"))},
+            {B::callback("Reset", cbSet("quality:reset"))},
             {B::callback("Back", kCbSetMain)}};
 }
 
@@ -2548,18 +2567,14 @@ inline std::string pingCardText(const std::string& bot,
                                 const std::string& cpu_usage,
                                 const std::string& disk_usage,
                                 const std::string& ntgcalls_ms) {
-    std::string out = fmt("<h2>Pong!</h2> • <code>{lat}ms</code>\n\n<b>"
-                          "{bot}</b>\n<blockquote><b>Uptime:</b> "
-                          "<code>{up}</code>\n<b>RAM:</b> "
-                          "<code>{ram}</code>\n<b>CPU:</b> "
-                          "<code>{cpu}</code>\n<b>Disk:</b> "
-                          "<code>{disk}</code></blockquote>",
-                          {{"lat", latency_ms},
-                           {"bot", bot},
-                           {"up", uptime},
-                           {"ram", ram_info},
-                           {"cpu", cpu_usage},
-                           {"disk", disk_usage}});
+    // latency_ms is a pre-labelled legs block (Telegram roundtrip,
+    // backend IPC, handler) built by onPing from real measurements.
+    std::string out = "<h2>Pong!</h2>\n\n<b>" + bot + "</b>\n" +
+                      latency_ms +
+                      "\n<b>Uptime:</b> <code>" + uptime + "</code>" +
+                      "\n<b>RAM:</b> <code>" + ram_info + "</code>" +
+                      "\n<b>CPU:</b> <code>" + cpu_usage + "</code>" +
+                      "\n<b>Disk:</b> <code>" + disk_usage + "</code>";
     if (!ntgcalls_ms.empty())
         out += "\n<b>NTgCalls latency:</b> <code>" + ntgcalls_ms + "ms</code>";
     return out;

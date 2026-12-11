@@ -54,3 +54,5 @@ phase7/
 # Mini App source lib (not a build lib/)
 !services/miniapp/src/lib/
 !services/miniapp/src/lib/**
+cookies/*
+!cookies/.gitkeep

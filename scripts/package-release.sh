@@ -6,7 +6,7 @@
 #          release/parlay-<VERSION>-linux-x86_64.tar.gz.sha256
 #          (SHA256SUMS also lives inside the tarball, at its root.)
 #
-# Staged: bin/parlay-core, bin/parlay-backend, lib/libtdjson.so.1.8.69,
+# Staged: bin/parlay-core, bin/parlay-backend, lib/libtdjson.so.1.8.72,
 # lib/libntgcalls.so (PATCHED Phase 5 build — see
 # patches/ntgcalls-opus-encoder/README.md; size-pinned below),
 # lib/libparlay_dsp.so (Phase 5 Rust DSP engine, rebuilt from
@@ -136,7 +136,7 @@ fi
 
 # --- 3. Native voice libs (copy only — NEVER rebuild here) ------------------
 echo "==> native libs (copy only)"
-TDJSON_SRC="phase4/tdlib-src/build/libtdjson.so.1.8.69"
+TDJSON_SRC="phase4/tdlib-src/build/libtdjson.so.1.8.72"
 NTG_SRC="refs/ntgcalls/shared-output/lib/libntgcalls.so"
 DSP_SRC="$DSP_SO"
 need_file "$TDJSON_SRC"; need_file "$NTG_SRC"; need_file "$DSP_SRC"
@@ -154,7 +154,7 @@ need_file "$TDJSON_SRC"; need_file "$NTG_SRC"; need_file "$DSP_SRC"
 # the pin to accept any size.
 NTG_SIZE="$(stat -c%s "$NTG_SRC")"
 [ "$NTG_SIZE" = "98092096" ] || [ "$NTG_SIZE" = "98123704" ] || fail "$NTG_SRC has an unexpected size ($NTG_SIZE B; expected 98092096 or 98123704 B)"
-cp "$TDJSON_SRC" "$STAGE/lib/libtdjson.so.1.8.69"
+cp "$TDJSON_SRC" "$STAGE/lib/libtdjson.so.1.8.72"
 cp "$NTG_SRC" "$STAGE/lib/libntgcalls.so"
 cp "$DSP_SRC" "$STAGE/lib/libparlay_dsp.so"
 

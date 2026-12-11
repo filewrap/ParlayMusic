@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """check-td-schema.py — pin the rich-message emitter to the vendored
-TDLib 1.8.69 schema (contracts/td_api.tl).
+TDLib 1.8.72 schema (contracts/td_api.tl).
 
 Why this exists: the rich emitter (services/core-cpp/src/
 rich_message.hpp) hand-builds TDLib JSON. TDLib's schema drifts
@@ -11,14 +11,13 @@ at send time, not at build time. This script makes drift loud:
 
   1. Asserts the exact field lists of every constructor the rich
      send path depends on, against contracts/td_api.tl (vendored
-     verbatim from tdlib/td commit 0e88653d..., "Update version to
-     1.8.69"; scripts/fetch-deps.sh refuses to build a TDLib whose
+     verbatim from tdlib/td commit ba53e6ae..., master 1.8.72 layer 236; scripts/fetch-deps.sh refuses to build a TDLib whose
      schema differs from this file).
   2. Scans the emitter sources for every "@type" literal (and every
      rtWrap("richText...") helper name) and fails if any constructor
      does not exist in the schema.
   3. Checks specific emitter shapes that a constructor-existence
-     scan cannot see (expandable quote emits `text`, not `blocks`;
+     scan cannot see (expandable quote emits `blocks`, not `text`;
      inlineButton carries text/style/type).
   4. Reports known emitter gaps as DRIFT warnings (exit 0): schema
      fields the production keyboard emitter does not send yet.
@@ -39,8 +38,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# constructor -> exact ordered field names in TDLib 1.8.69.
-# Verified against contracts/td_api.tl (tdlib/td 0e88653d) 2026-12-09.
+# constructor -> exact ordered field names in TDLib 1.8.72.
+# Verified against contracts/td_api.tl (tdlib/td ba53e6ae) 2026-12-11.
 EXPECTED = {
     # Rich send path
     "inputMessageRichMessage": ["message", "clear_draft"],
@@ -49,7 +48,7 @@ EXPECTED = {
     "richMessageSourceMarkdown": ["text", "media"],
     "richMessageSourceHtml": ["text", "media"],
     "inputRichMessageMedia": ["id", "media"],
-    # Buttons: style exists on all three button kinds in 1.8.69;
+    # Buttons: style exists on all three button kinds in 1.8.72;
     # icon_custom_emoji_id exists on keyboard/inline-keyboard buttons
     # but NOT on inlineButton (rich-message button rows).
     "buttonStyleDefault": [],
@@ -61,11 +60,9 @@ EXPECTED = {
     "inlineKeyboardButton": ["text", "icon_custom_emoji_id", "style", "type"],
     "keyboardButton": ["text", "icon_custom_emoji_id", "style", "type"],
     "replyMarkupInlineKeyboard": ["rows", "force_reply"],
-    # Blocks where field names have drifted upstream since 1.8.69.
-    # Expandable quote is text:RichText in 1.8.69 (blocks:... in later
-    # upstream); block quote is already blocks:... here. Do not
-    # "fix" the emitter to blocks without moving the TDLib pin.
-    "inputPageBlockExpandableBlockQuote": ["text", "credit"],
+    # Expandable quote is blocks:vector<InputPageBlock> in 1.8.72
+    # (was text:RichText in 1.8.69).
+    "inputPageBlockExpandableBlockQuote": ["blocks", "credit"],
     "inputPageBlockBlockQuote": ["blocks", "credit"],
     "inputPageBlockPullQuote": ["text", "credit"],
     "inputPageBlockButtonRow": ["buttons", "align"],
@@ -126,7 +123,7 @@ def main():
         if got is None:
             failures.append(f"{name}: MISSING from schema (expected fields {want})")
         elif got != want:
-            failures.append(f"{name}: fields drifted: schema={got} expected(1.8.69)={want}")
+            failures.append(f"{name}: fields drifted: schema={got} expected(1.8.72)={want}")
         else:
             print(f"  ok {name} ({', '.join(want) if want else 'no fields'})")
 
@@ -163,19 +160,18 @@ def main():
     m = re.search(r'inputPageBlockExpandableBlockQuote"\)\},\s*\{"(\w+)"', rich)
     if not m:
         failures.append("expandableQuote emitter not found in rich_message.hpp")
-    elif m.group(1) != "text":
+    elif m.group(1) != "blocks":
         failures.append(
-            f"expandableQuote emits '{m.group(1)}' but 1.8.69 schema field is 'text' "
-            "(blocks: is a later-upstream shape; move the TDLib pin first)")
+            f"expandableQuote emits '{m.group(1)}' but 1.8.72 schema field is 'blocks'")
     else:
-        print("  ok expandableQuote emits text (matches 1.8.69, not later blocks shape)")
+        print("  ok expandableQuote emits blocks (matches 1.8.72)")
 
     m = re.search(r'"@type", Json\("inlineButton"\)\},\s*\{"text".*?\{"style".*?\{"type"',
                   rich, re.S)
     if not m:
-        failures.append("inlineButtonJson does not emit text/style/type as 1.8.69 requires")
+        failures.append("inlineButtonJson does not emit text/style/type as 1.8.72 requires")
     else:
-        print("  ok inlineButton emits text/style/type (no icon field exists on inlineButton in 1.8.69)")
+        print("  ok inlineButton emits text/style/type (no icon field exists on inlineButton in 1.8.72)")
 
     # 4. Production keyboard emitter shape. Step 1 (rich tabak)
     # replaced dispatcher.cpp's tdButton with
@@ -194,7 +190,7 @@ def main():
             if field not in body:
                 failures.append(
                     f"inlineKeyboardButtonJson does not emit {field} "
-                    "though 1.8.69 schema has it (colored/icon "
+                    "though 1.8.72 schema has it (colored/icon "
                     "reply-markup buttons would silently go plain)")
         if not failures:
             print("  ok inlineKeyboardButtonJson emits @type/style/icon_custom_emoji_id")

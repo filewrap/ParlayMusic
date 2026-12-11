@@ -2,7 +2,7 @@
 //
 // A Rich Message is a document of blocks (headings, paragraphs, lists,
 // tables, quotes, collapsibles, media, button rows) — not flat text
-// with entities. TDLib 1.8.69 (the version this core links) sends one
+// with entities. TDLib 1.8.72 (the version this core links) sends one
 // as sendMessage + inputMessageRichMessage. This engine is the only
 // place that builds that object.
 //
@@ -1042,6 +1042,80 @@ inline Json verticalAlignmentJson(const std::string& valign) {
 // validates its own arguments and returns false + error_out without
 // changing the message on failure; buildContent re-validates the
 // whole message (limits) before emitting the content object.
+
+// Rich HTML collapses raw newlines like HTML does, so cards built
+// with "\n" field lines rendered as one stuffed paragraph on the
+// phone (settings/quality, 2026-12-11). Convert newlines outside
+// tags and <pre> to <br>, except next to block-level tags where
+// the block already breaks the line.
+inline std::string normalizeRichHtmlLineBreaks(const std::string& html) {
+    static const char* kBlock[] = {
+        "h1","h2","h3","h4","h5","h6","p","ul","ol","li","table","tr",
+        "details","summary","blockquote","figure","figcaption","footer",
+        "hr","pre","aside","tg-collage","tg-slideshow","tg-button-row"};
+    auto is_block = [&](const std::string& name) {
+        for (const char* b : kBlock) if (name == b) return true;
+        return false;
+    };
+    std::string out;
+    out.reserve(html.size() + 64);
+    bool in_pre = false;
+    std::string last_tag;  // last tag name seen ("" = text)
+    bool last_was_tag = false;
+    for (std::size_t i = 0; i < html.size();) {
+        if (html[i] == '<') {
+            std::size_t gt = html.find('>', i);
+            if (gt == std::string::npos) { out += html.substr(i); break; }
+            std::string tag = html.substr(i, gt - i + 1);
+            std::string name;
+            for (std::size_t j = 1; j < tag.size(); ++j) {
+                char c = tag[j];
+                if (c == '/' && name.empty()) continue;
+                if (std::isalnum(static_cast<unsigned char>(c)) || c == '-')
+                    name += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                else break;
+            }
+            if (name == "pre") in_pre = tag[1] != '/';
+            out += tag;
+            last_tag = name;
+            last_was_tag = true;
+            i = gt + 1;
+            continue;
+        }
+        if (html[i] == '\n' && !in_pre) {
+            // Look ahead: skip runs of newlines/spaces to next tag.
+            std::size_t j = i;
+            int newlines = 0;
+            while (j < html.size() && (html[j] == '\n' || html[j] == ' ' || html[j] == '\t')) {
+                if (html[j] == '\n') ++newlines;
+                ++j;
+            }
+            std::string next_tag;
+            if (j < html.size() && html[j] == '<') {
+                for (std::size_t k = j + 1; k < html.size(); ++k) {
+                    char c = html[k];
+                    if (c == '/' && next_tag.empty()) continue;
+                    if (std::isalnum(static_cast<unsigned char>(c)) || c == '-')
+                        next_tag += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    else break;
+                }
+            }
+            bool prev_block = last_was_tag && is_block(last_tag);
+            bool next_block = !next_tag.empty() && is_block(next_tag);
+            if (!prev_block && !next_block && j < html.size()) {
+                out += "<br>";
+                if (newlines >= 2) out += "<br>";
+            }
+            i = j;
+            last_was_tag = false;
+            continue;
+        }
+        out += html[i++];
+        if (html[i-1] != ' ' && html[i-1] != '\t') last_was_tag = false;
+    }
+    return out;
+}
+
 class RichMessage {
 public:
     // Rich HTML source. The HTML is validated at buildContent time
@@ -1051,7 +1125,7 @@ public:
     static RichMessage fromHtml(const std::string& html) {
         RichMessage m;
         m.is_html_ = true;
-        m.html_ = html;
+        m.html_ = normalizeRichHtmlLineBreaks(html);
         return m;
     }
     // Blocks source: append blocks with the methods below.
@@ -1315,13 +1389,17 @@ public:
                              "RichText object";
             return false;
         }
-        // FLAG (step 0 schema vendoring): upstream master takes
-        // `blocks` here; the pinned 1.8.69-era emitter field is
-        // `text`. Kept as-is until the vendored schema decides —
-        // do not "fix" without that check (DESIGN-UNIFY §2.1).
+        // TDLib 1.8.72 (layer 236): blocks:vector<InputPageBlock>,
+        // was text:RichText in 1.8.72. Wrap the RichText in a
+        // paragraph block.
+        Json::Array blocks;
+        blocks.push_back(Json::objectOf({
+            {"@type", Json("inputPageBlockParagraph")},
+            {"text", text},
+        }));
         return appendBlock(Json::objectOf({
             {"@type", Json("inputPageBlockExpandableBlockQuote")},
-            {"text", text},
+            {"blocks", Json(std::move(blocks))},
             {"credit", credit.isNull() ? rtPlain("") : credit},
         }), error_out);
     }
@@ -1786,8 +1864,11 @@ inline RichMessage plainTextMessage(const std::string& text) {
         if (line.empty()) {
             flush();
         } else {
-            if (!para.empty()) para += "\n";
-            para += line;
+            // Each line its own paragraph block: a raw newline
+            // inside richTextPlain collapses on the client.
+            flush();
+            para = line;
+            flush();
         }
         if (nl == std::string::npos) break;
         i = nl + 1;

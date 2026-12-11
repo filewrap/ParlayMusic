@@ -24,7 +24,7 @@ config.hpp — the core and this script agree exactly):
   * TD_API_ID falls back to API_ID; TD_API_HASH falls back to API_HASH.
 
 libtdjson.so is located in this order: TDJSON_LIB, <repo root>/lib/
-(release layout: lib/libtdjson.so.1.8.69), phase4/tdlib-src/build/
+(release layout: lib/libtdjson.so.1.8.72), phase4/tdlib-src/build/
 (repo layout), /usr/local/lib/libtdjson.so, /usr/lib/libtdjson.so.
 An explicit TDJSON_LIB (or --lib) is an override: it is tried alone
 and a bad path exits loudly instead of silently falling back to
@@ -51,7 +51,7 @@ script run offline proves the auth state machine is driven correctly
 and that bad credentials fail with TDLib's exact error, not that a
 live login succeeds.
 
-Requires: Python 3.8+ (stdlib only) and a built libtdjson.so (1.8.69).
+Requires: Python 3.8+ (stdlib only) and a built libtdjson.so (1.8.72).
 """
 
 import argparse
@@ -87,10 +87,10 @@ def lib_candidates():
     if env_lib:
         cands.append(("TDJSON_LIB", env_lib))
     cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so")))
-    cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so.1.8.69")))
+    cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so.1.8.72")))
     cands.append(("repo build",
                   os.path.join(root, "phase4", "tdlib-src", "build",
-                               "libtdjson.so.1.8.69")))
+                               "libtdjson.so.1.8.72")))
     cands.append(("repo build",
                   os.path.join(root, "phase4", "tdlib-src", "build",
                                "libtdjson.so")))

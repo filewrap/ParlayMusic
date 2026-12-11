@@ -49,7 +49,7 @@
 // Build: g++ -std=c++20 -I src tests/routing_test.cpp
 //   src/dispatcher.cpp src/ipc.cpp src/store.cpp src/scram.cpp src/json.cpp
 //   src/config.cpp src/toml.cpp src/rate_limiter.cpp src/tdlib_client.cpp
-//   <path>/libtdjson.so.1.8.69 -Wl,-rpath,<dir>
+//   <path>/libtdjson.so.1.8.72 -Wl,-rpath,<dir>
 //   -o /tmp/routing_test && /tmp/routing_test <routing-table.md>
 //   <dispatcher.cpp>
 // (CMake target `routing_test` passes both paths; the defaults below

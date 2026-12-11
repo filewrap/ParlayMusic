@@ -92,6 +92,10 @@ services:
       # (http://127.0.0.1:4416 in internal/pot, started by
       # start.sh); in compose the host is the service name.
       - PARLAY_POT_URL=http://bgutil:4416
+      # YouTube cookies (optional): drop a Netscape cookies.txt in
+      # ./cookies/ on the host; the yt-dlp worker retries with it
+      # only on a bot-check/login failure. Never in chat/git.
+      - YTDLP_COOKIEFILE=/cookies/cookies.txt
       - SLSKD_URL=http://slskd:5030
       - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
       - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
@@ -99,6 +103,7 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - parlay-data:/data
+      - ./cookies:/cookies:ro
     # service_started, not service_healthy: a dead sidecar must
     # degrade to tokenless resolves (the backend's existing
     # behaviour), never block backend startup.

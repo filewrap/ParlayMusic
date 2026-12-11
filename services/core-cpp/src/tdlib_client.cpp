@@ -1,9 +1,9 @@
-// tdlib_client.cpp — TDLib 1.8.69 JSON client, BUILD-TIME linked.
+// tdlib_client.cpp — TDLib 1.8.72 JSON client, BUILD-TIME linked.
 //
 // See tdlib_client.hpp. No runtime loading: the td_json_client_* entry points are
 // called directly (prototypes below, verified against
 // phase4/tdlib-src/td/telegram/td_json_client.h) and resolved by the
-// linker against phase4/tdlib-src/build/libtdjson.so.1.8.69. A missing
+// linker against phase4/tdlib-src/build/libtdjson.so.1.8.72. A missing
 // .so fails the link; a missing .so at runtime fails process start.
 // No network is touched until authorize() is called with real
 // credentials; merely creating the client and calling
@@ -37,7 +37,7 @@ void td_set_log_verbosity_level(int verbosity_level);
 }
 
 #ifndef PARLAY_TDJSON_SONAME
-#define PARLAY_TDJSON_SONAME "libtdjson.so.1.8.69"
+#define PARLAY_TDJSON_SONAME "libtdjson.so.1.8.72"
 #endif
 
 std::string envStr(const char* name, const std::string& fallback = "") {
@@ -478,7 +478,7 @@ bool TdLibClient::handleAuthState(const std::string& state,
     }
     if (state == "authorizationStateReady") return true;
     // The one state this client cannot drive headless: an in-store
-    // Premium purchase. Everything else TDLib 1.8.69 can present is
+    // Premium purchase. Everything else TDLib 1.8.72 can present is
     // handled above; an unknown future state fails honestly.
     error_out = "not authorized: unsupported authorization state " + state +
                 " (authorizationStateWaitPremiumPurchase is an in-store "

@@ -96,7 +96,7 @@ void waitForSignal() {
 // --- TDLib update -> dispatcher translation -------------------------------
 // The dispatcher speaks the plain Telegram shapes (TgMessage etc.,
 // tg_types.hpp); the sends behind them run over the TDLib bot session
-// (TdLibTelegramSender). This layer translates TDLib 1.8.69 update JSON
+// (TdLibTelegramSender). This layer translates TDLib 1.8.72 update JSON
 // into those shapes and nothing else: no command logic lives here, and
 // anything TDLib reports that has no dispatcher entry (message edits,
 // chosen inline results, ...) is ignored, never invented.
@@ -881,6 +881,50 @@ int main() {
               << " (" << bot_id << ")\n";
     dispatcher.setBotId(bot_id);
     dispatcher.setBotUsername(bot_username);
+
+    // Register the command menu for every scope (DM + group).
+    // Without this, group clients do not offer /help@bot etc. and
+    // Telegram privacy mode does not deliver plain /help in groups
+    // where the bot is not admin — the commands looked dead.
+    {
+        using parlay::Json;
+        auto cmd = [](const char* c, const char* d) {
+            return Json::objectOf({{"@type", Json("botCommand")},
+                                   {"command", Json(c)},
+                                   {"description", Json(d)},
+                                   {"is_ephemeral", Json(false)}});
+        };
+        Json::Array cmds;
+        cmds.push_back(cmd("start", "Start / welcome card"));
+        cmds.push_back(cmd("help", "All commands, by section"));
+        cmds.push_back(cmd("play", "Play a song in the voice chat"));
+        cmds.push_back(cmd("queue", "Upcoming tracks"));
+        cmds.push_back(cmd("skip", "Next track"));
+        cmds.push_back(cmd("pause", "Pause playback"));
+        cmds.push_back(cmd("resume", "Resume playback"));
+        cmds.push_back(cmd("stop", "Stop playback"));
+        cmds.push_back(cmd("room", "Shared listening room"));
+        cmds.push_back(cmd("live", "Live AI voice in the call"));
+        cmds.push_back(cmd("compass", "Compass picks"));
+        cmds.push_back(cmd("settings", "Chat settings"));
+        cmds.push_back(cmd("status", "Bot status"));
+        cmds.push_back(cmd("ping", "Ping"));
+        for (const char* scope : {"botCommandScopeDefault",
+                                  "botCommandScopeAllPrivateChats",
+                                  "botCommandScopeAllGroupChats"}) {
+            Json resp = sessions.bot().call(
+                Json::objectOf(
+                    {{"@type", Json("setCommands")},
+                     {"scope", Json::objectOf(
+                                   {{"@type", Json(scope)}})},
+                     {"language_code", Json("")},
+                     {"commands", Json(cmds)}}),
+                15.0);
+            const Json* t = resp.find("@type");
+            std::cout << "parlay-core: setCommands " << scope << " -> "
+                      << (t ? t->asString() : std::string("?")) << "\n";
+        }
+    }
 
     if (!sessions.authorizeAssistant(60.0)) {
         std::cerr << "parlay-core: WARNING: assistant session not "

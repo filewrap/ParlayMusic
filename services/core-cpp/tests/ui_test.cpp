@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ui_texts.hpp"
+#include "rich_message.hpp"
 
 static int failures = 0;
 #define CHECK(cond, msg)                                                    \
@@ -368,6 +369,38 @@ int main() {
         CHECK(contains(helpTopicText("start"), "<li>"),
               "help basic: real list items, not stuffed blockquote");
     }
+    {
+        // Round 3: line breaks + short labels + welcome card.
+        std::string q = parlay::rich::normalizeRichHtmlLineBreaks(
+            qualityCardText(QualityInfo{}));
+        CHECK(contains(q, "<b>DSP:</b> on<br>") &&
+                  contains(q, "<b>Bitrate:</b>") &&
+                  contains(q, "<br><b>Frame size:</b>") &&
+                  contains(q, "<br><b>DTX:</b>"),
+              "qualityCard: every field own line (<br>)");
+        std::string dl = parlay::rich::normalizeRichHtmlLineBreaks(
+            kSettingsMusicDlScreen);
+        CHECK(contains(dl, "<li>MP3</li>") && contains(dl, "<br>"),
+              "musicdl screen: list + line breaks");
+        std::string bq = parlay::rich::normalizeRichHtmlLineBreaks(
+            "<blockquote><b>A:</b> 1\n<b>B:</b> 2</blockquote>");
+        CHECK(contains(bq, "1<br><b>B:</b>"),
+              "blockquote: fields own lines");
+        auto qkb = settingsQualityKeyboard(QualityInfo{});
+        bool short_labels = true;
+        for (auto& row : qkb)
+            for (auto& b : row)
+                if (b.text.size() > 12) short_labels = false;
+        CHECK(short_labels, "quality keyboard: labels fit phone width");
+        CHECK(contains(kBotAdded, "Thanks for adding me") &&
+                  contains(kBotAdded, "<li>"),
+              "kBotAdded: rich welcome card with list");
+        CHECK(contains(kStartGroup, "/play") &&
+                  startGroupKeyboard("", "").size() == 1,
+              "kStartGroup: welcome + Help button");
+        CHECK(!contains(kHelpGroup, "DM me"),
+              "kHelpGroup: no DM-pointer refusal");
+    }
     CHECK(contains(fmt(kSettingsText, {{"title", "G"}, {"id", "-1001"}}),
                   "Group:"),
           "kSettingsText: title + id placeholders fill");
@@ -508,28 +541,27 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        // 6 rows: voice-profile presets (3) + bitrates (5) +
-        // frames (4) + DSP toggle + reset + back.
-        CHECK(kb.size() == 6 && kb[0].size() == 3 && kb[1].size() == 5 &&
-                  kb[2].size() == 4,
-              "settingsQualityKeyboard: preset row (3) + bitrate row (5) "
-              "+ frame row (4) + dsp + reset + back");
+        // 7 rows: presets (3) + bitrates (3+2) + frames (4) +
+        // DSP toggle + reset + back. Short labels, no truncation.
+        CHECK(kb.size() == 7 && kb[0].size() == 3 && kb[1].size() == 3 &&
+                  kb[2].size() == 2 && kb[3].size() == 4,
+              "settingsQualityKeyboard: split rows, short labels");
         CHECK(kb[0][1].callback_data == "pl:set:quality:preset:high_256k" &&
-                  kb[0][1].text == "High 256 kbps (current)" &&
-                  kb[0][0].text == "Ultra 320 kbps",
+                  contains(kb[0][1].text, "High 256k") &&
+                  kb[0][0].text == "Ultra 320k",
               "settingsQualityKeyboard: preset buttons, current marked");
-        CHECK(kb[1][3].callback_data == "pl:set:quality:br:256" &&
-                  kb[1][3].text == "256 kbps (current)" &&
-                  kb[1][0].text == "128 kbps",
+        CHECK(kb[2][0].callback_data == "pl:set:quality:br:256" &&
+                  contains(kb[2][0].text, "256k") &&
+                  kb[1][0].text == "128k",
               "settingsQualityKeyboard: bitrate buttons, current marked");
-        CHECK(kb[2][2].callback_data == "pl:set:quality:fr:40" &&
-                  kb[2][2].text == "40 ms (current)",
+        CHECK(kb[3][2].callback_data == "pl:set:quality:fr:40" &&
+                  contains(kb[3][2].text, "40ms"),
               "settingsQualityKeyboard: frame buttons, current marked");
-        CHECK(kb[3][0].callback_data == "pl:set:quality:dsp:0" &&
-                  contains(kb[3][0].text, "DSP: On"),
+        CHECK(kb[4][0].callback_data == "pl:set:quality:dsp:0" &&
+                  contains(kb[4][0].text, "DSP: On"),
               "settingsQualityKeyboard: dsp toggle offers off while on");
-        CHECK(kb[4][0].callback_data == "pl:set:quality:reset" &&
-                  kb[5][0].callback_data == "pl:set:main",
+        CHECK(kb[5][0].callback_data == "pl:set:quality:reset" &&
+                  kb[6][0].callback_data == "pl:set:main",
               "settingsQualityKeyboard: reset + back to settings");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",

@@ -12,7 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # self-contained: SHA-1, SHA-256, HMAC and PBKDF2 are implemented
 # in-tree, no OpenSSL needed.
 #
-# TDLib 1.8.69 is linked at BUILD TIME (Phase 2): libtdjson.so.1.8.69
+# TDLib 1.8.72 is linked at BUILD TIME (Phase 2): libtdjson.so.1.8.72
 # from the phase4 build output is a link dependency of parlay-core —
 # there is no dlopen of libtdjson anywhere in src/tdlib_client.cpp.
 # A missing .so fails configure (below); a missing .so at runtime fails
@@ -23,16 +23,16 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # --- libtdjson, build-time link -------------------------------------------
-# Override with -DTDJSON_LIB=/path/to/libtdjson.so.1.8.69 when the
+# Override with -DTDJSON_LIB=/path/to/libtdjson.so.1.8.72 when the
 # phase4 build output lives elsewhere (e.g. a release layout).
 set(TDJSON_LIB
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../phase4/tdlib-src/build/libtdjson.so.1.8.69"
-    CACHE FILEPATH "libtdjson.so.1.8.69 to link at build time")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../phase4/tdlib-src/build/libtdjson.so.1.8.72"
+    CACHE FILEPATH "libtdjson.so.1.8.72 to link at build time")
 if(NOT EXISTS "${TDJSON_LIB}")
     message(FATAL_ERROR
         "libtdjson not found at ${TDJSON_LIB} — run "
         "scripts/fetch-deps.sh tdlib from the repo root first (pinned "
-        "TDLib 1.8.69), or pass -DTDJSON_LIB=<path>. The core cannot link "
+        "TDLib 1.8.72), or pass -DTDJSON_LIB=<path>. The core cannot link "
         "without TDLib (Phase 2: no dlopen fallback).")
 endif()
 get_filename_component(TDJSON_DIR "${TDJSON_LIB}" DIRECTORY)

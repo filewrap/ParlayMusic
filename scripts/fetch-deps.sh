@@ -4,18 +4,18 @@
 # Parlay links two native libraries that are NOT in git (phase4/ and
 # refs/ are gitignored):
 #
-#   * TDLib 1.8.69        -> phase4/tdlib-src/build/libtdjson.so.1.8.69
+#   * TDLib 1.8.72        -> phase4/tdlib-src/build/libtdjson.so.1.8.72
 #     (the exact path services/core-cpp/CMakeLists.txt defaults to)
 #   * ntgcalls 3.0.5      -> refs/ntgcalls/shared-output/{lib,include}
 #     (patched with patches/ntgcalls-opus-encoder; the exact path the
 #     Go cgo flags in services/backend-go/internal/voice point at)
 #
 # Why pinned-source builds, not official artifacts:
-#   * TDLib publishes no official Linux libtdjson artifact and no
-#     v1.8.69 git tag (tags jump v1.8.0 -> v1.8.71). 1.8.69 is the
-#     version string between the "Update version to 1.8.69" commit
-#     (2026-10-21) and "Update version to 1.8.70" (2026-11-08). We pin
-#     the 1.8.69 version-bump commit itself; its td_api.tl is vendored
+#   * TDLib publishes no official Linux libtdjson artifact. Latest
+#     tag v1.8.71 is MTProto layer 234; master 1.8.72 is layer 236
+#     (td/telegram/Version.h MTPROTO_LAYER, verified 2026-12-11).
+#     We pin master commit ba53e6ae (2026-12-10) exactly; its
+#     td_api.tl is vendored
 #     verbatim at contracts/td_api.tl and this script refuses to build
 #     if the extracted schema differs from the vendored copy.
 #   * ntgcalls v3.0.5 does publish linux-x86_64 shared_libs zips, but
@@ -68,13 +68,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # --- pins -------------------------------------------------------------------
-TDLIB_VERSION="1.8.69"
-TDLIB_COMMIT="0e88653dcbf4e44c73cb655a05b58cd749a91169"   # "Update version to 1.8.69."
+TDLIB_VERSION="1.8.72"
+TDLIB_COMMIT="ba53e6aefe05047ca11c476bfad519c5d580e7d5"   # master 2026-12-10, 1.8.72, layer 236
 TDLIB_TARBALL_URL="https://github.com/tdlib/td/archive/${TDLIB_COMMIT}.tar.gz"
-TDLIB_TARBALL_SHA256="b1d36d7ddb52efe3ab19842e6e5bda602b463d2bfea55aaffeb3b0f94e152737"
+TDLIB_TARBALL_SHA256="5f0ef198035fc81643201d31885194f5bc12fc68a955242887fd81bce249d14c"
 # contracts/td_api.tl, byte-identical to td/generate/scheme/td_api.tl
-# at TDLIB_COMMIT (verified 2026-12-09).
-TD_API_TL_SHA256="d8c530565eb7b908ee7f40580ccc468670ac87b0f6f4a8c141f84e25dcb6a2e9"
+# at TDLIB_COMMIT (verified 2026-12-11).
+TD_API_TL_SHA256="c162f299bafd9e1ef43e33894b7be641e00d4a5c850aa839d4f9feb7c4d00a6d"
 
 NTG_VERSION="3.0.5"
 NTG_COMMIT="a54e57f0e4755d642153b846156edfde3275d15d"     # patched-3.0.5 base rev

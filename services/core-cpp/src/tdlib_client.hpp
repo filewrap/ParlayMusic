@@ -1,6 +1,6 @@
 // tdlib_client.hpp — TDLib JSON client for core-cpp (Phase 2 rewrite).
 //
-// TDLib 1.8.69 (phase4/tdlib-src/build/libtdjson.so.1.8.69) is linked at
+// TDLib 1.8.72 (phase4/tdlib-src/build/libtdjson.so.1.8.72) is linked at
 // BUILD TIME — there is no runtime loading anywhere in this module. The
 // td_json_client_* entry points are declared directly in tdlib_client.cpp
 // (prototypes verified against phase4/tdlib-src/td/telegram/
@@ -96,7 +96,7 @@ public:
     // only the TDLib side; the offer and the connect call are real.
     virtual bool available() const { return client_ != nullptr; }
     // The linked libtdjson SONAME (PARLAY_TDJSON_SONAME, default
-    // "libtdjson.so.1.8.69"). Not a load-time search path: the library is a
+    // "libtdjson.so.1.8.72"). Not a load-time search path: the library is a
     // link dependency of the binary.
     std::string libPath() const { return lib_path_; }
     virtual std::string lastError() const { return last_error_; }
