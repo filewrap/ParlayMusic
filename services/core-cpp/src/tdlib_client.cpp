@@ -748,6 +748,66 @@ Json TdLibClient::sendMessage(int64_t chat_id, const std::string& text,
     return call(req, 30.0);
 }
 
+int64_t TdLibClient::resolveSentMessageId(const Json& resp,
+                                          double timeout_sec,
+                                          std::string* error_out) {
+    const Json* id = resp.find("id");
+    if (!id) {
+        if (error_out) *error_out = "sendMessage: no id in response";
+        return -1;
+    }
+    int64_t temp_id = id->asInt();
+    const Json* sending = resp.find("sending_state");
+    if (!sending || sending->isNull()) return temp_id;  // already final
+    const Json* chat = resp.find("chat_id");
+    int64_t chat_id = chat ? chat->asInt() : 0;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::duration<double>(timeout_sec);
+    // Scan queued updates first, preserving order of unrelated ones;
+    // then pump until the send resolves or the deadline passes.
+    while (true) {
+        size_t queued = pending_updates_.size();
+        for (size_t i = 0; i < queued; ++i) {
+            Json upd = pending_updates_.front();
+            pending_updates_.pop();
+            const Json* type = upd.find("@type");
+            std::string t = type ? type->asString() : "";
+            const Json* old_id = upd.find("old_message_id");
+            bool ours = old_id && old_id->asInt() == temp_id &&
+                        (t == "updateMessageSendSucceeded" ||
+                         t == "updateMessageSendFailed");
+            if (!ours) {
+                pending_updates_.push(upd);
+                continue;
+            }
+            if (t == "updateMessageSendFailed") {
+                const Json* err = upd.find("error");
+                if (error_out)
+                    *error_out = "send failed: " +
+                                 (err ? errorMessage(*err)
+                                      : std::string("unknown"));
+                return -1;
+            }
+            const Json* msg = upd.find("message");
+            const Json* real = msg ? msg->find("id") : nullptr;
+            if (real) return real->asInt();
+            if (error_out)
+                *error_out = "send succeeded update without message id";
+            return -1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        bool was_update = false;
+        pump(0.5, &was_update);
+    }
+    // Still pending after the wait: the message may yet land, but
+    // its temporary id cannot be edited. Log loudly and return it
+    // so callers keep a handle instead of double-sending.
+    std::cerr << "[tg] send in chat " << chat_id
+              << " still pending after " << timeout_sec
+              << "s; returning temporary id " << temp_id << "\n";
+    return temp_id;
+}
+
 int64_t TdLibClient::sendMessageId(int64_t chat_id, const std::string& text,
                                    int64_t reply_to_message_id,
                                    const std::string& parse_mode,
@@ -761,12 +821,7 @@ int64_t TdLibClient::sendMessageId(int64_t chat_id, const std::string& text,
         if (error_out) *error_out = errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendMessage: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    return resolveSentMessageId(resp, 15.0, error_out);
 }
 
 Json TdLibClient::editMessage(int64_t chat_id, int64_t message_id,
@@ -871,12 +926,7 @@ int64_t TdLibClient::sendPhotoId(int64_t chat_id, const std::string& photo,
         if (error_out) *error_out = errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendPhoto: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    return resolveSentMessageId(resp, 15.0, error_out);
 }
 
 // --- dual session ---------------------------------------------------------

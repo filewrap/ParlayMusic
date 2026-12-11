@@ -11564,12 +11564,11 @@ int64_t TdLibTelegramSender::sendWithContent(int64_t chat_id,
         if (error_out) *error_out = TdLibClient::errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendMessage: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    // Real server id, not TDLib's temporary local id: placeholder
+    // edits (ping/searching/now-playing) and scheduled deletes
+    // target this id, and the temporary one 400s "Message not
+    // found" live.
+    return bot_.resolveSentMessageId(resp, 15.0, error_out);
 }
 
 bool TdLibTelegramSender::sendMessage(int64_t chat_id,

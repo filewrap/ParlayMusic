@@ -669,6 +669,24 @@ int main() {
               "unchanged");
     }
 
+    // resolveSentMessageId: final response id passes through; a
+    // response with no id fails honestly. (The pending ->
+    // updateMessageSendSucceeded leg needs a live session; it is
+    // proven on the VPS by /ping editing its placeholder.)
+    {
+        parlay::TdLibClient c;
+        std::string err;
+        parlay::Json final_resp = parlay::Json::parse(
+            "{\"@type\":\"message\",\"id\":123456789,\"chat_id\":42,"
+            "\"sending_state\":null}");
+        CHECK(c.resolveSentMessageId(final_resp, 1.0, &err) == 123456789,
+              "resolveSentMessageId: final id returned as-is");
+        parlay::Json no_id = parlay::Json::parse("{\"@type\":\"message\"}");
+        CHECK(c.resolveSentMessageId(no_id, 1.0, &err) == -1 &&
+                  !err.empty(),
+              "resolveSentMessageId: missing id fails with error");
+    }
+
     std::cout << (failures == 0 ? "ALL PASS" : "FAILURES") << ": " << failures
               << " failed\n";
     return failures == 0 ? 0 : 1;

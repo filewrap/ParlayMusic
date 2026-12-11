@@ -222,6 +222,20 @@ public:
                           int64_t reply_to_message_id = 0,
                           const std::string& parse_mode = "",
                           std::string* error_out = nullptr);
+    // Resolve the REAL message id from a sendMessage response.
+    // TDLib returns the just-sent message with a TEMPORARY local id
+    // and a non-null sending_state; the server id arrives later in
+    // updateMessageSendSucceeded (old_message_id -> message.id).
+    // Editing/deleting the temporary id fails 400 "Message not
+    // found" — that is why /ping's placeholder edit fell back to a
+    // second message live. When sending_state is pending this waits
+    // (pumping updates, preserving unrelated ones in order) for the
+    // succeeded/failed update and returns the real id; -1 +
+    // error_out on send failure. Already-final responses return
+    // their id immediately.
+    int64_t resolveSentMessageId(const Json& resp,
+                                 double timeout_sec = 15.0,
+                                 std::string* error_out = nullptr);
     // Edit a text message's content (editMessageText).
     Json editMessage(int64_t chat_id, int64_t message_id,
                      const std::string& text,

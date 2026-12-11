@@ -333,15 +333,38 @@ class Login:
         print("2. Go to: Settings -> Devices -> Link Desktop Device")
         print("3. Point your camera at the QR code below:")
         print("------------------------------------------------------------------\n")
+        # Scannable QR in the terminal, zero dependencies: vendored
+        # segno encoder (scripts/_segno, BSD) -> unicode half-blocks
+        # with a quiet zone, forced black-on-white so it scans on
+        # dark and light terminal themes alike. The old path shelled
+        # out to qrencode, which is not installed on the VPS, so
+        # only the raw link ever showed.
+        rendered = None
         try:
-            import subprocess
-            p = subprocess.run(["qrencode", "-t", "UTF8", link],
-                               capture_output=True, text=True, check=False)
-            if p.returncode == 0 and p.stdout:
-                print(p.stdout)
-            else:
-                print("Link: %s\n" % link)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from _segno import qr_matrix
+            matrix = qr_matrix(link)
+            quiet = 4
+            size = len(matrix)
+            rows = []
+            for y in range(-quiet, size + quiet, 2):
+                chars = []
+                for x in range(-quiet, size + quiet):
+                    top = (0 <= y < size and 0 <= x < size
+                           and matrix[y][x])
+                    bottom = (0 <= y + 1 < size and 0 <= x < size
+                              and matrix[y + 1][x])
+                    chars.append("█" if top and bottom else
+                                 "▀" if top else
+                                 "▄" if bottom else " ")
+                rows.append("\033[30;47m" + "".join(chars) + "\033[0m")
+            rendered = "\n".join(rows)
         except Exception:
+            rendered = None
+        if rendered:
+            print(rendered)
+            print()
+        else:
             print("Link: %s\n" % link)
         print("------------------------------------------------------------------")
         print("Raw link: %s" % link)
