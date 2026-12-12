@@ -373,10 +373,13 @@ func pickSimilarViaLadder(ctx context.Context, reg *resolver.Registry, last mode
 	rand.Shuffle(len(jsvn), func(i, j int) { jsvn[i], jsvn[j] = jsvn[j], jsvn[i] })
 	rand.Shuffle(len(other), func(i, j int) { other[i], other[j] = other[j], other[i] })
 	for _, c := range append(jsvn, other...) {
-		if c.StreamURL != "" {
+		if c.StreamURL != "" && !resolver.IsPreviewURL(c.StreamURL) {
 			return c, nil
 		}
-		if t, err := reg.ResolveTrack(ctx, c); err == nil && t.StreamURL != "" {
+		cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		t, err := reg.ResolveTrack(cctx, c)
+		cancel()
+		if err == nil && t.StreamURL != "" && !resolver.IsPreviewURL(t.StreamURL) {
 			return t, nil
 		}
 	}

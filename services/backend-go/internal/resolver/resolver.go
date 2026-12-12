@@ -401,8 +401,34 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 // serial-blocking), preference order decides among successes —
 // a preferred source gets a short grace window, then the first
 // verified success wins. SoundCloud joins as last lane.
+// IsPreviewURL reports a 30s preview stream (Deezer without ARL).
+// A preview must never win over a full-track source.
+func IsPreviewURL(u string) bool {
+	return strings.Contains(u, "cdnt-preview") ||
+		(strings.Contains(u, "dzcdn.net") && strings.Contains(u, "preview"))
+}
+
+// LadderFallback re-resolves title/artist through the ladder
+// excluding the source that just failed to bind.
+func (r *Registry) LadderFallback(ctx context.Context, query string, exclude Source) (Track, error) {
+	return r.ladderResolveExcluding(ctx, query, time.Now(), exclude)
+}
+
 func (r *Registry) ladderResolve(ctx context.Context, query string, start time.Time) (Track, error) {
+	return r.ladderResolveExcluding(ctx, query, start, "")
+}
+
+func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, start time.Time, exclude Source) (Track, error) {
 	order := append(r.ladderOrder(), SourceSoundCloud)
+	if exclude != "" {
+		filtered := order[:0]
+		for _, src := range order {
+			if src != exclude {
+				filtered = append(filtered, src)
+			}
+		}
+		order = filtered
+	}
 	type result struct {
 		src   Source
 		track Track
@@ -419,6 +445,9 @@ func (r *Registry) ladderResolve(ctx context.Context, query string, start time.T
 			if alt == SourceNetEase {
 				timeout = 6 * time.Second
 			}
+			if alt == SourceYouTube {
+				timeout = 10 * time.Second // yt-dlp daemon must not stall ladder
+			}
 			cctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			atrack, aerr := ares.Resolve(cctx, query)
@@ -434,6 +463,7 @@ func (r *Registry) ladderResolve(ctx context.Context, query string, start time.T
 		rank[s] = i
 	}
 	var best *result
+	var previewBest *result
 	var lastErr error
 	pending := len(order)
 	deadline := time.NewTimer(25 * time.Second)
@@ -451,6 +481,13 @@ func (r *Registry) ladderResolve(ctx context.Context, query string, start time.T
 				continue
 			}
 			log.Printf("resolve: %s ladder ok for %q (%dms)", res.src, query, time.Since(start).Milliseconds())
+			if IsPreviewURL(res.track.StreamURL) {
+				// 30s preview: fallback only, never wins while
+				// full-track sources are still pending.
+				cp := res
+				previewBest = &cp
+				continue
+			}
 			if best == nil || rank[res.src] < rank[best.src] {
 				cp := res
 				best = &cp
@@ -475,8 +512,11 @@ func (r *Registry) ladderResolve(ctx context.Context, query string, start time.T
 			pending = 0
 		}
 	}
+	if best == nil {
+		best = previewBest // every full-track source failed
+	}
 	if best != nil {
-		if r.cache != nil {
+		if r.cache != nil && !IsPreviewURL(best.track.StreamURL) {
 			r.cache.PutQuery(query, best.track)
 		}
 		LogResolve(best.src, start, nil)

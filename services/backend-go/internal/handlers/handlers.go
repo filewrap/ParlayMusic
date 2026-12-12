@@ -61,7 +61,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -72,6 +71,7 @@ import (
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/prefetch"
+	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
@@ -551,11 +551,22 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
 	}
-	if lastErr != nil && strings.Contains(lastErr.Error(), "HTTP 403") && h.deps.Registry != nil {
-		// Stale signed URL: drop cache, re-resolve fresh, retry once.
+	if lastErr != nil && h.deps.Registry != nil && startSec == 0 {
+		// Bind/probe failure: fall back to next source candidate
+		// automatically (e.g. Deezer preview probe died -> JioSaavn
+		// full track). Error only after every source fails.
 		h.deps.Registry.Invalidate(track)
-		if fresh, rerr := h.deps.Registry.ResolveTrack(ctx, track); rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL {
-			log.Printf("handlers: bind chat %d track %s 403 stale URL, re-resolved fresh stream", chatID, track.ID)
+		query := track.Title
+		if track.Artist != "" && track.Artist != "Unknown" {
+			query = track.Artist + " " + track.Title
+		}
+		fresh, rerr := h.deps.Registry.LadderFallback(ctx, query, resolver.Source(track.Source))
+		if rerr != nil || fresh.StreamURL == "" || resolver.IsPreviewURL(fresh.StreamURL) {
+			// Same-source fresh URL (stale signed URL / 403).
+			fresh, rerr = h.deps.Registry.ResolveTrack(ctx, track)
+		}
+		if rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL && !resolver.IsPreviewURL(fresh.StreamURL) {
+			log.Printf("handlers: bind chat %d track %s failed (%v); falling back to %s stream", chatID, track.ID, lastErr, fresh.Source)
 			if err := h.tryBindOnceAt(ctx, chatID, fresh, opts, startSec); err == nil {
 				frameCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 				frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)

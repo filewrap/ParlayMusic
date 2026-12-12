@@ -349,7 +349,7 @@ func (c *YtDlpClient) ExtractWithPoToken(ctx context.Context, url, poToken strin
 	if poToken != "" {
 		params["po_token"] = poToken
 	}
-	raw, err := c.call(ctx, "extract", params, 120*time.Second)
+	raw, err := c.call(ctx, "extract", params, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
