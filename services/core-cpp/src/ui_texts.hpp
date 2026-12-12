@@ -1595,8 +1595,10 @@ inline std::string playTooLongText(int minutes) {
 // /play ack (user order 2026-12-12): ONE emoji reply the moment
 // /play lands; find/join/play all happen in background with no
 // step narration, then that same message is edited into the
-// Now Playing (or queued / error) card.
-inline const char* kPlayAckEmoji = "🎵";
+// Now Playing (or queued / error) card. Star-struck, not the
+// music note (user order 2026-12-12): 🤩 is in Telegram's native
+// animated-emoji set, so a lone 🤩 message animates in clients.
+inline const char* kPlayAckEmoji = "🤩";
 
 // /mix lifecycle (TgMusicBot mix.go): usage when there is no query
 // and nothing playing to seed from; the fetching line while the

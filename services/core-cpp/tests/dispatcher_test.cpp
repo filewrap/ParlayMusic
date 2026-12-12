@@ -1635,7 +1635,7 @@ int main() {
         rig.d.handleMessage(makeMsg(-1053, 111, "/play Test Song"));
         settle_play(rig);
         CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "🎵" &&
+                  rig.tg.replies[0] == "🤩" &&
                   !contains(final_text(rig), "Service error") &&
                   !contains(final_text(rig), "Now Playing") &&
                   !contains(final_text(rig), "Searching"),

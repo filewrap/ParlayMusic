@@ -4137,7 +4137,7 @@ void Dispatcher::onStop(const CommandContext& ctx) {
     if (!ctx.silent_success) {
         // One "Playback stopped" reply; leave/queue-clear already
         // done above in background, and the message deletes itself
-        // after 45s (user order 2026-12-12).
+        // after 10s (user order 2026-12-12).
         int64_t id = was_active
             ? replyHtml(ctx, ui_texts::fmt(
                                  ui_texts::kStoppedCard,
@@ -4145,7 +4145,7 @@ void Dispatcher::onStop(const CommandContext& ctx) {
                                                userLabel(ctx))}}))
             : replyHtml(ctx, ui_texts::kCtlNotStreaming);
         if (id > 0)
-            scheduleDeleteAfter(ctx.message.chat.id, id, 45);
+            scheduleDeleteAfter(ctx.message.chat.id, id, 10);
     }
 }
 
