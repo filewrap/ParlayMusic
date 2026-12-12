@@ -10566,10 +10566,32 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         if (!settingsLive(cq.chat_id)) text += kSettingsDegradedSuffix;
         return text;
     };
+    // Same rich card + classic inline markup on edit as on send.
+    auto render_settings = [&](const ui_texts::ChatSettings& st) {
+        std::string title;
+        auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
+        title = t ? *t : std::to_string(cq.chat_id);
+        auto card = rich_ui::settingsCard(
+            "Chat Settings",
+            {{"Group", title},
+             {"Group ID", std::to_string(cq.chat_id)},
+             {"Play mode", st.play_mode},
+             {"Autoplay", st.autoplay ? "Enabled" : "Disabled"},
+             {"Thumbnails", st.thumbnails ? "Enabled" : "Disabled"}},
+            "Configure the bot's behavior in this chat "
+            "using the buttons below. Label buttons explain "
+            "each setting; value buttons toggle or cycle it.",
+            ui_texts::settingsKeyboard(st), panel_text());
+        std::string err;
+        if (card.ok && tg_.editRichMessage(cq.chat_id, cq.message_id,
+                                           card.message, card.keyboard,
+                                           &err))
+            return;
+        editCbCard(cq, panel_text(), ui_texts::settingsKeyboard(st));
+    };
     if (parts[2] == "main") {
         answerCb(cq, "");
-        editCbCard(cq, panel_text(),
-                   ui_texts::settingsKeyboard(chatSettings(cq.chat_id)));
+        render_settings(chatSettings(cq.chat_id));
         return;
     }
     if (parts[2] == "info") {
@@ -10784,12 +10806,11 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     }
     if (!saveChatSettings(cq.chat_id, s)) {
         answerCb(cq, ui_texts::kSettingsSaveFailed, true);
-        editCbCard(cq, panel_text(),
-                   ui_texts::settingsKeyboard(before));
+        render_settings(before);
         return;
     }
     answerCb(cq, ui_texts::kSettingsUpdated);
-    editCbCard(cq, panel_text(), ui_texts::settingsKeyboard(s));
+    render_settings(s);
 }
 
 void Dispatcher::cbLang(const TgCallbackQuery& cq,

@@ -100,25 +100,6 @@ inline bool addDetails(RichCard& card, const std::string& header,
                                 blocks, open, &card.error);
 }
 
-// Restore a card's inline keyboard as nested button rows inside
-// the rich message (inputPageBlockButtonRow). Discarding kb left
-// quality/settings/help/search/queue with no buttons at all.
-inline bool addKbRows(RichCard& card, const InlineKeyboard& kb) {
-    for (const auto& row : kb) {
-        std::vector<rich::RichButton> btns;
-        for (const auto& b : row) {
-            rich::RichButton rb;
-            rb.button = b;
-            rb.style = b.style;
-            btns.push_back(rb);
-        }
-        if (!btns.empty() &&
-            !card.message.buttonRow(btns, "left", &card.error))
-            return false;
-    }
-    return true;
-}
-
 }  // namespace detail
 
 // --- Now playing ---------------------------------------------------------
@@ -137,9 +118,9 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
     // up next) are minimal lines in the card, no Details block.
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = {};  // filled below, progress row dropped
     bool built = true;
     if (!thumb.empty() && rich::isUsableInputFile(thumb))
         built = card.message.photoBlock(thumb, rich::rtPlain(""), Json(),
@@ -201,24 +182,13 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
             rich::rtItalic(rich::rtPlain(
                 "Clean sound, straight to the voice chat.")),
             Json(), &card.error);
-    // Nested small controls: progress as a text line, every other
-    // keyboard row as a nested inline button row, same callbacks.
+    // Playing controls: classic inline markup, progress row dropped.
     for (const auto& row : kb) {
-        if (!built) break;
         if (row.size() == 1 &&
             row[0].callback_data.find(":progress:") !=
-                std::string::npos) {
-            continue;  // progress bar removed (user order)
-        }
-        std::vector<rich::RichButton> btns;
-        for (const auto& b : row) {
-            rich::RichButton rb;
-            rb.button = b;
-            rb.style = b.style;
-            btns.push_back(rb);
-        }
-        if (!btns.empty())
-            built = card.message.buttonRow(btns, "left", &card.error);
+                std::string::npos)
+            continue;
+        card.keyboard.push_back(row);
     }
     card.ok = built;
     return card;
@@ -233,9 +203,9 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
                           const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     bool built = card.message.heading(
         2,
         rich::rtTexts({rich::rtPlain("Current Queue "),
@@ -271,7 +241,6 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
             "Up Next • " + std::to_string(total_up_next) + " tracks",
             std::move(rows));
     }
-    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -291,9 +260,9 @@ inline RichCard searchCard(const std::string& query,
                            const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     bool built = card.message.heading(
         2, rich::rtPlain("Search Results for " + query), &card.error);
     if (built) {
@@ -330,7 +299,6 @@ inline RichCard searchCard(const std::string& query,
                            std::to_string(total_pages) + "."
                      : ""))),
             &card.error);
-    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -343,9 +311,9 @@ inline RichCard helpCard(
     InlineKeyboard kb, const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     bool built = card.message.heading(1, rich::rtPlain(title), &card.error);
     if (built && !intro.empty())
         built = card.message.paragraph(rich::rtPlain(intro), &card.error);
@@ -353,7 +321,6 @@ inline RichCard helpCard(
         if (!built) break;
         built = detail::addDetails(card, header, {body});
     }
-    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -368,9 +335,9 @@ inline RichCard settingsCard(
     const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     bool built = card.message.heading(2, rich::rtPlain(title), &card.error);
     if (built) {
         std::vector<std::vector<RichMessage::TableCell>> table;
@@ -381,7 +348,6 @@ inline RichCard settingsCard(
     }
     if (built && !note.empty())
         built = detail::addDetails(card, "About these settings", {note});
-    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -397,9 +363,9 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
                             const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     bool built = card.message.heading(2, rich::rtPlain("Audio Quality"),
                                       &card.error);
     std::vector<rich::RichButton> badges;
@@ -456,7 +422,6 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
              "\u2022 VBR \u2014 variable rate, better quality per data.",
              "\u2022 FEC \u2014 repair data for weak networks.",
              "\u2022 DTX \u2014 sends less during silence."});
-    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -549,16 +514,15 @@ inline RichCard roomCard(const std::string& room_name,
             rows.push_back({detail::cell(m)});
         built = detail::addTable(card, "", std::move(rows), false);
     }
-    if (built && (!join_callback.empty() || !leave_callback.empty())) {
-        std::vector<rich::RichButton> row;
-        if (!join_callback.empty())
-            row.push_back(rich::RichButton::callback(
-                "Join room", join_callback, ButtonStyle::Success));
-        if (!leave_callback.empty())
-            row.push_back(rich::RichButton::callback(
-                "Leave room", leave_callback, ButtonStyle::Danger));
-        built = card.message.buttonRow(row, "", &card.error);
-    }
+    // Room controls: classic inline markup.
+    std::vector<InlineButton> row;
+    if (!join_callback.empty())
+        row.push_back(InlineButton::callback(
+            "Join room", join_callback, ButtonStyle::Success));
+    if (!leave_callback.empty())
+        row.push_back(InlineButton::callback(
+            "Leave room", leave_callback, ButtonStyle::Danger));
+    if (!row.empty()) card.keyboard.push_back(row);
     card.ok = built;
     return card;
 }
@@ -587,16 +551,14 @@ inline RichCard recommendationCard(const std::string& title,
         built = card.message.paragraph(rich::rtPlain(artist), &card.error);
     if (built && !reason.empty())
         built = detail::addDetails(card, "Why this pick", {reason});
-    if (built && (!play_callback.empty() || !queue_callback.empty())) {
-        std::vector<rich::RichButton> row;
-        if (!play_callback.empty())
-            row.push_back(rich::RichButton::callback(
-                "Play", play_callback, ButtonStyle::Primary));
-        if (!queue_callback.empty())
-            row.push_back(rich::RichButton::callback(
-                "Add to queue", queue_callback, ButtonStyle::Success));
-        built = card.message.buttonRow(row, "", &card.error);
-    }
+    std::vector<InlineButton> row;
+    if (!play_callback.empty())
+        row.push_back(InlineButton::callback(
+            "Play", play_callback, ButtonStyle::Primary));
+    if (!queue_callback.empty())
+        row.push_back(InlineButton::callback(
+            "Add to queue", queue_callback, ButtonStyle::Success));
+    if (!row.empty()) card.keyboard.push_back(row);
     card.ok = built;
     return card;
 }
@@ -641,16 +603,6 @@ inline RichCard mlRecsCard(const std::string& heading,
         if (it.token.empty() || shown >= 5) break;
         ++shown;
         std::string n = std::to_string(it.rank);
-        std::vector<rich::RichButton> row;
-        row.push_back(rich::RichButton::callback(
-            "Play " + n, "pl:ml:play:" + it.token, ButtonStyle::Primary));
-        row.push_back(rich::RichButton::callback(
-            "+" + n, "pl:ml:plus:" + it.token, ButtonStyle::Success));
-        row.push_back(rich::RichButton::callback(
-            "-" + n, "pl:ml:minus:" + it.token, ButtonStyle::Danger));
-        row.push_back(rich::RichButton::callback(
-            "Why " + n, "pl:ml:why:" + it.token));
-        if (built) built = card.message.buttonRow(row, "", &card.error);
         card.keyboard.push_back({
             InlineButton::callback("Play " + n, "pl:ml:play:" + it.token,
                                    ButtonStyle::Primary),
@@ -740,9 +692,9 @@ inline RichCard htmlPhotoCard(const std::string& html,
                               const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Controls nest inside the card as small inline button rows
-    // (user order 2026-12-12); no big reply-markup keyboard.
-    card.keyboard = {};
+    // Classic inline markup buttons (user order 2026-12-12):
+    // nested rich buttons only for ordered badges/profile.
+    card.keyboard = kb;
     card.message = rich::RichMessage::fromHtml(
         "<img src=\"tg://photo?id=cover\">\n" + html);
     std::string err;

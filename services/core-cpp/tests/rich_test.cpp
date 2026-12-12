@@ -151,9 +151,8 @@ int main() {
                   !contains(j, "Details") &&
                   !contains(j, "inputPageBlockDetails"),
               "now-playing: minimal, divider + tagline, no table/details");
-        CHECK(card.keyboard.empty() &&
-                  contains(j, "Pause") && contains(j, "Auto: Off"),
-              "now-playing: controls nested in card, no reply keyboard");
+        CHECK(!card.keyboard.empty() && !contains(j, "Pause"),
+              "now-playing: controls classic inline markup, badges nested only");
         CHECK(contains(j, "Song & Dance"),
               "now-playing: title unescaped for blocks");
         CHECK(!contains(j, "Song &amp; Dance"),
