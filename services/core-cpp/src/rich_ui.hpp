@@ -774,48 +774,52 @@ struct CompassItem {
 inline RichCard compassCard(const std::string& title,
                             const std::vector<CompassItem>& items,
                             const std::string& classic_html) {
+    // Minimal bold (user order 2026-12-12): heading + nested badge,
+    // numbered track lines only, no Why table/column, small nested
+    // +/- feedback per pick, no big red/green reply rows.
     RichCard card;
     card.classic_html = classic_html;
-    int i = 0;
-    for (const auto& item : items) {
-        ++i;
-        std::vector<InlineButton> row;
-        if (!item.minus_callback.empty())
-            row.push_back(InlineButton::callback(
-                "- " + std::to_string(i), item.minus_callback,
-                ButtonStyle::Danger));
-        if (!item.plus_callback.empty())
-            row.push_back(InlineButton::callback(
-                "+ " + std::to_string(i), item.plus_callback,
-                ButtonStyle::Success));
-        if (!row.empty()) card.keyboard.push_back(std::move(row));
-    }
-    bool built = card.message.heading(
-        2,
-        rich::rtTexts({rich::rtBadge(rich::kBadgeMlPick),
-                       rich::rtPlain(" " + title)}),
-        &card.error);
+    card.keyboard = {};
+    bool built = card.message.heading(2, rich::rtPlain(title),
+                                      &card.error);
+    if (built)
+        built = card.message.buttonRow(
+            {rich::RichButton::callback(rich::kBadgeMlPick, "pl:noop",
+                                        ButtonStyle::Primary)},
+            "left", &card.error);
     if (built && items.empty())
         built = card.message.paragraph(
             rich::rtItalic(rich::rtPlain("No suggestions right now.")),
             &card.error);
-    if (built && !items.empty()) {
-        std::vector<std::vector<RichMessage::TableCell>> rows;
-        rows.push_back({detail::cell("#", true), detail::cell("Track", true),
-                        detail::cell("Why", true)});
-        int n = 0;
-        for (const auto& item : items) {
-            Json title_rt = rich::rtPlain(item.title);
-            if (!item.source_url.empty())
-                title_rt = rich::rtUrl(title_rt, item.source_url);
-            if (!item.artist.empty())
-                title_rt = rich::rtTexts(
-                    {title_rt, rich::rtPlain(" — " + item.artist)});
-            rows.push_back({detail::cell(std::to_string(++n)),
-                            detail::cellRt(std::move(title_rt)),
-                            detail::cell(item.reason)});
-        }
-        built = detail::addTable(card, "", std::move(rows));
+    int n = 0;
+    for (const auto& item : items) {
+        if (!built) break;
+        ++n;
+        Json title_rt = rich::rtPlain(detail::raw(
+            ui_texts::htmlEscape(rich::htmlUnescape(item.title))));
+        if (!item.source_url.empty())
+            title_rt = rich::rtUrl(title_rt, item.source_url);
+        std::vector<Json> parts = {
+            rich::rtPlain(std::to_string(n) + ". "),
+            rich::rtBold(title_rt)};
+        if (!item.artist.empty())
+            parts.push_back(rich::rtItalic(rich::rtPlain(
+                " — " + detail::raw(ui_texts::htmlEscape(
+                            rich::htmlUnescape(item.artist))))));
+        built = card.message.paragraph(rich::rtTexts(parts),
+                                       &card.error);
+        if (!built) break;
+        std::vector<rich::RichButton> fb;
+        if (!item.minus_callback.empty())
+            fb.push_back(rich::RichButton::callback(
+                "- " + std::to_string(n), item.minus_callback,
+                ButtonStyle::Default));
+        if (!item.plus_callback.empty())
+            fb.push_back(rich::RichButton::callback(
+                "+ " + std::to_string(n), item.plus_callback,
+                ButtonStyle::Default));
+        if (!fb.empty())
+            built = card.message.buttonRow(fb, "left", &card.error);
     }
     if (built)
         built = card.message.footer(

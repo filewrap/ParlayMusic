@@ -310,21 +310,16 @@ int main() {
                                          {item}, "classic");
         std::string j = dump(card);
         std::string kb = rich::inlineKeyboardMarkupJson(card.keyboard).dump();
-        CHECK(card.ok && contains(j, " ML PICK ") &&
-                  contains(j, "inputPageBlockTable") &&
-                  contains(j, "Alpha"),
-              "compass: ML PICK badge + picks table");
-        // Callback data rides base64 in the keyboard JSON; the
-        // labels + explicit Danger/Success styles are the pin.
-        CHECK(contains(kb, "buttonStyleDanger") &&
-                  contains(kb, "buttonStyleSuccess") &&
-                  contains(kb, "\"- 1\"") && contains(kb, "\"+ 1\"") &&
-                  card.keyboard.size() == 1 &&
-                  card.keyboard[0][0].callback_data ==
-                      "pl:compass:fb:tokminus" &&
-                  card.keyboard[0][1].callback_data ==
-                      "pl:compass:fb:tokplus",
-              "compass: styled -/+ feedback keyboard");
+        CHECK(card.ok && contains(j, "ML PICK") &&
+                  !contains(j, "inputPageBlockTable") &&
+                  !contains(j, "Why") && contains(j, "Alpha") &&
+                  contains(j, "1. "),
+              "compass: ML PICK badge + numbered picks, no Why table");
+        CHECK(card.keyboard.empty() && contains(j, "\"- 1\"") &&
+                  contains(j, "\"+ 1\"") &&
+                  !contains(j, "buttonStyleDanger") &&
+                  !contains(j, "buttonStyleSuccess"),
+              "compass: small nested -/+ feedback, no red/green rows");
         auto member = rich_ui::membershipCard("added", "Group", -1001,
                                               "kailashhh", 7, "classic");
         j = dump(member);
