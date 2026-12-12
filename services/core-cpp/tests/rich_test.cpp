@@ -141,7 +141,7 @@ int main() {
               "now-playing: Blocks source");
         CHECK(contains(j, "inputPageBlockPhoto"),
               "now-playing: media block");
-        CHECK(contains(j, " LIVE "), "now-playing: LIVE badge");
+        CHECK(contains(j, " Now ") && contains(j, "Playing"), "now-playing: Playing + Now badge");
         CHECK(contains(j, "inputPageBlockTable"),
               "now-playing: facts table");
         CHECK(contains(j, "Song & Dance"),

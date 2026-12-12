@@ -159,6 +159,8 @@ parlay::TgUser tdUser(parlay::TdLibClient& bot, int64_t user_id,
     if (!resp.isNull() && !parlay::TdLibClient::isError(resp)) {
         const parlay::Json* fn = resp.find("first_name");
         if (fn) user.first_name = fn->asString();
+        const parlay::Json* ln = resp.find("last_name");
+        if (ln) user.last_name = ln->asString();
         user.username = parlay::TdLibClient::usernameFromUserJson(resp);
         const parlay::Json* ty = resp.find("type");
         const parlay::Json* tt = ty ? ty->find("@type") : nullptr;

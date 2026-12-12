@@ -19,6 +19,7 @@ namespace parlay {
 struct TgUser {
     int64_t id = 0;
     std::string first_name;
+    std::string last_name;
     std::string username;
     bool is_bot = false;
 };

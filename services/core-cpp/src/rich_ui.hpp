@@ -115,20 +115,31 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
     if (built)
         built = card.message.heading(
             2,
-            paused ? rich::rtPlain("Now Playing — Paused")
-                   : rich::rtTexts({rich::rtPlain("Now Playing "),
-                                    rich::rtBadge(rich::kBadgeLive)}),
+            rich::rtTexts(
+                {rich::rtPlain(paused ? "Playing — Paused "
+                                      : "Playing "),
+                 rich::rtBadge(rich::kBadgeNow)}),
             &card.error);
-    if (built)
-        built = detail::addTable(
-            card, "",
-            {{detail::cell("Track", true),
-              detail::cellRt(detail::trackRt(track))},
-             {detail::cell("Duration", true),
-              detail::cell(track.duration)},
-             {detail::cell("Requested by", true),
-              detail::cell(detail::raw(track.requester))}},
-            false);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("Track", true),
+                        detail::cellRt(detail::trackRt(track))});
+        if (!track.artist.empty())
+            rows.push_back({detail::cell("Artist", true),
+                            detail::cell(detail::raw(track.artist))});
+        rows.push_back({detail::cell("Duration", true),
+                        detail::cell(track.duration)});
+        if (!ui_texts::sourceLabel(track.source).empty())
+            rows.push_back(
+                {detail::cell("Source", true),
+                 detail::cell(ui_texts::sourceLabel(track.source))});
+        rows.push_back({detail::cell("Requested by", true),
+                        detail::cell(detail::raw(track.requester))});
+        if (!track.next_title.empty())
+            rows.push_back({detail::cell("Up next", true),
+                            detail::cell(detail::raw(track.next_title))});
+        built = detail::addTable(card, "", std::move(rows), false);
+    }
     card.ok = built;
     return card;
 }

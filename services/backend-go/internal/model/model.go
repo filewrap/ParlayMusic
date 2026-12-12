@@ -125,6 +125,11 @@ type RoomState struct {
 	Loop        int                `json:"loop"`
 	Shuffle     bool               `json:"shuffle"`
 	Autoplay    bool               `json:"autoplay"`
+	// AutoplaySet records an explicit user choice. Autoplay is ON
+	// by default (user order 2026-12-12): a stored false with
+	// AutoplaySet=false is the old never-chosen default and reads
+	// as ON; only an explicit disable (AutoplaySet=true) is off.
+	AutoplaySet bool `json:"autoplay_set,omitempty"`
 	Volume      int                `json:"volume"`
 	Speed       float64            `json:"speed"`
 	Paused      bool               `json:"paused"`
@@ -158,8 +163,12 @@ type RoomState struct {
 // DefaultRoomState returns a fresh room for a chat: volume 100,
 // speed 1.0, everything else off/empty (vc-go room.go: newRoom).
 func DefaultRoomState(chatID int64) RoomState {
-	return RoomState{ChatID: chatID, Volume: 100, Speed: 1.0}
+	return RoomState{ChatID: chatID, Volume: 100, Speed: 1.0, Autoplay: true}
 }
+
+// AutoplayOn is the effective autoplay flag: on unless the user
+// explicitly turned it off.
+func (st RoomState) AutoplayOn() bool { return st.Autoplay || !st.AutoplaySet }
 
 // VoteState is one crowd-vote round on a track in a chat (bucket
 // "votes", ported from queue-rust). Voters maps voter user id to the
@@ -237,6 +246,8 @@ type ChatSettings struct {
 	CleanDelayMin     int    `json:"clean_delay_min"`
 	Thumbnails        bool   `json:"thumbnails"`
 	Autoplay          bool   `json:"autoplay"`
+	// AutoplaySet: explicit user choice recorded (see RoomState).
+	AutoplaySet       bool   `json:"autoplay_set,omitempty"`
 	AutoplayLang      string `json:"autoplay_lang"`
 	AutoplayMood      string `json:"autoplay_mood"`
 	SilentMode        bool   `json:"silent_mode"`
@@ -279,7 +290,7 @@ func DefaultChatSettings() ChatSettings {
 		CleanMode:         false,
 		CleanDelayMin:     0,
 		Thumbnails:        true,
-		Autoplay:          false,
+		Autoplay:          true,
 		AutoplayLang:      "",
 		AutoplayMood:      "",
 		SilentMode:        false,
@@ -290,6 +301,10 @@ func DefaultChatSettings() ChatSettings {
 		ChatMusicDownload: true,
 	}
 }
+
+// AutoplayOn is the effective autoplay flag for settings: on
+// unless explicitly turned off.
+func (st ChatSettings) AutoplayOn() bool { return st.Autoplay || !st.AutoplaySet }
 
 // RadioState is the persisted radio state for one chat (bucket
 // "radio", ported from radio-js). Reachable is a pointer because the

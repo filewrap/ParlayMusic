@@ -422,6 +422,10 @@ func TestAutoplaySkipGate(t *testing.T) {
 	m := newTestManager(t)
 	ctx := context.Background()
 	mustPlay(t, m, 1, mkTrack("yt:a", 100))
+	// Autoplay is ON by default; only an explicit disable gates.
+	if _, err := m.SetAutoplay(1, false); err != nil {
+		t.Fatalf("SetAutoplay off: %v", err)
+	}
 	if _, _, err := m.AutoplaySkip(ctx, 1); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("autoplay_skip with autoplay off: %v", err)
 	}
@@ -471,9 +475,10 @@ func TestStopKeepsShuffleAndVolumePrunesDefaultRooms(t *testing.T) {
 	if err != nil || snap.Track != nil || len(snap.Queue) != 0 {
 		t.Fatalf("Stop: %+v %v", snap, err)
 	}
-	// Shuffle and volume survive the stop; loop/autoplay reset.
+	// Shuffle, volume and the autoplay preference survive the
+	// stop; loop resets.
 	rs := m.rooms[1]
-	if rs == nil || !rs.st.Shuffle || rs.st.Volume != 150 || rs.st.Autoplay || rs.st.Loop != 0 {
+	if rs == nil || !rs.st.Shuffle || rs.st.Volume != 150 || !rs.st.AutoplayOn() || rs.st.Loop != 0 {
 		t.Fatalf("room after stop: %+v", rs.st)
 	}
 	// Idempotent stop on an unknown chat: 200, empty snapshot.

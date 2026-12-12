@@ -101,6 +101,17 @@ public:
     virtual int64_t sendMessageId(int64_t chat_id, const std::string& text,
                                   int64_t reply_to = 0,
                                   std::string* error_out = nullptr) = 0;
+    // TRUE plain-text send: classic inputMessageText, formattedText
+    // with NO entities, no Rich Message wrapper. Telegram only
+    // animates a lone emoji when the message carries nothing else
+    // (user order 2026-12-12) — the /play ack uses this seam.
+    // Default falls back to sendMessageId (test fakes).
+    virtual int64_t sendPlainTextId(int64_t chat_id,
+                                    const std::string& text,
+                                    int64_t reply_to = 0,
+                                    std::string* error_out = nullptr) {
+        return sendMessageId(chat_id, text, reply_to, error_out);
+    }
     // HTML send with an optional inline keyboard. The text is sent
     // as a TDLib Rich Message (inputMessageRichMessage with a
     // richMessageSourceHtml source), so headings <h1>..<h6> and the
@@ -267,6 +278,9 @@ public:
     int64_t sendMessageId(int64_t chat_id, const std::string& text,
                           int64_t reply_to = 0,
                           std::string* error_out = nullptr) override;
+    int64_t sendPlainTextId(int64_t chat_id, const std::string& text,
+                            int64_t reply_to = 0,
+                            std::string* error_out = nullptr) override;
     int64_t sendMessageHtml(int64_t chat_id, const std::string& text,
                             const InlineKeyboard& kb, int64_t reply_to = 0,
                             std::string* error_out = nullptr) override;

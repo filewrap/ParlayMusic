@@ -326,8 +326,8 @@ func snapshotLocked(rs *roomState) model.NowPlaying {
 		PositionSec:     positionLocked(rs),
 		Queue:           waitingLocked(rs),
 		Shuffle:         rs.st.Shuffle,
-		Autoplay:        rs.st.Autoplay,
-		AutoplayEnabled: rs.st.Autoplay,
+		Autoplay:        rs.st.AutoplayOn(),
+		AutoplayEnabled: rs.st.AutoplayOn(),
 		Volume:          rs.st.Volume,
 		Speed:           rs.st.Speed,
 	}
@@ -695,7 +695,7 @@ func isDefaultLocked(rs *roomState) bool {
 		!st.Playing &&
 		st.Loop == 0 &&
 		!st.Shuffle &&
-		!st.Autoplay &&
+		!st.AutoplaySet &&
 		len(st.AutoplayHistory) == 0 &&
 		st.Volume == 100 &&
 		st.Speed == 1.0 &&
@@ -784,7 +784,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 	// made a track enqueued during the pick look like the current
 	// track in snapshots.
 	m.goIdleLocked(rs)
-	if rs.st.Autoplay && m.picker != nil {
+	if rs.st.AutoplayOn() && m.picker != nil {
 		if len(rs.st.AutoplayHistory) >= MaxAutoplayHistory {
 			rs.st.AutoplayHistory = nil
 			m.goIdleLocked(rs)
@@ -916,7 +916,7 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 		m.mu.Unlock()
 		return model.Track{}, model.Track{}, ErrNothingPlaying
 	}
-	if !rs.st.Autoplay {
+	if !rs.st.AutoplayOn() {
 		m.mu.Unlock()
 		return model.Track{}, model.Track{}, fmt.Errorf("%w: autoplay is off in this chat", ErrInvalid)
 	}
@@ -938,7 +938,7 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rs, ok = m.rooms[chatID]
-	if !ok || !rs.st.Playing || len(rs.st.Queue) == 0 || rs.st.Queue[0].Track.ID != last.ID || !rs.st.Autoplay {
+	if !ok || !rs.st.Playing || len(rs.st.Queue) == 0 || rs.st.Queue[0].Track.ID != last.ID || !rs.st.AutoplayOn() {
 		return model.Track{}, model.Track{}, ErrStale
 	}
 	if err != nil {
@@ -955,8 +955,9 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 	return pick, last, nil
 }
 
-// Stop clears the active track and the whole list; loop and
-// autoplay reset to off; autoplay history is cleared; paused is
+// Stop clears the active track and the whole list; loop resets
+// to off; the autoplay preference is KEPT (default on, explicit
+// choice respected across stops); autoplay history is cleared; paused is
 // cleared. Shuffle is KEPT (persistent setting, all three
 // engines); volume/mute are kept. Always succeeds, even with no
 // room (idempotent stop, §1.5). A room left with no state worth
@@ -968,13 +969,12 @@ func (m *Manager) Stop(chatID int64) (model.NowPlaying, error) {
 	if !ok {
 		return model.NowPlaying{
 			ChatID: chatID, Engine: "backend-go",
-			Queue: []model.QueueItem{}, Volume: 100, Speed: 1.0,
+			Queue: []model.QueueItem{}, Volume: 100, Speed: 1.0, Autoplay: true, AutoplayEnabled: true,
 		}, nil
 	}
 	rs.st.Queue = nil
 	rs.st.Playing = false
 	rs.st.Loop = 0
-	rs.st.Autoplay = false
 	rs.st.AutoplayHistory = nil
 	rs.st.Paused = false
 	rs.st.PositionSec = 0
@@ -987,7 +987,7 @@ func (m *Manager) Stop(chatID int64) (model.NowPlaying, error) {
 		}
 		return model.NowPlaying{
 			ChatID: chatID, Engine: "backend-go",
-			Queue: []model.QueueItem{}, Volume: 100, Speed: 1.0,
+			Queue: []model.QueueItem{}, Volume: 100, Speed: 1.0, Autoplay: true, AutoplayEnabled: true,
 		}, nil
 	}
 	if err := m.persistLocked(rs); err != nil {
@@ -1167,6 +1167,7 @@ func (m *Manager) SetAutoplay(chatID int64, enabled bool) (model.NowPlaying, err
 		return model.NowPlaying{}, ErrNothingPlaying
 	}
 	rs.st.Autoplay = enabled
+	rs.st.AutoplaySet = true
 	if !enabled {
 		rs.st.AutoplayHistory = nil
 	}

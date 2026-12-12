@@ -159,62 +159,49 @@ int main() {
     CHECK(cbSearchPick(10, 123456789012LL, "a1b2c3d4e5").size() <= 64,
           "callback_data: search pick fits 64 bytes");
 
-    // --- player keyboard: merged 6-row layout ---------------------------
+    // --- player keyboard: icon rows, no thumbnails button ----------
     {
         InlineKeyboard kb = playerKeyboard(-1001, false, true, 2, "tok123",
                                            true, 90, 200);
-        CHECK(kb.size() == 6, "playerKeyboard: 6 rows with progress");
+        CHECK(kb.size() == 5, "playerKeyboard: 5 rows with progress");
         CHECK(kb[0].size() == 1 && kb[0][0].callback_data == "pl:player:progress:-1001",
               "playerKeyboard: row 1 is the progress no-op button");
         CHECK(contains(kb[0][0].text, "1:30"),
               "playerKeyboard: progress label shows the position");
-        CHECK(kb[1].size() == 4 && kb[1][0].text == "Pause" &&
+        CHECK(kb[1].size() == 4 && kb[1][0].text == "\u275A\u275A" &&
                   kb[1][0].callback_data == "pl:player:pause:-1001",
-              "playerKeyboard: row 2 pause button when playing");
-        CHECK(kb[1][1].text == "Loop ×2",
-              "playerKeyboard: loop button shows the remaining count");
+              "playerKeyboard: row 2 pause icon when playing");
+        CHECK(kb[1][1].text == "\u21BB\uFE0E \u00D72",
+              "playerKeyboard: loop icon shows the remaining count");
+        CHECK(kb[1][2].text == "\u23ED\uFE0E" &&
+                  kb[1][3].text == "\u23F9\uFE0E",
+              "playerKeyboard: skip/stop text icons");
         CHECK(kb[2].size() == 2 &&
                   kb[2][0].callback_data == "pl:player:seekback15:-1001" &&
                   kb[2][1].callback_data == "pl:player:seek15:-1001",
-              "playerKeyboard: row 3 is the ±15s seek pair");
+              "playerKeyboard: row 3 is the seek pair");
         CHECK(kb[3].size() == 1 &&
-                  contains(kb[3][0].text, "Autoplay: Enabled"),
-              "playerKeyboard: row 4 is the autoplay toggle");
-        CHECK(kb[4].size() == 1 &&
-                  contains(kb[4][0].text, "Thumbnails: Enabled") &&
-                  kb[4][0].callback_data == "pl:player:thumb:-1001",
-              "playerKeyboard: row 5 is the thumbnails toggle, on");
-        CHECK(kb[5].size() == 2 &&
-                  kb[5][1].callback_data == "pl:player:addlist:tok123",
-              "playerKeyboard: row 6 has Close + Add to Playlist");
+                  contains(kb[3][0].text, "Autoplay: Enabled") &&
+                  kb[3][0].style == parlay::ButtonStyle::Success,
+              "playerKeyboard: row 4 autoplay toggle, green when on");
+        bool has_thumb = false;
+        for (const auto& row : kb)
+            for (const auto& b : row)
+                if (contains(b.text, "Thumbnails")) has_thumb = true;
+        CHECK(!has_thumb, "playerKeyboard: no Thumbnails button");
+        CHECK(kb[4].size() == 2 && kb[4][0].text == "\u2715\uFE0E" &&
+                  kb[4][1].text == "Add to Playlist" &&
+                  kb[4][1].callback_data == "pl:player:addlist:tok123",
+              "playerKeyboard: row 5 close icon + Add to Playlist");
     }
     {
         InlineKeyboard kb = playerKeyboard(-1001, true, false, 0, "", false, 0, 0);
-        CHECK(kb.size() == 5, "playerKeyboard: 5 rows without progress");
-        CHECK(kb[0][0].text == "Resume" &&
+        CHECK(kb.size() == 4, "playerKeyboard: 4 rows without progress");
+        CHECK(kb[0][0].text == "\u25B6\uFE0E" &&
                   kb[0][0].callback_data == "pl:player:resume:-1001",
-              "playerKeyboard: paused state shows the resume button");
-        CHECK(kb[3].size() == 1 &&
-                  contains(kb[3][0].text, "Thumbnails: Enabled"),
-              "playerKeyboard: thumbnails toggle on by default");
-        CHECK(kb[4].size() == 1 && kb[4][0].text == "Close",
+              "playerKeyboard: paused state shows the play icon");
+        CHECK(kb[3].size() == 1 && kb[3][0].text == "\u2715\uFE0E",
               "playerKeyboard: no Add to Playlist without a token");
-    }
-    {
-        // Thumbnails toggle shows the current state, like the
-        // autoplay row (Package 2, row A35).
-        InlineKeyboard kb = playerKeyboard(-1001, false, true, 0, "", true,
-                                           0, 0, false);
-        CHECK(kb.size() == 6 &&
-                  kb[4].size() == 1 &&
-                  contains(kb[4][0].text, "Thumbnails: Disabled") &&
-                  kb[4][0].callback_data == "pl:player:thumb:-1001",
-              "playerKeyboard: thumbnails toggle shows Disabled when off");
-        InlineKeyboard kb_on = playerKeyboard(-1001, false, true, 0, "",
-                                              true, 0, 0, true);
-        CHECK(kb_on[4].size() == 1 &&
-                  contains(kb_on[4][0].text, "Thumbnails: Enabled"),
-              "playerKeyboard: thumbnails toggle shows Enabled when on");
     }
 
     // --- menu panel keyboard ---------------------------------------------

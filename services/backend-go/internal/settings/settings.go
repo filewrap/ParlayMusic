@@ -141,7 +141,7 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"clean_mode":          st.CleanMode,
 		"clean_delay_min":     st.CleanDelayMin,
 		"thumbnails":          st.Thumbnails,
-		"autoplay":            st.Autoplay,
+		"autoplay":            st.AutoplayOn(),
 		"autoplay_lang":       st.AutoplayLang,
 		"autoplay_mood":       st.AutoplayMood,
 		"silent_mode":         st.SilentMode,
@@ -276,6 +276,7 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return err
 		}
 		st.Autoplay = b
+		st.AutoplaySet = true
 	case "autoplay_lang":
 		s, err := parseString(raw)
 		if err != nil {
@@ -462,6 +463,7 @@ func (s *Service) handleSettings(ctx context.Context, req uds.Request) (any, err
 			room, rfound, rerr := s.store.GetRoom(chatID)
 			if rerr == nil && rfound {
 				room.Autoplay = st.Autoplay
+				room.AutoplaySet = true
 				room.UpdatedAt = time.Now().Unix()
 				_ = s.store.PutRoom(room)
 			}

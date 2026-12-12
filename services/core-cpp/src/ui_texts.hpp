@@ -12,6 +12,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -1027,7 +1028,26 @@ struct CardTrack {
     // Telegram renders the image preview. Empty when the track has
     // no thumbnail.
     std::string thumb_url;
+    std::string artist;      // escaped, may be empty
+    std::string source;      // raw source id (jiosaavn/netease/...)
+    std::string next_title;  // escaped up-next title / autoplay note
 };
+
+// Pretty source label for cards.
+inline std::string sourceLabel(const std::string& source) {
+    if (source == "jiosaavn") return "JioSaavn";
+    if (source == "netease") return "NetEase";
+    if (source == "deezer") return "Deezer";
+    if (source == "youtube") return "YouTube";
+    if (source == "spotify") return "Spotify";
+    if (source == "soundcloud") return "SoundCloud";
+    if (source == "telegram") return "Telegram file";
+    if (source.empty()) return "";
+    std::string out = source;
+    out[0] = static_cast<char>(std::toupper(
+        static_cast<unsigned char>(out[0])));
+    return out;
+}
 
 inline std::string trackLink(const CardTrack& t) {
     if (!t.url.empty()) return "<a href=\"" + t.url + "\">" + t.title + "</a>";
@@ -1042,13 +1062,19 @@ inline std::string nowPlayingText(const CardTrack& t) {
     // "\n"-separated fields rendered as one run-on line. The classic
     // caption path strips <p> back to newlines (see
     // downgradeHeadingsForClassic), so photo captions keep working.
-    return fmt("<h2>Now Playing</h2>"
-               "<p><b>▫ Track:</b> {track}</p>"
-               "<p><b>▫ Duration:</b> {duration}</p>"
-               "<p><b>▫ Requested by:</b> {by}</p>",
-               {{"track", trackLink(t)},
-                {"duration", t.duration},
-                {"by", htmlEscape(t.requester)}});
+    std::string out =
+        "<h2>Playing <mark><b> Now </b></mark></h2>"
+        "<p><b>▫ Track:</b> " + trackLink(t) + "</p>";
+    if (!t.artist.empty())
+        out += "<p><b>▫ Artist:</b> " + t.artist + "</p>";
+    out += "<p><b>▫ Duration:</b> " + t.duration + "</p>";
+    if (!sourceLabel(t.source).empty())
+        out += "<p><b>▫ Source:</b> " + sourceLabel(t.source) + "</p>";
+    out += "<p><b>▫ Requested by:</b> " + htmlEscape(t.requester) +
+           "</p>";
+    if (!t.next_title.empty())
+        out += "<p><b>▫ Up next:</b> " + t.next_title + "</p>";
+    return out;
 }
 
 // State cards (TgMusicBot buildTrackMessage template, §4): the same
@@ -1143,30 +1169,34 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
             progressLabel(pos_sec, dur_sec),
             cbPlayer("progress", chat_id))});
     }
+    // Text icon glyphs (user order 2026-12-12): monochrome
+    // symbols with U+FE0E text presentation, never emoji.
     std::string replay = loop_count > 0
-                             ? "Loop ×" + std::to_string(loop_count)
-                             : "Replay";
+                             ? "\u21BB\uFE0E \u00D7" +
+                                   std::to_string(loop_count)
+                             : "\u21BB\uFE0E";
     kb.push_back({
-        B::callback(paused ? "Resume" : "Pause",
+        B::callback(paused ? "\u25B6\uFE0E" : "\u275A\u275A",
                     cbPlayer(paused ? "resume" : "pause", chat_id),
                     ButtonStyle::Primary),
         B::callback(replay, cbPlayer("replay", chat_id)),
-        B::callback("Skip", cbPlayer("skip", chat_id)),
-        B::callback("Stop", cbPlayer("stop", chat_id), ButtonStyle::Danger),
+        B::callback("\u23ED\uFE0E", cbPlayer("skip", chat_id)),
+        B::callback("\u23F9\uFE0E", cbPlayer("stop", chat_id),
+                    ButtonStyle::Danger),
     });
     kb.push_back({
-        B::callback("-15s", cbPlayer("seekback15", chat_id)),
-        B::callback("+15s", cbPlayer("seek15", chat_id)),
+        B::callback("\u23EA\uFE0E 15s", cbPlayer("seekback15", chat_id)),
+        B::callback("15s \u23E9\uFE0E", cbPlayer("seek15", chat_id)),
     });
     kb.push_back({B::callback(
         std::string("Autoplay: ") + (autoplay_on ? "Enabled" : "Disabled"),
-        cbPlayer("autoplay", chat_id))});
-    kb.push_back({B::callback(
-        std::string("Thumbnails: ") +
-            (thumbnails_on ? "Enabled" : "Disabled"),
-        cbPlayer("thumb", chat_id))});
+        cbPlayer("autoplay", chat_id),
+        autoplay_on ? ButtonStyle::Success : ButtonStyle::Default)});
+    // No Thumbnails button on this card (user order 2026-12-12);
+    // the thumbnails feature/toggle code stays untouched.
+    (void)thumbnails_on;
     std::vector<B> row5;
-    row5.push_back(B::callback("Close", kCbClose));
+    row5.push_back(B::callback("\u2715\uFE0E", kCbClose));
     if (!token.empty())
         row5.push_back(
             B::callback("Add to Playlist", cbPlayerToken("addlist", token),
@@ -1182,7 +1212,7 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
 inline InlineKeyboard queuedKeyboard(int64_t chat_id,
                                      const std::string& token) {
     if (token.empty()) return {};
-    return {{InlineButton::callback("Play Now",
+    return {{InlineButton::callback("\u25B6\uFE0E Play Now",
                                     cbPlayForce(chat_id, token),
                                     ButtonStyle::Primary)}};
 }
@@ -1771,7 +1801,7 @@ struct ChatSettings {
     bool cmd_delete = false;
     int clean_delay_min = 0;  // 0 = off; the clean delay cycles 15→30→60→5
     bool thumbnails = true;
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (user order 2026-12-12)
     std::string autoplay_lang;   // "" = any language (display "auto")
     std::string autoplay_mood;   // "" = any mood (display "any")
     bool silent = false;
@@ -2155,6 +2185,36 @@ inline std::string qualityCardText(const QualityInfo& q) {
     }
     out += "\n<i>Changes apply on next join — a running call keeps its "
            "current encoder settings.</i>";
+    // Explanations dropdown (user order 2026-12-12): what each
+    // setting does, plain words, collapsed by default.
+    out +=
+        "\n<details><summary>What do these settings do?</summary>"
+        "<p><b>DSP:</b> Parlay's own audio processing. On = the "
+        "settings below shape the sound. Off = plain stock encoder, "
+        "every setting below is ignored.</p>"
+        "<p><b>Bitrate:</b> how much audio data is sent every "
+        "second. Higher (320k) = clearer, fuller sound, uses more "
+        "data. Lower (128k) = lighter on weak networks, slightly "
+        "flatter sound. 192k is the balanced pick.</p>"
+        "<p><b>Frame size:</b> how big each audio packet is. "
+        "Smaller (10ms) = lower delay, more packets. Bigger (60ms) "
+        "= fewer packets, a little more delay. 20ms suits voice "
+        "chats best.</p>"
+        "<p><b>Complexity:</b> how hard the encoder works to "
+        "squeeze quality out of the bitrate. 10 = best quality, "
+        "more CPU. Lower = lighter on the server, slightly worse "
+        "sound.</p>"
+        "<p><b>VBR:</b> variable bitrate. On = quiet parts use "
+        "less data, loud parts get more — better quality for the "
+        "same average. Off = one fixed rate all the time.</p>"
+        "<p><b>FEC:</b> forward error correction. On = extra "
+        "repair data rides along so lost packets on a bad network "
+        "cause fewer glitches, at a small quality cost. Off = "
+        "every bit goes to the sound itself.</p>"
+        "<p><b>DTX:</b> discontinuous transmission. On = silence "
+        "is barely sent, saving data during quiet parts. Off = "
+        "audio is sent continuously, silence included.</p>"
+        "</details>";
     return out;
 }
 
@@ -2194,24 +2254,32 @@ inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
         {"high_256k", 256, "High 256k"},
         {"standard_192k", 192, "Std 192k"},
     };
+    // Selected item: tick on the LEFT, green (Success) style
+    // (user order 2026-12-12).
+    auto pick = [](const std::string& label, bool selected,
+                   const std::string& data) {
+        return B::callback(selected ? "\u2713 " + label : label, data,
+                           selected ? ButtonStyle::Success
+                                    : ButtonStyle::Default);
+    };
     std::vector<B> presets;
     for (const QualityPreset& p : kQualityPresets) {
-        std::string text = p.label;
-        if (q.dsp_enabled && q.effective.bitrate_bps == p.kbps * 1000)
-            text += " \u2713";
-        presets.push_back(B::callback(text, cbSetQualityPreset(p.name)));
+        presets.push_back(pick(
+            p.label,
+            q.dsp_enabled && q.effective.bitrate_bps == p.kbps * 1000,
+            cbSetQualityPreset(p.name)));
     }
     std::vector<B> bitrates;
     for (int kbps : {128, 160, 192, 256, 320}) {
-        std::string label = std::to_string(kbps) + "k";
-        if (q.effective.bitrate_bps == kbps * 1000) label += " \u2713";
-        bitrates.push_back(B::callback(label, cbSetQualityBr(kbps)));
+        bitrates.push_back(pick(std::to_string(kbps) + "k",
+                                q.effective.bitrate_bps == kbps * 1000,
+                                cbSetQualityBr(kbps)));
     }
     std::vector<B> frames;
     for (int ms : {10, 20, 40, 60}) {
-        std::string label = std::to_string(ms) + "ms";
-        if (q.effective.frame_ms == ms) label += " \u2713";
-        frames.push_back(B::callback(label, cbSetQualityFr(ms)));
+        frames.push_back(pick(std::to_string(ms) + "ms",
+                              q.effective.frame_ms == ms,
+                              cbSetQualityFr(ms)));
     }
     // Rows split so labels never truncate on phone width:
     // presets 3, bitrates 3+2, frames 4 short labels.
@@ -2221,9 +2289,10 @@ inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
             br1,
             br2,
             frames,
-            {B::callback(q.dsp_enabled ? "DSP: On"
-                                       : "DSP: Off",
-                         cbSetQualityDsp(!q.dsp_enabled))},
+            {B::callback(q.dsp_enabled ? "\u2713 DSP: On" : "DSP: Off",
+                         cbSetQualityDsp(!q.dsp_enabled),
+                         q.dsp_enabled ? ButtonStyle::Success
+                                       : ButtonStyle::Default)},
             {B::callback("Reset", cbSet("quality:reset"))},
             {B::callback("Back", kCbSetMain)}};
 }

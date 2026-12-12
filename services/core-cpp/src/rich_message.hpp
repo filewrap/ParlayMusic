@@ -1837,6 +1837,7 @@ inline std::string badgeHtml(const std::string& label) {
     return "<mark><b> " + label + " </b></mark>";
 }
 inline const char* kBadgeLive = "LIVE";
+inline const char* kBadgeNow = "Now";
 inline const char* kBadgeQueued = "QUEUED";
 inline const char* kBadgeMlPick = "ML PICK";
 inline const char* kBadgeRoom = "ROOM";

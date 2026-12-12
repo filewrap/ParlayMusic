@@ -349,7 +349,7 @@ func (s *Service) handleStatus(ctx context.Context, req uds.Request) (any, error
 	autoplay := false
 	queueLength := len(queue)
 	if room, found, err := s.store.GetRoom(chatID); err == nil && found {
-		autoplay = room.Autoplay
+		autoplay = room.AutoplayOn()
 		// The stored list includes the playing track at index 0;
 		// the reported queue length counts waiting tracks only.
 		if room.Playing && queueLength > 0 {

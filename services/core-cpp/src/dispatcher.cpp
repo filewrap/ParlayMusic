@@ -1873,7 +1873,13 @@ bool Dispatcher::editCbKeyboard(const TgCallbackQuery& cq,
 
 // --- Phase 9 card rendering -------------------------------------------------
 std::string Dispatcher::displayName(const TgUser& u) {
+    // Full name: first + last (the card showed a broken
+    // username-only fragment when only first_name was read).
     std::string name = u.first_name;
+    if (!u.last_name.empty()) {
+        if (!name.empty()) name += " ";
+        name += u.last_name;
+    }
     if (name.empty()) name = std::to_string(u.id);
     if (!u.username.empty()) name += " (@" + u.username + ")";
     // Display names come from user-controlled profile data: strip
@@ -1927,6 +1933,11 @@ ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
         track.find("duration_sec") ? track.find("duration_sec")->asInt() : 0;
     t.duration = ui_texts::durationStr(dur);
     t.requester = requester;
+    t.artist = track.find("artist")
+                   ? ui_texts::htmlEscape(track.find("artist")->asString())
+                   : "";
+    t.source = track.find("source") ? track.find("source")->asString()
+                                    : "";
     std::string id = track.find("id") ? track.find("id")->asString() : "";
     t.token = ui_texts::trackToken(id);
     t.thumb_url =
@@ -2078,7 +2089,7 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     bool paused = false;
     if (const Json* p = np.find("paused")) paused = p->asBool();
     if (const Json* p = np.find("is_paused")) paused = p->asBool();
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (2026-12-12)
     if (const Json* a = np.find("autoplay")) autoplay = a->asBool();
     if (const Json* a = np.find("autoplay_enabled")) autoplay = a->asBool();
     int loop = 0;
@@ -2086,6 +2097,16 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     if (const Json* l = np.find("loop_count"))
         loop = static_cast<int>(l->asInt());
     if (loop == 0) loop = chatRtIntField(chat_id, "loop", 0);
+    // Up next: the waiting queue's front, else the autoplay note.
+    if (const Json* q = np.find("queue"); q && q->size() > 0) {
+        const Json& item = q->asArray()[0];
+        const Json* qt = item.find("track");
+        if (qt && qt->find("title"))
+            ct.next_title =
+                ui_texts::htmlEscape(qt->find("title")->asString());
+    }
+    if (ct.next_title.empty() && autoplay)
+        ct.next_title = "Autoplay picks a similar song";
     std::string text = ui_texts::nowPlayingText(ct);
     if (!state_line.empty()) text = state_line + "\n\n" + text;
     InlineKeyboard kb = ui_texts::playerKeyboard(
@@ -3028,7 +3049,10 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
 int64_t Dispatcher::sendPlayStatus(const CommandContext& ctx, int64_t chat,
                                    const std::string& text) {
     std::string err;
-    int64_t id = tg_.sendMessageHtml(chat, text, InlineKeyboard{},
+    // Plain single-emoji message ONLY: no rich wrapper, no
+    // entities, nothing extra — otherwise Telegram does not
+    // animate the ack emoji (user order 2026-12-12).
+    int64_t id = tg_.sendPlainTextId(chat, text,
                                      ctx.message.message_id, &err);
     if (id <= 0) return -1;
     PlayStatus st;
@@ -3182,7 +3206,7 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     bool paused = false;
     if (const Json* p = np.find("paused")) paused = p->asBool();
     if (const Json* p = np.find("is_paused")) paused = p->asBool();
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (2026-12-12)
     if (const Json* a = np.find("autoplay")) autoplay = a->asBool();
     if (const Json* a = np.find("autoplay_enabled")) autoplay = a->asBool();
     int loop = 0;
@@ -4258,7 +4282,10 @@ void Dispatcher::onMix(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kMixUsage);
         return;
     }
-    int64_t fetching = reply(ctx, ui_texts::nextPlayAckEmoji(chat));
+    std::string ack_err;
+    int64_t fetching = tg_.sendPlainTextId(
+        chat, ui_texts::nextPlayAckEmoji(chat), ctx.message.message_id,
+        &ack_err);
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
         {"query", Json(query)},
@@ -11770,6 +11797,22 @@ int64_t TdLibTelegramSender::sendMessageId(int64_t chat_id,
     return sendRichWithMarkup(chat_id, rich::plainTextMessage(text),
                               Json(nullptr), reply_to,
                               ui_texts::htmlEscape(text), error_out);
+}
+
+int64_t TdLibTelegramSender::sendPlainTextId(int64_t chat_id,
+                                              const std::string& text,
+                                              int64_t reply_to,
+                                              std::string* error_out) {
+    // Classic inputMessageText with empty parse mode:
+    // formattedText carries the text and no entities at all.
+    std::string err;
+    Json content = inputMessageText(text, "", err);
+    if (content.isNull()) {
+        if (error_out) *error_out = err;
+        return -1;
+    }
+    return sendWithContent(chat_id, content, Json(nullptr), reply_to,
+                           error_out);
 }
 
 int64_t TdLibTelegramSender::sendRichMessage(
