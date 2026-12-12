@@ -40,6 +40,30 @@ import (
 	"time"
 )
 
+// ytdlpStderrFilter routes daemon stderr cleanly: known YouTube
+// bot-check noise (VPS IP, cookies.txt is the route) is dropped,
+// everything else is prefixed once per line.
+type ytdlpStderrFilter struct{ buf []byte }
+
+func (w *ytdlpStderrFilter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := strings.IndexByte(string(w.buf), '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.buf[:i]))
+		w.buf = w.buf[i+1:]
+		if line == "" || strings.Contains(line, "Sign in to confirm") ||
+			strings.Contains(line, "not a bot") ||
+			strings.Contains(line, "LOGIN_REQUIRED") {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "yt-dlp: %s\n", line)
+	}
+	return len(p), nil
+}
+
 // YtDlpClient speaks JSON-RPC lines to one persistent
 // yt_dlp_worker.py process.
 type YtDlpClient struct {
@@ -179,7 +203,7 @@ func (c *YtDlpClient) ensureStarted(ctx context.Context) error {
 		c.mu.Unlock()
 		return c.startErr
 	}
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = &ytdlpStderrFilter{}
 	if err := cmd.Start(); err != nil {
 		c.startErr = fmt.Errorf("yt-dlp daemon failed to start (%s %s): %w", python, script, err)
 		c.mu.Unlock()

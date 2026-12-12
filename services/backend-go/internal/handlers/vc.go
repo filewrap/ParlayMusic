@@ -428,6 +428,21 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		return nil, err
 	}
 	by := userIDOf(req, p.RequestedBy)
+	// Resolve BEFORE the chat lock (2026-12-12): ladder resolve can
+	// run past the 30s action deadline, and holding chatLock through
+	// it blocked every other chat action (vc.queue abandoned past
+	// deadline, same class as the vc.stop block).
+	var preResolved *model.Track
+	if p.Action == "add" && p.Track == nil &&
+		strings.TrimSpace(p.Query) != "" {
+		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		resolved, rerr := h.deps.Registry.Resolve(rctx, p.Query)
+		cancel()
+		if rerr != nil {
+			return nil, errEngineUnavailable("resolve failed: %v", rerr)
+		}
+		preResolved = &resolved
+	}
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
 
@@ -449,12 +464,8 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 			if track.Source == "" {
 				track.Source = "youtube" // vc-go rule
 			}
-		case strings.TrimSpace(p.Query) != "":
-			resolved, rerr := h.deps.Registry.Resolve(ctx, p.Query)
-			if rerr != nil {
-				return nil, errEngineUnavailable("resolve failed: %v", rerr)
-			}
-			track = resolved
+		case preResolved != nil:
+			track = *preResolved
 		default:
 			return nil, errBadRequest("track or query is required")
 		}
