@@ -100,6 +100,25 @@ inline bool addDetails(RichCard& card, const std::string& header,
                                 blocks, open, &card.error);
 }
 
+// Restore a card's inline keyboard as nested button rows inside
+// the rich message (inputPageBlockButtonRow). Discarding kb left
+// quality/settings/help/search/queue with no buttons at all.
+inline bool addKbRows(RichCard& card, const InlineKeyboard& kb) {
+    for (const auto& row : kb) {
+        std::vector<rich::RichButton> btns;
+        for (const auto& b : row) {
+            rich::RichButton rb;
+            rb.button = b;
+            rb.style = b.style;
+            btns.push_back(rb);
+        }
+        if (!btns.empty() &&
+            !card.message.buttonRow(btns, "left", &card.error))
+            return false;
+    }
+    return true;
+}
+
 }  // namespace detail
 
 // --- Now playing ---------------------------------------------------------
@@ -189,9 +208,7 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         if (row.size() == 1 &&
             row[0].callback_data.find(":progress:") !=
                 std::string::npos) {
-            built = card.message.paragraph(
-                rich::rtPlain(row[0].text), &card.error);
-            continue;
+            continue;  // progress bar removed (user order)
         }
         std::vector<rich::RichButton> btns;
         for (const auto& b : row) {
@@ -254,6 +271,7 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
             "Up Next • " + std::to_string(total_up_next) + " tracks",
             std::move(rows));
     }
+    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -312,6 +330,7 @@ inline RichCard searchCard(const std::string& query,
                            std::to_string(total_pages) + "."
                      : ""))),
             &card.error);
+    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -334,6 +353,7 @@ inline RichCard helpCard(
         if (!built) break;
         built = detail::addDetails(card, header, {body});
     }
+    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -361,6 +381,7 @@ inline RichCard settingsCard(
     }
     if (built && !note.empty())
         built = detail::addDetails(card, "About these settings", {note});
+    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
@@ -426,40 +447,16 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
         built = detail::addTable(card, "", std::move(rows), false);
     }
     if (built)
-        built = card.message.paragraph(
-            rich::rtItalic(rich::rtPlain(
-                "Changes apply immediately — a live call rejoins "
-                "with the new settings and the song resumes from "
-                "the same position.")),
-            &card.error);
-    if (built) {
-        // Explainable dropdown: reuse the classic card's details
-        // text by stripping tags is lossy; plain explanations here.
         built = detail::addDetails(
             card, "What do these settings do?",
-            {"Tap any value button below to change it. The change "
-             "applies immediately; a playing song resumes from the "
-             "same position. Reset clears every choice.",
-             "DSP: Parlay audio processing. On = settings below "
-             "shape the sound. Off = stock encoder, settings ignored.",
-             "Bitrate: audio data per second. 320k clearest, most "
-             "data; 128k lightest on weak networks; 192k balanced.",
-             "Frame size (ms): length of each audio chunk sent. "
-             "10ms least delay but more overhead and gaps on weak "
-             "networks; 20ms best balance for voice chats; 40/60ms "
-             "steadier on bad networks but more delay and a lost "
-             "chunk cuts a bigger hole. 20ms is the safe pick.",
-             "Complexity: how hard the encoder works. 10 best "
-             "quality, more CPU; lower is lighter, slightly worse.",
-             "VBR (on by default): quiet parts use less data, loud "
-             "parts more — better quality for the same average.",
-             "FEC (off by default): repair data for lost packets "
-             "on bad networks, at a small quality cost. Off = every "
-             "bit goes to the sound.",
-             "DTX (off by default): barely sends silence, saving "
-             "data in quiet parts. Off = continuous audio, quiet "
-             "song parts never cut."});
-    }
+            {"\u2022 DSP \u2014 audio processing on/off; off ignores the rest.",
+             "\u2022 Bitrate \u2014 data per second; higher is clearer.",
+             "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.",
+             "\u2022 Complexity \u2014 encoder effort; 10 is best quality.",
+             "\u2022 VBR \u2014 variable rate, better quality per data.",
+             "\u2022 FEC \u2014 repair data for weak networks.",
+             "\u2022 DTX \u2014 sends less during silence."});
+    if (built) built = detail::addKbRows(card, kb);
     card.ok = built;
     return card;
 }
