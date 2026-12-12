@@ -969,7 +969,7 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"status", "/status", "everyone", "Show cached-song statistics."},
     {"compass", "/compass on|off|reset|delete|count [1-10]|suggestions",
      "everyone",
-     "Opt-in Compass recommendations: hourly picks in DM, +/- feedback."},
+     "Opt-in Compass recommendations: hourly picks in the group, +/- feedback."},
 };
 
 inline const CmdHelp* findCmdHelp(const std::string& cmd) {

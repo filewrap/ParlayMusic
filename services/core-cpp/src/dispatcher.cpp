@@ -9110,30 +9110,44 @@ void Dispatcher::cbCompass(const TgCallbackQuery& cq,
 
 void Dispatcher::onCompassDelivery(const Json& data) {
     // Hourly picks from ml-python via the broker (the one push
-    // surface): DM the rich card, then report the verdict so a
-    // blocked user is disabled (Parlay bot.deliver False path).
+    // surface): send the rich card to the GROUP (user order
+    // 2026-12-12), not DM — broker passes the active group room
+    // as chat_id; else the user's last group chat; DM only when
+    // no group is known. Report the verdict so a blocked user
+    // is disabled (Parlay bot.deliver False path).
     const Json* uid = data.find("user_id");
+    const Json* cid = data.find("chat_id");
     const Json* did = data.find("delivery_id");
     const Json* items = data.find("items");
     int64_t user_id = uid ? uid->asInt() : 0;
+    int64_t chat_id = cid ? cid->asInt() : 0;
     std::string delivery_id = did ? did->asString() : "";
     if (user_id == 0 || delivery_id.empty() || !items) return;
+    int64_t target = chat_id < 0 ? chat_id : inlineChatId(user_id);
+    if (target >= 0) target = user_id;
     std::string title = "Your hourly Compass picks";
     if (const Json* t = data.find("title"))
         if (!t->asString().empty()) title = t->asString();
     rich_ui::RichCard card = compassCardFromItems(title, *items);
+    auto sendTo = [&](int64_t to, std::string* e) -> int64_t {
+        if (card.ok)
+            return tg_.sendRichMessage(to, card.message, card.keyboard, 0,
+                                       e, card.classic_html);
+        return tg_.sendMessageHtml(to, card.classic_html, card.keyboard,
+                                   0, e);
+    };
     std::string err;
-    int64_t sent = -1;
-    if (card.ok) {
-        sent = tg_.sendRichMessage(user_id, card.message, card.keyboard, 0,
-                                   &err, card.classic_html);
-    } else {
-        sent = tg_.sendMessageHtml(user_id, card.classic_html, card.keyboard,
-                                   0, &err);
+    int64_t sent = sendTo(target, &err);
+    if (sent <= 0 && target != user_id) {
+        // Group send failed: fall back to DM before calling the
+        // user blocked.
+        std::cerr << "[compass] delivery to group " << target
+                  << " failed: " << err << "; falling back to DM\n";
+        sent = sendTo(user_id, &err);
     }
     bool ok = sent > 0;
     if (!ok)
-        std::cerr << "[compass] delivery DM to " << user_id
+        std::cerr << "[compass] delivery to " << user_id
                   << " failed: " << err << "\n";
     CommandContext fake;
     vcCall(fake, "compass.delivery_result",

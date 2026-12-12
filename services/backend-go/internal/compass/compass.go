@@ -701,11 +701,44 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 		log.Printf("compass: delivery for %d dropped, no core server", userID)
 		return
 	}
-	b.server.Emit("CompassDelivery", userID, map[string]any{
-		"chat_id": userID, "user_id": userID,
+	chatID := b.deliveryChatID(userID)
+	b.server.Emit("CompassDelivery", chatID, map[string]any{
+		"chat_id": chatID, "user_id": userID,
 		"delivery_id": delivery.DeliveryID,
 		"title":       delivery.Title, "items": items,
 	})
+}
+
+// deliveryChatID routes hourly picks to the GROUP (user order
+// 2026-12-12), not DM: the group room where playback is active,
+// else the most recently updated group room, else the user's DM
+// only when no group room is known.
+func (b *Broker) deliveryChatID(userID int64) int64 {
+	ids, err := b.store.ListRoomIDs()
+	if err != nil {
+		return userID
+	}
+	var best int64
+	var bestUpdated int64 = -1
+	for _, id := range ids {
+		if id >= 0 {
+			continue // group chats only
+		}
+		room, found, err := b.store.GetRoom(id)
+		if err != nil || !found {
+			continue
+		}
+		if room.Playing {
+			return id
+		}
+		if room.UpdatedAt > bestUpdated {
+			best, bestUpdated = id, room.UpdatedAt
+		}
+	}
+	if best != 0 {
+		return best
+	}
+	return userID
 }
 
 func (b *Broker) forwardDeliveryResult(deliveryID string, ok, blocked bool) bool {

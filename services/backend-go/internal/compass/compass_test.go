@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 )
@@ -288,5 +289,24 @@ func TestActivityMergeNotifyOnceAndStatusText(t *testing.T) {
 	}
 	if out.(map[string]any)["activity"].(store.VCActivity).Transport {
 		t.Fatal("transport survived reset")
+	}
+}
+
+func TestDeliveryChatIDPrefersGroup(t *testing.T) {
+	b, _, st := testBroker(t)
+	// No group room known: DM fallback.
+	if got := b.deliveryChatID(7); got != 7 {
+		t.Fatalf("no room: got %d want DM 7", got)
+	}
+	// Most recently updated group room wins when none playing.
+	_ = st.PutRoom(model.RoomState{ChatID: -1001, UpdatedAt: 10})
+	_ = st.PutRoom(model.RoomState{ChatID: -1002, UpdatedAt: 20})
+	if got := b.deliveryChatID(7); got != -1002 {
+		t.Fatalf("latest room: got %d want -1002", got)
+	}
+	// Playing group room wins over a newer idle one.
+	_ = st.PutRoom(model.RoomState{ChatID: -1001, UpdatedAt: 10, Playing: true})
+	if got := b.deliveryChatID(7); got != -1001 {
+		t.Fatalf("playing room: got %d want -1001", got)
 	}
 }
