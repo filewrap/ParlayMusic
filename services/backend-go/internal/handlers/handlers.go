@@ -394,6 +394,21 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		next = *snap.Track
 	} else {
 		if len(snap.Queue) == 0 {
+			// Autoplay prefetch: pick the similar track NOW,
+			// while current plays, and warm resolve+audio cache
+			// so track-end transition is instant (speed order).
+			if snap.Autoplay && snap.Track != nil && h.picker != nil {
+				cur := *snap.Track
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+					defer cancel()
+					pick, err := h.picker(ctx, cur, map[string]bool{cur.ID: true})
+					if err == nil && pick.StreamURL != "" {
+						log.Printf("handlers: autoplay prefetch chat %d pick %s (%s), warming cache", chatID, pick.ID, pick.Source)
+						voice.WarmAudioCache(pick.StreamURL)
+					}
+				}()
+			}
 			return
 		}
 		next = snap.Queue[0].Track

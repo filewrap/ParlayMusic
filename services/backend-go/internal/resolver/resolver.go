@@ -191,7 +191,10 @@ func NewRegistry() *Registry {
 	r.navidrome = nv
 	r.soulseek = sl
 	r.netease = ne
-	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd, pub} {
+	sc := NewSoundCloudResolver(r.ytdlp)
+	ap := NewAppleResolver(r.ytdlp)
+	m3 := NewM3U8Resolver()
+	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd, pub, sc, ap, m3} {
 		r.resolvers[res.Source()] = res
 	}
 	for src, dl := range map[Source]Downloader{
@@ -204,6 +207,9 @@ func NewRegistry() *Registry {
 		SourceNavidrome: nv,
 		SourceSoulseek:  sl,
 		SourcePublic:    pub,
+		SourceSoundCloud: sc,
+		SourceApple:      ap,
+		SourceM3U8:       m3,
 	} {
 		r.downloaders[src] = dl
 	}
@@ -364,36 +370,7 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	src := ClassifyQuery(query)
 	if src == SourceYouTube && ExtractYouTubeID(query) == "" &&
 		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(query)), "youtube:") {
-		// Free-text: a song name, not a YouTube commitment. Try
-		// sources in health order (last working first, failures
-		// backed off) — no repeating the full failure chain.
-		var lastErr error
-		for _, alt := range r.ladderOrder() {
-			ares, aerr := r.ResolverFor(alt)
-			if aerr != nil {
-				continue
-			}
-			atrack, aerr := ares.Resolve(ctx, query)
-			if aerr == nil && atrack.StreamURL != "" &&
-				verifyStreamURL(ctx, atrack.StreamURL) {
-				r.recordHealth(alt, true)
-				log.Printf("resolve: %s ladder ok for %q", alt, query)
-				if r.cache != nil {
-					r.cache.PutQuery(query, atrack)
-				}
-				LogResolve(alt, start, nil)
-				return atrack, nil
-			}
-			r.recordHealth(alt, false)
-			if aerr != nil {
-				lastErr = aerr
-			} else {
-				lastErr = fmt.Errorf("%s stream did not serve bytes", alt)
-			}
-			log.Printf("resolve: %s ladder failed for %q: %v", alt, query, lastErr)
-		}
-		LogResolve(src, start, lastErr)
-		return Track{}, lastErr
+		return r.ladderResolve(ctx, query, start)
 	}
 	res, err := r.ResolverFor(src)
 	if err != nil {
@@ -401,12 +378,112 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 		return Track{}, err
 	}
 	track, err := res.Resolve(ctx, query)
+	if err == nil && track.StreamURL == "" && track.Title != "" &&
+		(src == SourceApple || src == SourceSpotify) {
+		// Metadata-only source (Apple DRM / Spotify): play the
+		// same song through the ladder.
+		q := strings.TrimSpace(track.Artist + " " + track.Title)
+		log.Printf("resolve: %s metadata %q, laddering", src, q)
+		return r.ladderResolve(ctx, q, start)
+	}
 	r.recordHealth(src, err == nil && track.StreamURL != "")
 	if err == nil && r.cache != nil {
 		r.cache.PutQuery(query, track)
 	}
 	LogResolve(src, start, err)
 	return track, err
+}
+
+
+// ladderResolve resolves free text across sources IN PARALLEL
+// (2026-12-12 speed order): every ladder source starts at once
+// with its own timeout (NetEase no-URL stalls capped at 6s, never
+// serial-blocking), preference order decides among successes —
+// a preferred source gets a short grace window, then the first
+// verified success wins. SoundCloud joins as last lane.
+func (r *Registry) ladderResolve(ctx context.Context, query string, start time.Time) (Track, error) {
+	order := append(r.ladderOrder(), SourceSoundCloud)
+	type result struct {
+		src   Source
+		track Track
+		err   error
+	}
+	results := make(chan result, len(order))
+	for _, alt := range order {
+		ares, aerr := r.ResolverFor(alt)
+		if aerr != nil {
+			continue
+		}
+		go func(alt Source, ares Resolver) {
+			timeout := 20 * time.Second
+			if alt == SourceNetEase {
+				timeout = 6 * time.Second
+			}
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			atrack, aerr := ares.Resolve(cctx, query)
+			if aerr == nil && (atrack.StreamURL == "" ||
+				!verifyStreamURL(cctx, atrack.StreamURL)) {
+				aerr = fmt.Errorf("%s stream did not serve bytes", alt)
+			}
+			results <- result{alt, atrack, aerr}
+		}(alt, ares)
+	}
+	rank := map[Source]int{}
+	for i, s := range order {
+		rank[s] = i
+	}
+	var best *result
+	var lastErr error
+	pending := len(order)
+	deadline := time.NewTimer(25 * time.Second)
+	defer deadline.Stop()
+	grace := time.NewTimer(25 * time.Second)
+	defer grace.Stop()
+	for pending > 0 {
+		select {
+		case res := <-results:
+			pending--
+			r.recordHealth(res.src, res.err == nil)
+			if res.err != nil {
+				lastErr = res.err
+				log.Printf("resolve: %s ladder failed for %q: %v", res.src, query, res.err)
+				continue
+			}
+			log.Printf("resolve: %s ladder ok for %q (%dms)", res.src, query, time.Since(start).Milliseconds())
+			if best == nil || rank[res.src] < rank[best.src] {
+				cp := res
+				best = &cp
+			}
+			if rank[best.src] == 0 {
+				pending = 0 // top preference won
+				break
+			}
+			// Grace: give preferred sources 1.5s more, then win.
+			if !grace.Stop() {
+				select {
+				case <-grace.C:
+				default:
+				}
+			}
+			grace.Reset(1500 * time.Millisecond)
+		case <-grace.C:
+			if best != nil {
+				pending = 0
+			}
+		case <-deadline.C:
+			pending = 0
+		}
+	}
+	if best != nil {
+		if r.cache != nil {
+			r.cache.PutQuery(query, best.track)
+		}
+		LogResolve(best.src, start, nil)
+		return best.track, nil
+	}
+	LogResolve(SourceYouTube, start, lastErr)
+	return Track{}, lastErr
 }
 
 // Invalidate drops a track's cache entry (stale URL bind failure;
@@ -540,6 +617,15 @@ func ClassifyQuery(query string) Source {
 	}
 	if ParseTikTokURL(q) != "" {
 		return SourceTikTok
+	}
+	if soundCloudURLRe.FindString(q) != "" || strings.HasPrefix(lower, "soundcloud:") {
+		return SourceSoundCloud
+	}
+	if appleURLRe.FindString(q) != "" {
+		return SourceApple
+	}
+	if strings.Contains(lower, ".m3u8") {
+		return SourceM3U8
 	}
 	return SourceYouTube
 }

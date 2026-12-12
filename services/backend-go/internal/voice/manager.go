@@ -723,12 +723,191 @@ func persistAudioCache(source, spoolPath string) {
 	}
 }
 
+// openHLS streams an HLS playlist: variant selection, then
+// segments concatenated in order (live playlists re-polled).
+type hlsReader struct {
+	base   string
+	segs   []string
+	seen   map[string]bool
+	cur    io.ReadCloser
+	live   bool
+	closed bool
+}
+
+func fetchPlaylist(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("hls playlist HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return string(b), err
+}
+
+func parseHLS(body, base string) (variant string, segs []string, live bool) {
+	live = !strings.Contains(body, "#EXT-X-ENDLIST")
+	lines := strings.Split(body, "\n")
+	for i, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "#EXT-X-STREAM-INF") && i+1 < len(lines) {
+			variant = resolveHLSURL(base, strings.TrimSpace(lines[i+1]))
+		}
+		if ln != "" && !strings.HasPrefix(ln, "#") {
+			segs = append(segs, resolveHLSURL(base, ln))
+		}
+	}
+	return variant, segs, live
+}
+
+func resolveHLSURL(base, ref string) string {
+	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		return ref
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ref
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	return u.ResolveReference(r).String()
+}
+
+func openHLS(ctx context.Context, source string) (io.ReadCloser, error) {
+	body, err := fetchPlaylist(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	variant, segs, live := parseHLS(body, source)
+	if variant != "" {
+		body, err = fetchPlaylist(ctx, variant)
+		if err != nil {
+			return nil, err
+		}
+		_, segs, live = parseHLS(body, variant)
+		source = variant
+	}
+	if len(segs) == 0 {
+		return nil, fmt.Errorf("hls: no segments in %s", streamURLShort(source))
+	}
+	log.Printf("voice: hls %s %d segments live=%v", streamURLShort(source), len(segs), live)
+	return &hlsReader{base: source, segs: segs, seen: map[string]bool{}, live: live}, nil
+}
+
+func (h *hlsReader) Read(p []byte) (int, error) {
+	for {
+		if h.closed {
+			return 0, io.ErrClosedPipe
+		}
+		if h.cur == nil {
+			if len(h.segs) == 0 {
+				if !h.live {
+					return 0, io.EOF
+				}
+				time.Sleep(2 * time.Second)
+				body, err := fetchPlaylist(context.Background(), h.base)
+				if err != nil {
+					return 0, err
+				}
+				_, segs, live := parseHLS(body, h.base)
+				h.live = live
+				for _, s := range segs {
+					if !h.seen[s] {
+						h.segs = append(h.segs, s)
+					}
+				}
+				continue
+			}
+			seg := h.segs[0]
+			h.segs = h.segs[1:]
+			h.seen[seg] = true
+			resp, err := http.Get(seg)
+			if err != nil {
+				continue
+			}
+			if resp.StatusCode != 200 {
+				_ = resp.Body.Close()
+				continue
+			}
+			h.cur = resp.Body
+		}
+		n, err := h.cur.Read(p)
+		if err == io.EOF {
+			_ = h.cur.Close()
+			h.cur = nil
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
+func (h *hlsReader) Close() error {
+	h.closed = true
+	if h.cur != nil {
+		return h.cur.Close()
+	}
+	return nil
+}
+
+// WarmAudioCache downloads a stream URL into the persistent audio
+// cache in background (autoplay prefetch while current plays).
+func WarmAudioCache(source string) {
+	if cp := audioCachePath(source); cp != "" {
+		if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
+			return
+		}
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != 200 {
+			return
+		}
+		defer resp.Body.Close()
+		tmp, err := os.CreateTemp("", "parlay-warm-*")
+		if err != nil {
+			return
+		}
+		defer os.Remove(tmp.Name())
+		if _, err := io.Copy(tmp, resp.Body); err != nil {
+			_ = tmp.Close()
+			return
+		}
+		_ = tmp.Close()
+		persistAudioCache(source, tmp.Name())
+		log.Printf("cache warm: %s prefetched", streamURLShort(source))
+	}()
+}
+
 func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 	return openSourceAt(ctx, source, 0)
 }
 
 func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		if strings.Contains(strings.ToLower(source), ".m3u8") {
+			hls, herr := openHLS(ctx, source)
+			if herr != nil {
+				return nil, herr
+			}
+			return validateMediaStream(ctx, hls, source, nil)
+		}
 		if cp := audioCachePath(source); cp != "" {
 			if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
 				if f, ferr := os.Open(cp); ferr == nil {
