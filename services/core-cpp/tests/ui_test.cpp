@@ -182,7 +182,7 @@ int main() {
                   kb[3][0].callback_data == "pl:player:seekback15:-1001" &&
                   kb[3][1].text == "\u21BB\uFE0E \u00D72" &&
                   kb[3][2].callback_data == "pl:player:seek15:-1001" &&
-                  contains(kb[3][3].text, "Autoplay: On") &&
+                  contains(kb[3][3].text, "Auto: On") &&
                   kb[3][4].text == "\u2715\uFE0E",
               "playerKeyboard: quiet seek/replay/autoplay/close row");
         bool has_thumb = false;

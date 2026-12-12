@@ -60,7 +60,16 @@ inline RichMessage::TableCell cellRt(Json text, bool header = false) {
 }
 // ui_texts CardTrack fields are HTML-escaped; blocks take raw text.
 inline std::string raw(const std::string& escaped) {
-    return rich::htmlUnescape(escaped);
+    // Engines pre-encode some fields ("Vishal &amp; Shekhar"), then
+    // htmlEscape encodes again; decode until stable (max 3 passes)
+    // so blocks never show a literal &amp;.
+    std::string out = escaped;
+    for (int i = 0; i < 3; ++i) {
+        std::string next = rich::htmlUnescape(out);
+        if (next == out) break;
+        out = next;
+    }
+    return out;
 }
 inline Json trackRt(const ui_texts::CardTrack& t) {
     Json title = rich::rtPlain(raw(t.title));
@@ -106,10 +115,12 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
     // big thumbnail, Playing heading + Now nested-button badge,
     // "Track : duration", requester nested profile button, small
     // quality line, divider, one tagline. Facts (artist/source/
-    // up next) live in a collapsed details block, not a table.
+    // up next) are minimal lines in the card, no Details block.
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = true;
     if (!thumb.empty() && rich::isUsableInputFile(thumb))
         built = card.message.photoBlock(thumb, rich::rtPlain(""), Json(),
@@ -145,33 +156,52 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
     if (built && track.requester_id != 0)
         built = card.message.buttonRow(
             {rich::RichButton::link(
-                detail::raw(track.requester),
+                "\u25C9 " + detail::raw(track.requester),
                 "tg://user?id=" + std::to_string(track.requester_id),
                 ButtonStyle::Default)},
             "left", &card.error);
     else if (built && !track.requester.empty())
         built = card.message.paragraph(
             rich::rtPlain(detail::raw(track.requester)), &card.error);
+    // No Details section (user order 2026-12-12): quality, source
+    // and up-next are minimal lines directly in the card.
     if (built && !track.quality_line.empty())
         built = card.message.paragraph(
-            rich::rtPlain(track.quality_line), &card.error);
+            rich::rtTexts({rich::rtBold(rich::rtPlain("Quality: ")),
+                           rich::rtPlain(track.quality_line)}),
+            &card.error);
+    if (built && !track.next_title.empty())
+        built = card.message.paragraph(
+            rich::rtTexts(
+                {rich::rtBold(rich::rtPlain("Up next: ")),
+                 rich::rtPlain(detail::raw(track.next_title))}),
+            &card.error);
     if (built) built = card.message.divider(&card.error);
     if (built)
         built = card.message.pullQuote(
             rich::rtItalic(rich::rtPlain(
                 "Clean sound, straight to the voice chat.")),
             Json(), &card.error);
-    if (built) {
-        std::vector<std::string> facts;
-        if (!track.artist.empty())
-            facts.push_back("Artist: " + detail::raw(track.artist));
-        if (!ui_texts::sourceLabel(track.source).empty())
-            facts.push_back("Source: " +
-                            ui_texts::sourceLabel(track.source));
-        if (!track.next_title.empty())
-            facts.push_back("Up next: " + detail::raw(track.next_title));
-        if (!facts.empty())
-            built = detail::addDetails(card, "Details", facts);
+    // Nested small controls: progress as a text line, every other
+    // keyboard row as a nested inline button row, same callbacks.
+    for (const auto& row : kb) {
+        if (!built) break;
+        if (row.size() == 1 &&
+            row[0].callback_data.find(":progress:") !=
+                std::string::npos) {
+            built = card.message.paragraph(
+                rich::rtPlain(row[0].text), &card.error);
+            continue;
+        }
+        std::vector<rich::RichButton> btns;
+        for (const auto& b : row) {
+            rich::RichButton rb;
+            rb.button = b;
+            rb.style = b.style;
+            btns.push_back(rb);
+        }
+        if (!btns.empty())
+            built = card.message.buttonRow(btns, "left", &card.error);
     }
     card.ok = built;
     return card;
@@ -186,7 +216,9 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
                           const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = card.message.heading(
         2,
         rich::rtTexts({rich::rtPlain("Current Queue "),
@@ -241,7 +273,9 @@ inline RichCard searchCard(const std::string& query,
                            const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = card.message.heading(
         2, rich::rtPlain("Search Results for " + query), &card.error);
     if (built) {
@@ -290,7 +324,9 @@ inline RichCard helpCard(
     InlineKeyboard kb, const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = card.message.heading(1, rich::rtPlain(title), &card.error);
     if (built && !intro.empty())
         built = card.message.paragraph(rich::rtPlain(intro), &card.error);
@@ -312,7 +348,9 @@ inline RichCard settingsCard(
     const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = card.message.heading(2, rich::rtPlain(title), &card.error);
     if (built) {
         std::vector<std::vector<RichMessage::TableCell>> table;
@@ -338,7 +376,9 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
                             const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     bool built = card.message.heading(2, rich::rtPlain("Audio Quality"),
                                       &card.error);
     std::vector<rich::RichButton> badges;
@@ -703,7 +743,9 @@ inline RichCard htmlPhotoCard(const std::string& html,
                               const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = std::move(kb);
+    // Controls nest inside the card as small inline button rows
+    // (user order 2026-12-12); no big reply-markup keyboard.
+    card.keyboard = {};
     card.message = rich::RichMessage::fromHtml(
         "<img src=\"tg://photo?id=cover\">\n" + html);
     std::string err;

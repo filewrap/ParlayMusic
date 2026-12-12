@@ -1957,14 +1957,16 @@ ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
     ui_texts::CardTrack t;
     std::string title =
         track.find("title") ? track.find("title")->asString() : "?";
-    t.title = ui_texts::truncUtf8(ui_texts::htmlEscape(title), 25);
+    t.title = ui_texts::truncUtf8(
+        ui_texts::htmlEscape(rich::htmlUnescape(title)), 25);
     t.url = track.find("url") ? track.find("url")->asString() : "";
     int64_t dur =
         track.find("duration_sec") ? track.find("duration_sec")->asInt() : 0;
     t.duration = ui_texts::durationStr(dur);
     t.requester = requester;
     t.artist = track.find("artist")
-                   ? ui_texts::htmlEscape(track.find("artist")->asString())
+                   ? ui_texts::htmlEscape(rich::htmlUnescape(
+                         track.find("artist")->asString()))
                    : "";
     t.source = track.find("source") ? track.find("source")->asString()
                                     : "";
@@ -2180,8 +2182,8 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
         const Json& item = q->asArray()[0];
         const Json* qt = item.find("track");
         if (qt && qt->find("title"))
-            ct.next_title =
-                ui_texts::htmlEscape(qt->find("title")->asString());
+            ct.next_title = ui_texts::htmlEscape(
+                rich::htmlUnescape(qt->find("title")->asString()));
     }
     if (ct.next_title.empty() && autoplay)
         ct.next_title = "Autoplay picks a similar song";
@@ -2238,7 +2240,7 @@ int64_t Dispatcher::sendNowPlayingCard(int64_t chat_id, const Json& np,
             text);
         std::string err;
         if (card.ok)
-            id = tg_.sendRichMessage(chat_id, card.message, kb, 0, &err,
+            id = tg_.sendRichMessage(chat_id, card.message, card.keyboard, 0, &err,
                                      card.classic_html);
         else
             err = card.error;
@@ -3290,6 +3292,14 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    ct.quality_line = qualityLine(chat_id);
+    if (const Json* q = np.find("queue"); q && q->size() > 0) {
+        const Json& item = q->asArray()[0];
+        const Json* qt = item.find("track");
+        if (qt && qt->find("title"))
+            ct.next_title = ui_texts::htmlEscape(
+                rich::htmlUnescape(qt->find("title")->asString()));
+    }
     if (auto rid = store_.get("last_requester_id:" +
                               std::to_string(chat_id)))
         try { ct.requester_id = std::stoll(*rid); } catch (...) {}
@@ -3332,7 +3342,8 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
             paused, kb, text);
         std::string rerr;
         if (card.ok &&
-            tg_.editRichMessage(chat_id, message_id, card.message, kb,
+            tg_.editRichMessage(chat_id, message_id, card.message,
+                                card.keyboard,
                                 &rerr))
             return;
         std::cerr << "[card] rich refresh edit failed in chat "
@@ -4059,7 +4070,7 @@ void Dispatcher::finishNowPlayingCard(const CommandContext& ctx,
             std::string err;
             if (card.ok &&
                 tg_.editRichMessage(chat, status_msg_id, card.message,
-                                    kb, &err)) {
+                                    card.keyboard, &err)) {
                 recordCard(chat, status_msg_id, false);
                 std::string track_id =
                     track->find("id") ? track->find("id")->asString()

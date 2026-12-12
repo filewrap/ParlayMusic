@@ -147,8 +147,13 @@ int main() {
               "now-playing: Playing + Now nested-button badge, no highlight");
         CHECK(!contains(j, "inputPageBlockTable") &&
                   contains(j, "inputPageBlockDivider") &&
-                  contains(j, "Clean sound"),
-              "now-playing: minimal, divider + tagline, no table");
+                  contains(j, "Clean sound") &&
+                  !contains(j, "Details") &&
+                  !contains(j, "inputPageBlockDetails"),
+              "now-playing: minimal, divider + tagline, no table/details");
+        CHECK(card.keyboard.empty() &&
+                  contains(j, "Pause") && contains(j, "Auto: Off"),
+              "now-playing: controls nested in card, no reply keyboard");
         CHECK(contains(j, "Song & Dance"),
               "now-playing: title unescaped for blocks");
         CHECK(!contains(j, "Song &amp; Dance"),

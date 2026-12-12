@@ -1047,9 +1047,11 @@ inline std::string nowPlayingText(const CardTrack& t) {
     if (!t.artist.empty())
         out += "<p><i>" + t.artist + "</i></p>";
     if (!t.requester.empty())
-        out += "<p>" + htmlEscape(t.requester) + "</p>";
+        out += "<p>" + t.requester + "</p>";  // already escaped
     if (!t.quality_line.empty())
-        out += "<p>" + t.quality_line + "</p>";
+        out += "<p><b>Quality:</b> " + t.quality_line + "</p>";
+    if (!t.next_title.empty())
+        out += "<p><b>Up next:</b> " + t.next_title + "</p>";
     out += "<hr/>";
     out += "<blockquote><i>Clean sound, straight to the voice "
            "chat.</i></blockquote>";
@@ -1184,7 +1186,7 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
         B::callback("\u25C2\u25C2 15s", cbPlayer("seekback15", chat_id)),
         B::callback(replay, cbPlayer("replay", chat_id)),
         B::callback("15s \u25B8\u25B8", cbPlayer("seek15", chat_id)),
-        B::callback(std::string("Autoplay: ") +
+        B::callback(std::string("Auto: ") +
                         (autoplay_on ? "On" : "Off"),
                     cbPlayer("autoplay", chat_id),
                     autoplay_on ? ButtonStyle::Success
