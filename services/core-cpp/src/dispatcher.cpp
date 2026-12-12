@@ -1595,12 +1595,17 @@ int64_t Dispatcher::reply(const CommandContext& ctx, const std::string& text) {
     return id;
 }
 
-void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
+namespace {
+// Clean error card parts shared by replyError (fresh reply) and
+// editPlayStatusError (edit the /play emoji ack in place).
+void errorCardParts(const IpcResult& r, std::string& title,
+                    std::string& reason) {
     // Clean user-facing card; raw engine text lives in Details.
-    std::string msg = lowerStr(r.error_message);
-    std::string title = "Something went wrong";
-    std::string reason =
-        "That did not work just now. Try again in a moment.";
+    std::string msg = r.error_message;
+    std::transform(msg.begin(), msg.end(), msg.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    title = "Something went wrong";
+    reason = "That did not work just now. Try again in a moment.";
     if (msg.find("resolve") != std::string::npos ||
         msg.find("youtube") != std::string::npos ||
         msg.find("metadata only") != std::string::npos ||
@@ -1626,11 +1631,41 @@ void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
         reason = "That source is not available right now. "
                  "Try another song or source.";
     }
+}
+}  // namespace
+
+void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
+    std::string title, reason;
+    errorCardParts(r, title, reason);
     std::string classic = "<b>" + title + "</b>\n\n" + reason;
     replyRich(ctx, rich_ui::errorCard(
                        title, reason,
                        "Code: " + r.error_code + "\n" + r.error_message,
                        classic));
+}
+
+bool Dispatcher::editPlayStatusError(int64_t chat, int64_t status_id,
+                                     const IpcResult& r) {
+    std::string title, reason;
+    errorCardParts(r, title, reason);
+    std::string classic = "<b>" + title + "</b>\n\n" + reason;
+    rich_ui::RichCard card = rich_ui::errorCard(
+        title, reason, "Code: " + r.error_code + "\n" + r.error_message,
+        classic);
+    if (card.ok) {
+        std::string err;
+        if (tg_.editRichMessage(chat, status_id, card.message,
+                                card.keyboard, &err)) {
+            clearPlayStatus(chat, status_id);
+            return true;
+        }
+    }
+    if (editPlayStatus(chat, status_id, classic, InlineKeyboard{},
+                       true)) {
+        clearPlayStatus(chat, status_id);
+        return true;
+    }
+    return false;
 }
 
 // --- Phase 9 reply helpers (Rich Messages + keyboards) ------------------
@@ -2426,6 +2461,15 @@ void Dispatcher::scheduleDelete(int64_t chat_id, int64_t message_id,
          std::chrono::steady_clock::now() + std::chrono::minutes(minutes)});
 }
 
+void Dispatcher::scheduleDeleteAfter(int64_t chat_id, int64_t message_id,
+                                     int seconds) {
+    std::lock_guard<std::mutex> lk(clean_mu_);
+    clean_queue_.push_back(
+        {chat_id, message_id,
+         std::chrono::steady_clock::now() +
+             std::chrono::seconds(seconds)});
+}
+
 void Dispatcher::deleteCommandMessage(const CommandContext& ctx) {
     if (settingsFor(ctx.message.chat.id).cmd_delete)
         tg_.deleteMessage(ctx.message.chat.id, ctx.message.message_id);
@@ -3042,43 +3086,10 @@ void Dispatcher::flushPlayStatusEdits() {
 }
 
 void Dispatcher::onPlayProgress(const Json& data) {
-    const Json* chat = data.find("chat_id");
-    int64_t chat_id = chat ? chat->asInt() : 0;
-    if (chat_id == 0) return;
-    auto it = play_status_.find(chat_id);
-    if (it == play_status_.end()) return;  // no in-flight /play here
-    const Json* sid = data.find("play_status_id");
-    if (sid && sid->asInt() != it->second.message_id) return;  // stale play
-    const Json* stage = data.find("stage");
-    std::string st = stage ? stage->asString() : "";
-    if (st == "resolved") {
-        const Json* t = data.find("title");
-        const Json* a = data.find("artist");
-        const Json* d = data.find("duration_str");
-        std::string found = ui_texts::playFoundText(
-            t ? t->asString() : "", a ? a->asString() : "",
-            d ? d->asString() : "");
-        it->second.found_line = found;
-        editPlayStatus(chat_id, it->second.message_id, found,
-                       InlineKeyboard{}, false);
-    } else if (st == "thumbnail") {
-        // Thumbnail cached (or skipped on failure — the card falls
-        // back to text): keep the Found line, note the step. Usually
-        // coalesced away by the edit throttle; the final card
-        // follows within a moment either way.
-        std::string line = it->second.found_line;
-        if (!line.empty()) line += "\n<i>Fetching thumbnail…</i>";
-        if (!line.empty())
-            editPlayStatus(chat_id, it->second.message_id, line,
-                           InlineKeyboard{}, false);
-    } else if (st == "joining") {
-        std::string line = it->second.found_line;
-        if (!line.empty()) line += "\n<i>Joining voice chat…</i>";
-        else line = ui_texts::kPlayJoining;
-        editPlayStatus(chat_id, it->second.message_id, line,
-                       InlineKeyboard{}, false);
-    }
-    // Unknown stages are ignored (forward compatibility).
+    // No next-action narration (user order 2026-12-12): resolved /
+    // thumbnail / joining stages stay in the background. The emoji
+    // ack is edited exactly once, into the final card or error.
+    (void)data;
 }
 
 // Edit the recorded now-playing card for a chat in place; send a fresh
@@ -3600,8 +3611,8 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // plays keep the legacy synchronous path: silence covers the
     // success outcome, and a status message would be visible output.
     if (!ctx.silent_success) {
-        int64_t status_id = sendPlayStatus(
-            ctx, vcTarget(ctx), ui_texts::playSearchingText(query));
+        int64_t status_id = sendPlayStatus(ctx, vcTarget(ctx),
+                                           ui_texts::kPlayAckEmoji);
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
                                    ctx.message.from.id, status_id);
@@ -3667,8 +3678,10 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                     // Clean user-facing card; raw engine text only
                     // inside Details (replyError). Never edit the
                     // status into a raw "Service error (...)" dump.
-                    dropPlayStatus(chat, status_id);
-                    replyError(ctx, r);
+                    if (!editPlayStatusError(chat, status_id, r)) {
+                        dropPlayStatus(chat, status_id);
+                        replyError(ctx, r);
+                    }
                     return;
                 }
                 finishPlay(ctx, chat, r, query, was_active, old_id,
@@ -3797,7 +3810,7 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                 // backend accepted it); only the success card is
                 // suppressed. Errors above stay visible.
                 if (!ctx.silent_success) {
-                    if (status_msg_id > 0 && thumb.empty()) {
+                    if (status_msg_id > 0) {
                         // Text card: the status message BECOMES the
                         // queued card (same text + keyboard, no
                         // second message). A photo card cannot be
@@ -3816,8 +3829,6 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                             deleteCommandMessage(ctx);
                             return;
                         }
-                        dropPlayStatus(chat, status_msg_id);
-                    } else if (status_msg_id > 0) {
                         dropPlayStatus(chat, status_msg_id);
                     }
                     if (!thumb.empty() && thumbnailsOn(chat)) {
@@ -3871,25 +3882,53 @@ void Dispatcher::finishNowPlayingCard(const CommandContext& ctx,
         sendNowPlayingCard(chat, now, state_line);
         return;
     }
+    // Edit the emoji ack into the Now Playing card in place —
+    // rich edit carries the thumbnail block, so no second bubble
+    // and no delete+send (user order 2026-12-12). Fall back to a
+    // text edit, and only then to drop+send.
     const Json* track = now.find("track");
-    std::string thumb =
-        track ? effectiveThumb(chat, trackThumb(track)) : "";
-    if (thumb.empty()) {
-        std::string text;
-        InlineKeyboard kb;
-        ui_texts::CardTrack ct;
-        std::string norm;
-        if (nowPlayingCardParts(chat, now, state_line, text, kb, ct,
-                                norm) &&
-            editPlayStatus(chat, status_msg_id, text, kb, true)) {
+    std::string text;
+    InlineKeyboard kb;
+    ui_texts::CardTrack ct;
+    std::string norm;
+    if (track && nowPlayingCardParts(chat, now, state_line, text, kb,
+                                     ct, norm)) {
+        std::string thumb = effectiveThumb(chat, trackThumb(track));
+        std::string requester;
+        auto rn = store_.get("last_requester_name:" +
+                             std::to_string(chat));
+        requester = rn ? *rn : "";
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        bool paused = false;
+        if (const Json* pp = now.find("paused")) paused = pp->asBool();
+        if (const Json* pp = now.find("is_paused")) paused = pp->asBool();
+        if (thumb.empty() || rich::isUsableInputFile(thumb)) {
+            rich_ui::RichCard card = rich_ui::nowPlayingCard(
+                rct, norm, thumbnailsOn(chat) ? thumb : std::string(),
+                paused, kb, text);
+            std::string err;
+            if (card.ok &&
+                tg_.editRichMessage(chat, status_msg_id, card.message,
+                                    kb, &err)) {
+                recordCard(chat, status_msg_id, false);
+                std::string track_id =
+                    track->find("id") ? track->find("id")->asString()
+                                      : "";
+                reportCardId(chat, track_id, status_msg_id);
+                clearPlayStatus(chat, status_msg_id);
+                return;
+            }
+            std::cerr << "[play] rich ack edit failed in chat " << chat
+                      << ": " << err << "; text edit\n";
+        }
+        if (editPlayStatus(chat, status_msg_id, text, kb, true)) {
             recordCard(chat, status_msg_id, false);
             clearPlayStatus(chat, status_msg_id);
             return;
         }
-        dropPlayStatus(chat, status_msg_id);
-    } else {
-        dropPlayStatus(chat, status_msg_id);
     }
+    dropPlayStatus(chat, status_msg_id);
     sendNowPlayingCard(chat, now, state_line);
 }
 
@@ -3911,15 +3950,17 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
     // wait visible. Silent plays skip the status (legacy path).
     int64_t status_id = 0;
     if (!ctx.silent_success)
-        status_id = sendPlayStatus(ctx, chat, ui_texts::kPlayFetchingFile);
+        status_id = sendPlayStatus(ctx, chat, ui_texts::kPlayAckEmoji);
     std::string saved, err;
     if (!tg_.downloadFile(file_id, cfg_.data_dir + "/replied", saved, err)) {
         if (status_id > 0) {
-            if (!editPlayStatus(chat, status_id,
-                                ui_texts::htmlEscape(
-                                    "Could not fetch the replied file: " +
-                                    err),
-                                InlineKeyboard{}, true)) {
+            if (!editPlayStatus(
+                    chat, status_id,
+                    "<b>Could not play that</b>\nTry again in a "
+                    "moment, or play another song.\n<details>"
+                    "<summary>Details</summary>" +
+                        ui_texts::htmlEscape(err) + "</details>",
+                    InlineKeyboard{}, true)) {
                 dropPlayStatus(chat, status_id);
                 reply(ctx, "Could not fetch the replied file: " + err);
             } else {
@@ -3951,9 +3992,6 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
     // (vc.play_file stays synchronous: it is record + join, no
     // resolve, and the JoinRequest handshake already runs on its own
     // worker thread — a status edit here is visible before the call.)
-    if (status_id > 0)
-        editPlayStatus(chat, status_id, ui_texts::kPlayJoining,
-                       InlineKeyboard{}, true);
     const int64_t t_post = telemetry::nowUs();
     IpcResult r = vcCall(ctx, "vc.play_file", body);
     const int64_t t_resp = telemetry::nowUs();
@@ -3963,15 +4001,9 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
                            : r.error_code + ": " + r.error_message);
     if (!r.ok) {
         if (status_id > 0) {
-            std::string err_text = ui_texts::htmlEscape(
-                "Service error (" + r.error_code +
-                "): " + r.error_message);
-            if (!editPlayStatus(chat, status_id, err_text,
-                                InlineKeyboard{}, true)) {
+            if (!editPlayStatusError(chat, status_id, r)) {
                 dropPlayStatus(chat, status_id);
                 replyError(ctx, r);
-            } else {
-                clearPlayStatus(chat, status_id);
             }
         } else {
             replyError(ctx, r);
@@ -4001,7 +4033,7 @@ void Dispatcher::onPause(const CommandContext& ctx) {
     // pause. No core-side voice step remains.
     if (!ctx.silent_success) {
         if (state.find("track"))
-            sendNowPlayingCard(vcTarget(ctx), state, state_line);
+            editNowPlayingCard(vcTarget(ctx), state);
         else
             replyHtml(ctx, state_line);
     }
@@ -4025,7 +4057,7 @@ void Dispatcher::onResume(const CommandContext& ctx) {
     // Mirror of onPause: the backend's resume is the resume.
     if (!ctx.silent_success) {
         if (state.find("track"))
-            sendNowPlayingCard(vcTarget(ctx), state, state_line);
+            editNowPlayingCard(vcTarget(ctx), state);
         else
             replyHtml(ctx, state_line);
     }
@@ -4050,7 +4082,7 @@ void Dispatcher::onSkip(const CommandContext& ctx) {
         // the new card. A backend failure would already have been
         // reported above via replyError.
         if (!ctx.silent_success)
-            sendNowPlayingCard(vcTarget(ctx), *np, ui_texts::kCtlSkipped);
+            editNowPlayingCard(vcTarget(ctx), *np);
     } else {
         // Queue empty: the backend stopped, so the call is inactive.
         setCallActive(vcTarget(ctx), false);
@@ -4079,8 +4111,7 @@ void Dispatcher::onAutoplaySkip(const CommandContext& ctx) {
     const Json* np = r.data.find("now_playing");
     const Json* track = np ? np->find("track") : nullptr;
     if (np && track && !track->isNull()) {
-        sendNowPlayingCard(vcTarget(ctx), *np,
-                           "Autoplay skipped — now playing");
+        editNowPlayingCard(vcTarget(ctx), *np);
     } else {
         setCallActive(vcTarget(ctx), false);
         reply(ctx, "Autoplay skipped — the queue is now empty.");
@@ -4104,12 +4135,17 @@ void Dispatcher::onStop(const CommandContext& ctx) {
         return;
     }
     if (!ctx.silent_success) {
-        if (was_active)
-            replyHtml(ctx, ui_texts::fmt(ui_texts::kStoppedCard,
-                                         {{"user", ui_texts::htmlEscape(
-                                                       userLabel(ctx))}}));
-        else
-            replyHtml(ctx, ui_texts::kCtlNotStreaming);
+        // One "Playback stopped" reply; leave/queue-clear already
+        // done above in background, and the message deletes itself
+        // after 45s (user order 2026-12-12).
+        int64_t id = was_active
+            ? replyHtml(ctx, ui_texts::fmt(
+                                 ui_texts::kStoppedCard,
+                                 {{"user", ui_texts::htmlEscape(
+                                               userLabel(ctx))}}))
+            : replyHtml(ctx, ui_texts::kCtlNotStreaming);
+        if (id > 0)
+            scheduleDeleteAfter(ctx.message.chat.id, id, 45);
     }
 }
 
@@ -4206,7 +4242,7 @@ void Dispatcher::onMix(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kMixUsage);
         return;
     }
-    int64_t fetching = reply(ctx, ui_texts::kMixFetching);
+    int64_t fetching = reply(ctx, ui_texts::kPlayAckEmoji);
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
         {"query", Json(query)},

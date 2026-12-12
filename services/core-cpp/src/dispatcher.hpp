@@ -654,10 +654,9 @@ private:
                          Json& response_out, std::string& error);
     // Main-thread handling of one dequeued backend event.
     void onTrackEvent(const std::string& event, const Json& data);
-    // PlayProgress event for an in-flight /play: edit that play's
-    // status message (resolved / thumbnail / joining). Events for a
-    // chat with no registered status, or with a stale status id, are
-    // ignored — a silent /play never shows progress.
+    // PlayProgress event for an in-flight /play: deliberately no UI
+    // (user order 2026-12-12: no next-action narration; the emoji
+    // ack is edited once, into the final card).
     void onPlayProgress(const Json& data);
     // --- /play async status flow (NoxBeats/TgMusicBot/Parvati) --------
     // Send the status message the moment /play lands and register it
@@ -691,6 +690,8 @@ private:
     // Called from processPendingWork() (the pump drains ~1/s, so a
     // slow stage still surfaces within about a second).
     void flushPlayStatusEdits();
+    bool editPlayStatusError(int64_t chat, int64_t status_id,
+                             const IpcResult& r);
     // Run one vc.play off the main thread: the blocking IPC happens
     // on a worker thread (IpcClient::call is multiplexed and safe
     // from any thread) while the main thread keeps pumping, so
@@ -777,6 +778,8 @@ private:
     // Edit only the keyboard of the message a button sits on.
     bool editCbKeyboard(const TgCallbackQuery& cq, const InlineKeyboard& kb);
     void replyError(const CommandContext& ctx, const IpcResult& r);
+    // Edit an existing message (the /play emoji ack) into the clean
+    // error card. False when the edit failed (message gone).
     void logToLogger(const std::string& text);
     // Report an engine/send failure to the owner: one Rich Message
     // DM to cfg_.owner_id (works from any chat, including groups)
@@ -787,6 +790,8 @@ private:
     void reportOwnerError(const std::string& action, int64_t chat_id,
                           const std::string& error);
     void scheduleDelete(int64_t chat_id, int64_t message_id, int minutes);
+    void scheduleDeleteAfter(int64_t chat_id, int64_t message_id,
+                             int seconds);
     void deleteCommandMessage(const CommandContext& ctx);
 
     // --- Phase 9 card rendering (ui_texts.hpp templates) -----------------
@@ -1381,8 +1386,6 @@ private:
         int64_t message_id = 0;
         int64_t last_edit_us = 0;
         std::string last_text;
-        std::string found_line;  // "<b>Found:</b> …" line, reused
-                                 // by the later (joining) stages
         std::string pending_text;
         InlineKeyboard pending_kb;
         bool has_pending = false;

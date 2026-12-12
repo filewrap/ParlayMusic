@@ -1592,26 +1592,11 @@ inline std::string playTooLongText(int minutes) {
 }
 
 // /play async status flow (NoxBeats cmd/play.cpp play_searching,
-// TgMusicBot play.go "Searching and downloading...", ParvatiMusic
-// play.rs LiveMsg "searching"/"searching_query"): ONE message is
-// sent the moment /play lands and edited in place as each step
-// completes — searching -> found -> joining -> the now-playing /
-// queued card. Errors edit the same message in place, never a new
-// message and never a silent drop.
-inline std::string playSearchingText(const std::string& query) {
-    return fmt("Searching for <b>{query}</b>…",
-               {{"query", htmlEscape(query)}});
-}
-inline std::string playFoundText(const std::string& title,
-                                 const std::string& artist,
-                                 const std::string& duration) {
-    std::string out = "<b>Found:</b> " + htmlEscape(title);
-    if (!artist.empty()) out += " — " + htmlEscape(artist);
-    if (!duration.empty()) out += "\n<i>" + htmlEscape(duration) + "</i>";
-    return out;
-}
-inline const char* kPlayFetchingFile = "Fetching file…";
-inline const char* kPlayJoining = "Joining voice chat…";
+// /play ack (user order 2026-12-12): ONE emoji reply the moment
+// /play lands; find/join/play all happen in background with no
+// step narration, then that same message is edited into the
+// Now Playing (or queued / error) card.
+inline const char* kPlayAckEmoji = "🎵";
 
 // /mix lifecycle (TgMusicBot mix.go): usage when there is no query
 // and nothing playing to seed from; the fetching line while the
@@ -1620,7 +1605,6 @@ inline const char* kPlayJoining = "Joining voice chat…";
 inline const char* kMixUsage =
     "<b>Usage:</b>\n/mix [song or URL]\n\nOr run /mix while a song is "
     "currently playing to create a mix based on it.";
-inline const char* kMixFetching = "Fetching mix tracks...";
 inline const char* kMixAlreadyQueued =
     "All mix tracks are already in the queue or playing.";
 

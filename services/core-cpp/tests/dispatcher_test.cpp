@@ -1071,7 +1071,7 @@ int main() {
         return rig.ipc.last_post_body;
     };
     // /play sends ONE status message and edits it in place
-    // (Fetching -> Joining -> final card/error), so the final
+    // (emoji ack -> final card/error), so the final
     // rendered text is the last edit, not replies[0] (the
     // status text). No status flow -> the last reply.
     auto final_text = [](const Rig& rig) -> std::string {
@@ -1635,10 +1635,12 @@ int main() {
         rig.d.handleMessage(makeMsg(-1053, 111, "/play Test Song"));
         settle_play(rig);
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(final_text(rig), "Service error") &&
-                  contains(final_text(rig), "not_found") &&
-                  !contains(final_text(rig), "Now Playing"),
-              "play backend 404: exact error reported, no Now playing");
+                  rig.tg.replies[0] == "🎵" &&
+                  !contains(final_text(rig), "Service error") &&
+                  !contains(final_text(rig), "Now Playing") &&
+                  !contains(final_text(rig), "Searching"),
+              "play backend 404: emoji ack edited into clean error, "
+              "no narration, no Now playing");
         auto c = rig.store.get("call:-1053");
         CHECK(!c || *c != "1",
               "play backend 404: call stays inactive");
