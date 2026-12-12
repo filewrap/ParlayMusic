@@ -173,8 +173,8 @@ int main() {
               "playerKeyboard: row 2 pause icon when playing");
         CHECK(kb[1][1].text == "\u21BB\uFE0E \u00D72",
               "playerKeyboard: loop icon shows the remaining count");
-        CHECK(kb[1][2].text == "\u23ED\uFE0E" &&
-                  kb[1][3].text == "\u23F9\uFE0E",
+        CHECK(kb[1][2].text == "\u25B8\u25B8\u2759" &&
+                  kb[1][3].text == "\u25A0",
               "playerKeyboard: skip/stop text icons");
         CHECK(kb[2].size() == 2 &&
                   kb[2][0].callback_data == "pl:player:seekback15:-1001" &&
@@ -197,7 +197,7 @@ int main() {
     {
         InlineKeyboard kb = playerKeyboard(-1001, true, false, 0, "", false, 0, 0);
         CHECK(kb.size() == 4, "playerKeyboard: 4 rows without progress");
-        CHECK(kb[0][0].text == "\u25B6\uFE0E" &&
+        CHECK(kb[0][0].text == "\u25B8" &&
                   kb[0][0].callback_data == "pl:player:resume:-1001",
               "playerKeyboard: paused state shows the play icon");
         CHECK(kb[3].size() == 1 && kb[3][0].text == "\u2715\uFE0E",

@@ -725,7 +725,8 @@ std::string Dispatcher::helpMenuText() const {
     return ui_texts::fmt(ui_texts::kHelpMenu, {{"support", support}});
 }
 std::string Dispatcher::stoppedCardText(const TgCallbackQuery& cq) const {
-    std::string name = cq.from.first_name.empty() ? "you" : cq.from.first_name;
+    std::string name = displayName(cq.from);
+    if (name.empty() || name == "0") name = "you";
     return ui_texts::fmt(ui_texts::kStoppedCard,
                          {{"user", ui_texts::htmlEscape(name)}});
 }
@@ -1947,7 +1948,16 @@ ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
 
 ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
                                          int64_t requested_by) {
-    return cardTrack(track, std::to_string(requested_by));
+    // Real display name, never the bare UID (queue card showed
+    // 6802929470, 2026-12-12). getUserMention falls back to the
+    // id only when TDLib cannot resolve the user.
+    std::string name = requested_by != 0
+                           ? tg_.getUserMention(requested_by)
+                           : "";
+    ui_texts::CardTrack t =
+        cardTrack(track, ui_texts::htmlEscape(name));
+    t.requester_id = requested_by;
+    return t;
 }
 
 ui_texts::ChatSettings Dispatcher::chatSettings(int64_t chat_id) {
@@ -2025,6 +2035,41 @@ bool Dispatcher::cardInfo(int64_t chat_id, int64_t& message_id,
     return message_id != 0;
 }
 
+void Dispatcher::recordQueueCard(int64_t chat_id,
+                                 const std::string& token,
+                                 int64_t message_id,
+                                 const std::string& title) {
+    if (token.empty() || message_id <= 0) return;
+    store_.set("qcard:" + std::to_string(chat_id) + ":" + token,
+               std::to_string(message_id) + "|" + title);
+}
+
+void Dispatcher::settleQueueCard(int64_t chat_id,
+                                 const std::string& token,
+                                 const std::string& state) {
+    std::string key =
+        "qcard:" + std::to_string(chat_id) + ":" + token;
+    auto v = store_.get(key);
+    if (!v) return;
+    store_.del(key);
+    size_t bar = v->find('|');
+    if (bar == std::string::npos) return;
+    int64_t msg = 0;
+    try { msg = std::stoll(v->substr(0, bar)); } catch (...) { return; }
+    std::string title = v->substr(bar + 1);
+    std::string err;
+    tg_.editMessageText(chat_id, msg,
+                        "<b>" + state + "</b>\n" + title,
+                        InlineKeyboard{}, &err);
+}
+
+void Dispatcher::settleAllQueueCards(int64_t chat_id,
+                                     const std::string& state) {
+    std::string prefix = "qcard:" + std::to_string(chat_id) + ":";
+    for (const std::string& key : store_.keys(prefix))
+        settleQueueCard(chat_id, key.substr(prefix.size()), state);
+}
+
 // Report a now-playing card's message id back to the backend
 // (queue-port Tier 6, item 32): the backend persists it on the
 // room's front track (vc.card), so the id survives a core restart
@@ -2068,6 +2113,9 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    if (auto rid = store_.get("last_requester_id:" +
+                              std::to_string(chat_id)))
+        try { ct.requester_id = std::stoll(*rid); } catch (...) {}
     int64_t pos = np.find("position_sec") ? np.find("position_sec")->asInt()
                                           : 0;
     int64_t dur =
@@ -2941,6 +2989,20 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
     }
     if (event == "TrackStarted" || event == "TrackAdvanced" ||
         event == "TrackChanged") {
+        // The track that just started may have a queued card:
+        // settle it to Now Playing, Play Now button gone.
+        {
+            Json np0, track0;
+            if (nowPlaying(chat_id, np0, track0)) {
+                std::string tid = track0.find("id")
+                                      ? track0.find("id")->asString()
+                                      : "";
+                if (!tid.empty())
+                    settleQueueCard(chat_id,
+                                    ui_texts::trackToken(tid),
+                                    "Now Playing");
+            }
+        }
         // A /play is in flight for this chat: it owns the card
         // transition, and its completion renders the card. Refreshing
         // here would send a SECOND card — the TrackStarted for the
@@ -2956,6 +3018,7 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         return;
     }
     if (event == "TrackEnded" || event == "QueueEmpty") {
+        settleAllQueueCards(chat_id, "Removed from queue");
         // Nothing follows this track: the backend stopped, so the call
         // is inactive, and the recorded card goes idle instead of
         // showing a stale track.
@@ -3016,6 +3079,13 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         // result renders the error on the ack message; if the same
         // error was just rendered, this event is its duplicate.
         if (play_status_.count(chat_id)) return;
+        // Playback still running (e.g. a failed seek kept the
+        // current feed): no error bubble alongside the Playing
+        // card (user order 2026-12-12).
+        if (callActive(chat_id)) {
+            Json np, track;
+            if (nowPlaying(chat_id, np, track)) return;
+        }
         auto dup = last_voice_error_.find(chat_id);
         if (dup != last_voice_error_.end() &&
             std::time(nullptr) - dup->second.second < 60 &&
@@ -3190,6 +3260,9 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    if (auto rid = store_.get("last_requester_id:" +
+                              std::to_string(chat_id)))
+        try { ct.requester_id = std::stoll(*rid); } catch (...) {}
     // Same thumbnail-as-hyperlink fallback as nowPlayingCardParts
     // (item 27), for the text-card refresh: a photo card keeps
     // the watch URL (the photo is already showing), a text card
@@ -3864,6 +3937,8 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                         // refreshes the right message.
                         if (editPlayStatus(chat, status_msg_id, text, kb,
                                            true)) {
+                            recordQueueCard(chat, ct.token,
+                                            status_msg_id, ct.title);
                             clearPlayStatus(chat, status_msg_id);
                             deleteCommandMessage(ctx);
                             return;
@@ -3871,12 +3946,17 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                         dropPlayStatus(chat, status_msg_id);
                     }
                     if (!thumb.empty() && thumbnailsOn(chat)) {
-                        if (replyPhoto(ctx, thumb, text, kb, false) > 0) {
+                        int64_t pid =
+                            replyPhoto(ctx, thumb, text, kb, false);
+                        if (pid > 0) {
+                            recordQueueCard(chat, ct.token, pid,
+                                            ct.title);
                             deleteCommandMessage(ctx);
                             return;
                         }
                     }
-                    replyKb(ctx, text, kb);
+                    recordQueueCard(chat, ct.token,
+                                    replyKb(ctx, text, kb), ct.title);
                 } else if (status_msg_id > 0) {
                     // Silent success: no card at all — drop the status.
                     dropPlayStatus(chat, status_msg_id);
@@ -4160,6 +4240,7 @@ void Dispatcher::onAutoplaySkip(const CommandContext& ctx) {
 
 void Dispatcher::onStop(const CommandContext& ctx) {
     if (!canManageVc(ctx)) return;
+    settleAllQueueCards(vcTarget(ctx), "Queue cleared");
     bool was_active = callActive(vcTarget(ctx));
     Json body = Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
     IpcResult r = vcCall(ctx, "stop", body);
@@ -4178,11 +4259,17 @@ void Dispatcher::onStop(const CommandContext& ctx) {
         // One "Playback stopped" reply; leave/queue-clear already
         // done above in background, and the message deletes itself
         // after 10s (user order 2026-12-12).
+        std::string stop_user = userLabel(ctx);
+        if (stop_user.empty() || stop_user == "0") {
+            auto rn = store_.get("last_requester_name:" +
+                                 std::to_string(vcTarget(ctx)));
+            stop_user = rn && !rn->empty() ? *rn : "you";
+        }
         int64_t id = was_active
             ? replyHtml(ctx, ui_texts::fmt(
                                  ui_texts::kStoppedCard,
                                  {{"user", ui_texts::htmlEscape(
-                                               userLabel(ctx))}}))
+                                               stop_user)}}))
             : replyHtml(ctx, ui_texts::kCtlNotStreaming);
         if (id > 0)
             scheduleDeleteAfter(ctx.message.chat.id, id, 10);
@@ -4557,6 +4644,7 @@ void Dispatcher::onClear(const CommandContext& ctx) {
         {"action", Json("clear")},
     });
     IpcResult r = vcCall(ctx, "queue", body);
+    if (r.ok) settleAllQueueCards(vcTarget(ctx), "Queue cleared");
     if (!r.ok) {
         replyError(ctx, r);
         return;
@@ -9276,7 +9364,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
         "lossy", "restart", "dlset", "spotify", "play", "compass",
-        "live", "ml", "cleanup",
+        "live", "ml", "cleanup", "noop",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -9308,6 +9396,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "live") cbLive(cq, parts);
         else if (domain == "ml") cbMl(cq, parts);
         else if (domain == "cleanup") cbCleanup(cq, parts);
+        else if (domain == "noop") answerCb(cq, "");  // badge chip
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {
@@ -10232,6 +10321,8 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
     Json item;
     int64_t pos = 0;
     if (!resolveQueueToken(chat_id, token, item, pos)) {
+        // Stale card: settle it visibly, never a dead button.
+        settleQueueCard(chat_id, token, "Removed from queue");
         answerCb(cq, ui_texts::kToastExpired, true);
         return false;
     }
@@ -10250,30 +10341,22 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
         answerCb(cq, r.error_message, true);
         return false;
     }
-    bool moved = false;
-    if (const Json* m = r.data.find("moved")) moved = m->asBool();
-    if (moved) {
-        answerCb(cq, ui_texts::kToastPlayNext);
-        // The queued card re-renders at its new position (#1): the
-        // track is the head of the waiting list now. The requester
-        // line keeps the original requester, not the tapper.
-        if (t) {
-            int64_t by = item.find("requested_by")
-                             ? item.find("requested_by")->asInt()
-                             : cq.from.id;
-            ui_texts::CardTrack ct = cardTrack(*t, by);
-            editCbCard(cq, ui_texts::queuedText(1, ct),
-                       ui_texts::queuedKeyboard(chat_id, token));
-        }
-        return true;
-    }
-    // Not moved: the track was already next, or already playing.
+    // Play Now actually plays it (backend joins + advances onto
+    // the track). Feedback always: toast, this card settles to
+    // Now Playing, and the main Playing card refreshes.
     const Json* np = r.data.find("now_playing");
     const Json* cur = np ? np->find("track") : nullptr;
     std::string cur_id =
         cur && cur->find("id") ? cur->find("id")->asString() : "";
-    answerCb(cq, cur_id == id ? ui_texts::kToastAlreadyPlaying
-                              : ui_texts::kToastAlreadyNext);
+    bool playing_now = cur_id == id;
+    if (const Json* pn = r.data.find("playing_now"))
+        playing_now = pn->asBool();
+    setCallActive(chat_id, true);
+    answerCb(cq, playing_now ? "Playing now"
+                             : ui_texts::kToastPlayNext);
+    settleQueueCard(chat_id, token,
+                    playing_now ? "Now Playing" : "Up next");
+    if (np && cur && !cur->isNull()) editNowPlayingCard(chat_id, *np);
     return true;
 }
 
@@ -12634,6 +12717,11 @@ std::string TdLibTelegramSender::getUserMention(int64_t user_id) {
         return std::to_string(user_id);
     const Json* first = resp.find("first_name");
     std::string name = first ? first->asString() : "";
+    const Json* last = resp.find("last_name");
+    if (last && !last->asString().empty()) {
+        if (!name.empty()) name += " ";
+        name += last->asString();
+    }
     std::string uname = TdLibClient::usernameFromUserJson(resp);
     if (name.empty()) return std::to_string(user_id);
     if (!uname.empty()) return name + " (@" + uname + ")";
@@ -13324,7 +13412,7 @@ void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
     if (can_control) {
         std::vector<InlineButton> row;
         const std::pair<const char*, const char*> verbs[] = {
-            {"⏸ Pause", "pause"}, {"▶ Resume", "resume"}, {"⏭ Skip", "skip"}};
+            {"❚❚ Pause", "pause"}, {"▸ Resume", "resume"}, {"▸▸❙ Skip", "skip"}};
         for (const auto& [label, verb] : verbs) {
             Json payload = Json::objectOf({{"room_id", Json(room_id)},
                                            {"verb", Json(verb)}});

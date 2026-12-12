@@ -820,7 +820,7 @@ private:
                                     const std::string& title,
                                     const std::string& artist,
                                     const std::string& bot_username);
-    static ui_texts::CardTrack cardTrack(const Json& track, int64_t requested_by);
+    ui_texts::CardTrack cardTrack(const Json& track, int64_t requested_by);
     // Per-chat settings snapshot (backend chat.settings, Q7) +
     // diffed write-back. False when a backend write failed.
     ui_texts::ChatSettings chatSettings(int64_t chat_id);
@@ -874,6 +874,15 @@ private:
     // Record / read the last now-playing card message for a chat:
     // store "card:<chat>" = "photo|<id>" or "text|<id>".
     void recordCard(int64_t chat_id, int64_t message_id, bool is_photo);
+    // Queue-card lifecycle (2026-12-12): every queued card is
+    // recorded by track token so it can be edited when the track
+    // plays / is skipped / removed / the queue clears — never a
+    // stale card with a dead Play Now button.
+    void recordQueueCard(int64_t chat_id, const std::string& token,
+                         int64_t message_id, const std::string& title);
+    void settleQueueCard(int64_t chat_id, const std::string& token,
+                         const std::string& state);
+    void settleAllQueueCards(int64_t chat_id, const std::string& state);
     bool cardInfo(int64_t chat_id, int64_t& message_id, bool& is_photo);
     // Report a card's message id back to the backend (vc.card):
     // the backend persists it on the room's front track, so the id

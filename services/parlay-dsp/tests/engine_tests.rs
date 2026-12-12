@@ -833,3 +833,38 @@ fn mp4_chunked_push_pull_before_finish() {
     assert!(samples.iter().any(|s| *s != 0.0), "frames are silent");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression (live 2026-12-12): seek +15s on JioSaavn MP4. The old
+/// Go Range byte-offset feed gave the probe a headerless MP4 slice
+/// ("probe failed: end of stream"). Start-offset seek probes from
+/// byte 0 and seeks inside the container: a 3s tone at offset 2s
+/// yields ~1s of audio, not 3s and not an error.
+#[test]
+fn mp4_start_offset_seek() {
+    let dir = tmpdir("mp4seek");
+    let path = sine_fixture(&dir, "tone.m4a", 44100, 3, "aac");
+    let bytes = std::fs::read(&path).unwrap();
+    let d = Driver::new();
+    assert_eq!(unsafe { parlay_dsp_set_start_offset(d.handle, 2.0) }, 0);
+    let handle = d.handle;
+    let feeder = std::thread::spawn(move || {
+        for chunk in bytes.chunks(32 * 1024) {
+            assert_eq!(
+                unsafe { parlay_dsp_push(handle, 0, chunk.as_ptr(), chunk.len()) },
+                0
+            );
+        }
+        assert_eq!(unsafe { parlay_dsp_finish_input(handle, 0) }, 0);
+    });
+    let (samples, _) = d.pull_all_f32(400);
+    feeder.join().unwrap();
+    assert!(!samples.is_empty(), "no PCM frames after seek");
+    assert!(samples.iter().any(|s| *s != 0.0), "frames are silent");
+    // samples are interleaved stereo f32 at 48kHz: ~1s = 96000.
+    assert!(
+        samples.len() < 96000 * 2,
+        "seek did not skip: {} interleaved samples (full 3s would be ~288000)",
+        samples.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

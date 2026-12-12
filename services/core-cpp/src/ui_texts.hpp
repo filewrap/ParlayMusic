@@ -1031,6 +1031,7 @@ struct CardTrack {
     std::string artist;      // escaped, may be empty
     std::string source;      // raw source id (jiosaavn/netease/...)
     std::string next_title;  // escaped up-next title / autoplay note
+    int64_t requester_id = 0;  // for the nested profile button
 };
 
 // Pretty source label for cards.
@@ -1063,7 +1064,7 @@ inline std::string nowPlayingText(const CardTrack& t) {
     // caption path strips <p> back to newlines (see
     // downgradeHeadingsForClassic), so photo captions keep working.
     std::string out =
-        "<h2>Playing <mark><b> Now </b></mark></h2>"
+        "<h2>Playing</h2>"
         "<p><b>▫ Track:</b> " + trackLink(t) + "</p>";
     if (!t.artist.empty())
         out += "<p><b>▫ Artist:</b> " + t.artist + "</p>";
@@ -1176,17 +1177,17 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
                                    std::to_string(loop_count)
                              : "\u21BB\uFE0E";
     kb.push_back({
-        B::callback(paused ? "\u25B6\uFE0E" : "\u275A\u275A",
+        B::callback(paused ? "\u25B8" : "\u275A\u275A",
                     cbPlayer(paused ? "resume" : "pause", chat_id),
                     ButtonStyle::Primary),
         B::callback(replay, cbPlayer("replay", chat_id)),
-        B::callback("\u23ED\uFE0E", cbPlayer("skip", chat_id)),
-        B::callback("\u23F9\uFE0E", cbPlayer("stop", chat_id),
+        B::callback("\u25B8\u25B8\u2759", cbPlayer("skip", chat_id)),
+        B::callback("\u25A0", cbPlayer("stop", chat_id),
                     ButtonStyle::Danger),
     });
     kb.push_back({
-        B::callback("\u23EA\uFE0E 15s", cbPlayer("seekback15", chat_id)),
-        B::callback("15s \u23E9\uFE0E", cbPlayer("seek15", chat_id)),
+        B::callback("\u25C2\u25C2 15s", cbPlayer("seekback15", chat_id)),
+        B::callback("15s \u25B8\u25B8", cbPlayer("seek15", chat_id)),
     });
     kb.push_back({B::callback(
         std::string("Autoplay: ") + (autoplay_on ? "Enabled" : "Disabled"),
@@ -1212,7 +1213,7 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
 inline InlineKeyboard queuedKeyboard(int64_t chat_id,
                                      const std::string& token) {
     if (token.empty()) return {};
-    return {{InlineButton::callback("\u25B6\uFE0E Play Now",
+    return {{InlineButton::callback("\u25B8 Play Now",
                                     cbPlayForce(chat_id, token),
                                     ButtonStyle::Primary)}};
 }

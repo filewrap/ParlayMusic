@@ -284,6 +284,18 @@ pub unsafe extern "C" fn parlay_dsp_set_speed(handle: u64, speed: c_double) -> c
     })
 }
 
+/// Start offset in seconds for the next probed track (seek).
+#[no_mangle]
+pub unsafe extern "C" fn parlay_dsp_set_start_offset(handle: u64, sec: c_double) -> c_int {
+    catch(|| match lookup(handle) {
+        Some(e) => match e.set_start_offset(sec) {
+            Ok(()) => 0,
+            Err(_) => ERR_ARG,
+        },
+        None => ERR_HANDLE,
+    })
+}
+
 /// Bass shelf gain in dB, -24..+24 (clamped). +10 = bass-boost.
 #[no_mangle]
 pub unsafe extern "C" fn parlay_dsp_set_bass_db(handle: u64, db: c_double) -> c_int {

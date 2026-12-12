@@ -153,6 +153,11 @@ type Options struct {
 	// EffectParams are the preset's parameters (e.g. nightcore
 	// rate), passed through to the DSP untouched.
 	EffectParams map[string]float64 `json:"params,omitempty"`
+	// StartSec is the seek start offset in seconds (0 = start).
+	// Applied once at probe inside the DSP: the container is
+	// probed from byte 0 (header/moov intact) and the format
+	// reader seeks to this time.
+	StartSec float64 `json:"start_sec,omitempty"`
 }
 
 // DefaultOptions is the neutral DSP state: normal speed, no bass,
@@ -193,6 +198,9 @@ func (o Options) Validate() error {
 	}
 	if o.Volume != 0 && (o.Volume < 0 || o.Volume > 200) {
 		return fmt.Errorf("dsp: volume %d out of range 0..200", o.Volume)
+	}
+	if o.StartSec < 0 || math.IsNaN(o.StartSec) || math.IsInf(o.StartSec, 0) {
+		return fmt.Errorf("dsp: start_sec %v out of range", o.StartSec)
 	}
 	if !ValidEffect(o.Effect) {
 		return fmt.Errorf("dsp: unknown effect %q", o.Effect)

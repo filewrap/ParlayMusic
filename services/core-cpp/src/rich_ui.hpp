@@ -114,12 +114,16 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
             rich::rtPlain(rich::stripRichHtml(state_line)), &card.error);
     if (built)
         built = card.message.heading(
-            2,
-            rich::rtTexts(
-                {rich::rtPlain(paused ? "Playing — Paused "
-                                      : "Playing "),
-                 rich::rtBadge(rich::kBadgeNow)}),
+            2, rich::rtPlain(paused ? "Playing — Paused" : "Playing"),
             &card.error);
+    // "Now" badge = nested inline button chip (user order
+    // 2026-12-12): a real inputPageBlockButtonRow button inside
+    // the card, NOT highlighted/marked text.
+    if (built)
+        built = card.message.buttonRow(
+            {rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
+                                        ButtonStyle::Primary)},
+            "left", &card.error);
     if (built) {
         std::vector<std::vector<RichMessage::TableCell>> rows;
         rows.push_back({detail::cell("Track", true),
@@ -133,13 +137,23 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
             rows.push_back(
                 {detail::cell("Source", true),
                  detail::cell(ui_texts::sourceLabel(track.source))});
-        rows.push_back({detail::cell("Requested by", true),
-                        detail::cell(detail::raw(track.requester))});
+        if (track.requester_id == 0)
+            rows.push_back({detail::cell("Requested by", true),
+                            detail::cell(detail::raw(track.requester))});
         if (!track.next_title.empty())
             rows.push_back({detail::cell("Up next", true),
                             detail::cell(detail::raw(track.next_title))});
         built = detail::addTable(card, "", std::move(rows), false);
     }
+    // Requested by = nested profile button (user suggestion
+    // 2026-12-12): opens the requester's profile.
+    if (built && track.requester_id != 0)
+        built = card.message.buttonRow(
+            {rich::RichButton::link(
+                "Requested by: " + detail::raw(track.requester),
+                "tg://user?id=" + std::to_string(track.requester_id),
+                ButtonStyle::Default)},
+            "left", &card.error);
     card.ok = built;
     return card;
 }

@@ -221,6 +221,9 @@ func (s *cgoStream) applyOptions(opts Options) error {
 		return fmt.Errorf("dsp: set_bass_db %.2f: %w", bassDB, s.lastError(rc))
 	}
 
+	if rc := C.parlay_dsp_set_start_offset(s.handle, C.double(opts.StartSec)); rc != 0 {
+		return fmt.Errorf("dsp: set_start_offset %.2f: %w", opts.StartSec, s.lastError(rc))
+	}
 	if rc := C.parlay_dsp_set_volume(s.handle, C.double(opts.Volume)); rc != 0 {
 		return fmt.Errorf("dsp: set_volume %d: %w", opts.Volume, s.lastError(rc))
 	}

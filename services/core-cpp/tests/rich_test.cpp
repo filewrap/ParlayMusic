@@ -141,7 +141,10 @@ int main() {
               "now-playing: Blocks source");
         CHECK(contains(j, "inputPageBlockPhoto"),
               "now-playing: media block");
-        CHECK(contains(j, " Now ") && contains(j, "Playing"), "now-playing: Playing + Now badge");
+        CHECK(contains(j, "inputPageBlockButtonRow") &&
+                  contains(j, "\"Now\"") && contains(j, "Playing") &&
+                  !contains(j, "richTextMarked"),
+              "now-playing: Playing + Now nested-button badge, no highlight");
         CHECK(contains(j, "inputPageBlockTable"),
               "now-playing: facts table");
         CHECK(contains(j, "Song & Dance"),

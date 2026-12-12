@@ -314,6 +314,7 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
 	before, hasCurrent := h.rooms.Current(chatID)
+	prevSnap, _ := h.rooms.Snapshot(chatID)
 	snap, err := h.rooms.SeekTo(chatID, *p.PositionSec)
 	if err != nil {
 		return nil, mapRoomErr(err)
@@ -324,15 +325,18 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 		// Rebind at a proportional byte offset (Range request;
 		// MP3 frame sync lands within a frame of target).
 		if _, ok := h.deps.Voice.Get(chatID); ok {
-			var offset int64
-			if *p.PositionSec > 0 && before.DurationSec > 0 {
-				if total := streamContentLength(ctx, before.StreamURL); total > 0 {
-					offset = total * *p.PositionSec / before.DurationSec
+			if _, berr := h.bindTrackAt(ctx, chatID, before, *p.PositionSec); berr != nil {
+				// Seek failure must NOT restart the track or
+				// bubble an error: the old feed was never
+				// stopped (prove-then-swap in voice), playback
+				// continues from the current position, and the
+				// room clock goes back to where it was.
+				log.Printf("handlers: vc.seek chat %d to %ds failed (%v); keeping current playback", chatID, *p.PositionSec, berr)
+				if prevSnap.PositionSec >= 0 {
+					_, _ = h.rooms.SeekTo(chatID, prevSnap.PositionSec)
 				}
-			}
-			if _, berr := h.bindTrackAt(ctx, chatID, before, offset); berr != nil {
-				h.events.VoiceError(chatID, "stream_error", berr.Error())
-				return nil, errEngineUnavailable("voice rebind failed: %v", berr)
+				snap, _ = h.rooms.Snapshot(chatID)
+				return nowPlayingResp(snap), nil
 			}
 			h.applyMuteIfNeeded(chatID)
 		}
@@ -447,8 +451,23 @@ func (h *Handlers) vcPlayNext(ctx context.Context, req uds.Request) (any, error)
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
+	// "Play Now" actually plays it now (user order 2026-12-12):
+	// move to front, join the call if needed, advance onto it.
+	// Already playing it: nothing to do. A dead button that only
+	// reorders is not Play Now.
+	if snap.Track == nil || snap.Track.ID != p.TrackID {
+		if err := h.ensureCall(ctx, chatID); err != nil {
+			h.events.VoiceError(chatID, "join_failed", err.Error())
+			return nil, errEngineUnavailable("voice join failed: %v", err)
+		}
+		_, snap, err = h.advancePlayback(ctx, chatID, "", true)
+		if err != nil {
+			return nil, err
+		}
+	}
 	resp := nowPlayingResp(snap)
 	resp["moved"] = moved
+	resp["playing_now"] = snap.Track != nil && snap.Track.ID == p.TrackID
 	resp["track_id"] = p.TrackID
 	return resp, nil
 }

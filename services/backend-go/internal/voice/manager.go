@@ -615,14 +615,21 @@ func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts ds
 	return m.PlayAt(ctx, chatID, source, opts, 0)
 }
 
-// PlayAt is Play starting at a byte offset into an http(s) source
-// (Range request) — the seek path. MP3 frame sync makes a
-// proportional offset land within a frame of the target.
-func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts dsp.Options, offsetBytes int64) error {
+// PlayAt is Play starting at startSec seconds into the track —
+// the seek path. The source is always opened from byte 0 so the
+// container header/moov is intact for probe; the DSP seeks to
+// startSec inside the complete file. (The old Range byte-offset
+// feed handed the probe a headerless MP4 slice: "probe failed:
+// end of stream", and the killed old feed made the song repeat
+// from the start — 2026-12-12.)
+func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts dsp.Options, startSec int64) error {
 	if strings.TrimSpace(source) == "" {
 		return fmt.Errorf("voice: play chat %d: empty audio source", chatID)
 	}
-	r, err := openSourceAt(ctx, source, offsetBytes)
+	if startSec > 0 {
+		opts.StartSec = float64(startSec)
+	}
+	r, err := openSourceAt(ctx, source, 0)
 	if err != nil {
 		return fmt.Errorf("voice: play chat %d: %w", chatID, err)
 	}
@@ -1073,16 +1080,13 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	}
 	engine := m.dspEngine
 	oldFeed := call.feed
-	call.feed = nil
-	call.FeedEnded = false
-	call.FeedErr = nil
 	m.mu.Unlock()
-
-	// Stop the previous track's feed outside the manager lock: the
-	// feed's pump goroutine must never block on this lock.
-	if oldFeed != nil {
-		oldFeed.Stop()
-	}
+	// Prove-then-swap (2026-12-12): the old feed keeps playing
+	// until the new stream has produced its first real frame.
+	// Stopping the old feed first meant a failed seek/bind killed
+	// playback and the advance path restarted the song from the
+	// beginning. On any failure below before the swap, the old
+	// feed is untouched.
 	// Live-voice arbiter preempt: music taking the output
 	// pauses the AI producer before this bind pushes frames,
 	// so the two producers never interleave into the external
@@ -1123,6 +1127,40 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	if err != nil {
 		return fmt.Errorf("voice: play stream chat %d: open DSP stream: %w", chatID, err)
 	}
+	// Pre-pull the first frame (bounded): probe/seek failure
+	// surfaces here, old feed still playing.
+	type frameRes struct {
+		frame      []byte
+		transition bool
+		err        error
+	}
+	resCh := make(chan frameRes, 1)
+	go func() {
+		f, tr, ferr := stream.ReadFrame()
+		resCh <- frameRes{f, tr, ferr}
+	}()
+	var first frameRes
+	select {
+	case first = <-resCh:
+	case <-time.After(20 * time.Second):
+		_ = stream.Close()
+		return fmt.Errorf("voice: play stream chat %d: first frame timeout", chatID)
+	}
+	if first.err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("voice: play stream chat %d: first frame: %w", chatID, first.err)
+	}
+	// New stream proven: now stop the old feed and swap.
+	if oldFeed != nil {
+		oldFeed.Stop()
+	}
+	m.mu.Lock()
+	if current, ok := m.calls[chatID]; ok && current == call {
+		call.FeedEnded = false
+		call.FeedErr = nil
+	}
+	m.mu.Unlock()
+	stream = &prefixStream{Stream: stream, frame: first.frame, transition: first.transition}
 	feed, err := startDSPFeed(ctx, m.client, chatID, stream, func(feedErr error) {
 		m.onFeedEnd(chatID, feedErr)
 	}, func(trackID string) {

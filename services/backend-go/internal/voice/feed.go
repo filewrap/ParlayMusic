@@ -138,6 +138,25 @@ func (f *dspFeed) WaitForFrames(ctx context.Context) error {
 	}
 }
 
+// prefixStream replays one pre-pulled frame before delegating:
+// prove-then-swap pulls the new stream's first frame while the
+// old feed still plays, then the feed pump must send that exact
+// frame first, not lose it.
+type prefixStream struct {
+	dsp.Stream
+	frame      []byte
+	transition bool
+	done       bool
+}
+
+func (s *prefixStream) ReadFrame() ([]byte, bool, error) {
+	if !s.done {
+		s.done = true
+		return s.frame, s.transition, nil
+	}
+	return s.Stream.ReadFrame()
+}
+
 // startDSPFeed starts the pump for stream and returns the feed.
 // onEOF is invoked exactly once when the decode stream ends: with
 // nil on a clean end of stream (track finished), or with the exact

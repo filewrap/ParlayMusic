@@ -144,6 +144,7 @@ int      parlay_dsp_pull_s16(uint64_t handle, int16_t *out_interleaved, int *out
  * Reverb wet 0-1 (clamped). */
 int      parlay_dsp_set_preset(uint64_t handle, const char *preset);
 int      parlay_dsp_set_speed(uint64_t handle, double speed);
+int      parlay_dsp_set_start_offset(uint64_t handle, double sec);
 int      parlay_dsp_set_bass_db(uint64_t handle, double db);
 int      parlay_dsp_set_volume(uint64_t handle, double volume);
 int      parlay_dsp_set_loop(uint64_t handle, int mode);

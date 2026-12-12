@@ -20,7 +20,8 @@ use crate::source::{BufReader, SharedBuf};
 use std::sync::Arc;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, SignalSpec};
 use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::units::Time;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -72,6 +73,10 @@ pub struct DecodeSlot {
     /// into this slot: decoder state, `drained`, and queues are stale and
     /// must be reset (see `sync`).
     seen_generation: u64,
+    /// Start offset in seconds (seek): applied once at probe.
+    start_offset_sec: f64,
+    /// Opus path: decoded samples still to discard for the offset.
+    skip_samples: usize,
 }
 
 impl DecodeSlot {
@@ -87,6 +92,8 @@ impl DecodeSlot {
             sample_rate: 0,
             channels: 0,
             seen_generation,
+            start_offset_sec: 0.0,
+            skip_samples: 0,
         }
     }
 
@@ -104,7 +111,13 @@ impl DecodeSlot {
             self.loaded = false;
             self.sample_rate = 0;
             self.channels = 0;
+            self.start_offset_sec = 0.0;
+            self.skip_samples = 0;
         }
+    }
+
+    pub fn set_start_offset(&mut self, sec: f64) {
+        self.start_offset_sec = if sec.is_finite() && sec > 0.0 { sec } else { 0.0 };
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -273,6 +286,12 @@ impl DecodeSlot {
             Decoder::Unprobed | Decoder::Failed(_) => unreachable!(),
         };
 
+        if self.skip_samples > 0 && !self.pending_l.is_empty() {
+            let drop = self.skip_samples.min(self.pending_l.len());
+            self.pending_l.drain(..drop);
+            self.pending_r.drain(..drop);
+            self.skip_samples -= drop;
+        }
         match step {
             Step::Produced => Ok(SlotOutcome::Produced),
             Step::NeedMoreInput => Ok(SlotOutcome::NeedMoreInput),
@@ -296,6 +315,7 @@ impl DecodeSlot {
         let mut ogg = OggOpusDecoder::new(Arc::clone(&self.buf));
         match ogg.detect() {
             DetectOutcome::Opus => {
+                self.skip_samples = (self.start_offset_sec * 48000.0) as usize;
                 self.channels = ogg.channels();
                 self.sample_rate = 48000;
                 self.decoder = Decoder::Opus(ogg);
@@ -335,7 +355,7 @@ impl DecodeSlot {
                 return Err(msg);
             }
         };
-        let format = probed.format;
+        let mut format = probed.format;
         let track = match format.default_track() {
             Some(t) => t,
             None => {
@@ -346,6 +366,21 @@ impl DecodeSlot {
         };
         let params = track.codec_params.clone();
         let track_id = track.id;
+        // Seek (start offset): the container header/moov was probed
+        // from byte 0, so the format reader can seek to the target
+        // time inside the complete file. (The old Go Range-offset
+        // feed handed the probe a headerless MP4 slice and died:
+        // "probe failed: end of stream", 2026-12-12.)
+        if self.start_offset_sec > 0.0 {
+            let sec = self.start_offset_sec;
+            let _ = format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(sec as u64, sec.fract()),
+                    track_id: Some(track_id),
+                },
+            );
+        }
         let delay = params.delay.unwrap_or(0);
         let padding = params.padding.unwrap_or(0) as usize;
         self.sample_rate = params.sample_rate.unwrap_or(0);
