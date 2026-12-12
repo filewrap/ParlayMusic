@@ -247,19 +247,17 @@ inline const char* kCbSetMain = "pl:set:main";
 inline const char* kStartPm =
     "<h1>Parlay</h1>\n"
     "\n"
-    "Hey {user} — music for your Telegram voice chats, from YouTube, "
-    "Spotify, SoundCloud, Apple Music, NetEase and more.\n"
+    "<b>Hey {user}.</b> Music for your voice chats — YouTube, "
+    "JioSaavn, Spotify, SoundCloud and more.\n"
     "\n"
-    "Queue, loop, shuffle and seek, with shared listening rooms, a "
-    "Mini App player and live AI voice in the call.";
+    "<b>Queue. Loop. Seek. Rooms. Mini App.</b> All in the call.";
 
 // Group start card (Yukki wins, §2).
 inline const char* kStartGroup =
     "<h2>Parlay</h2>\n"
     "\n"
-    "Music for this group's voice chat — queue, loop, shuffle and "
-    "seek, shared listening rooms, a Mini App player and live AI "
-    "voice in the call.\n"
+    "<b>Music for this group's voice chat.</b> Queue, loop, seek, "
+    "rooms and a Mini App player.\n"
     "\n"
     "<ul>"
     "<li><b>/play</b> &lt;song or link&gt; — play or queue a track</li>"
@@ -308,11 +306,11 @@ inline const char* kPrivateBotNotice =
 inline const char* kAbout =
     "<h2>About</h2>\n"
     "\n"
-    "Parlay is an open source bot developed to give users access to "
-    "unlimited free music downloads and streaming from within Telegram.\n"
+    "<b>Open-source music</b> — streaming and downloads inside "
+    "Telegram.\n"
     "\n"
-    "Official channel: @{channel}\n"
-    "Github: <a href=\"https://github.com/filewrap/ParlayMusic\">"
+    "<b>Channel:</b> @{channel}\n"
+    "<b>GitHub:</b> <a href=\"https://github.com/filewrap/ParlayMusic\">"
     "filewrap/ParlayMusic</a>\n"
     "For bug reports create an <a href=\"https://github.com/filewrap/"
     "ParlayMusic/issues\">issue</a>\n"
@@ -355,8 +353,8 @@ inline InlineKeyboard startGroupKeyboard(const std::string& updates_url,
 inline const char* kHelpMenu =
     "<h1>Help</h1>\n"
     "\n"
-    "Pick a section. Music commands run in a group voice chat; "
-    "rooms, Compass and settings work here in DM too.\n"
+    "<b>Pick a section.</b> Music runs in a group voice chat; "
+    "rooms and settings work in DM too.\n"
     "\n"
     "<i>Tip: <code>/help &lt;command&gt;</code> shows one command in "
     "detail.</i>";
@@ -1079,15 +1077,15 @@ inline std::string stateCardText(const std::string& state,
 }
 
 inline const char* kStoppedCard =
-    "<b>Playback stopped.</b>\nLeft the voice chat.\nRequested by: {user}";
+    "<b>Playback stopped.</b>\n<b>Left the voice chat.</b>\n"
+    "Requested by: <b>{user}</b>";
 
 // Queued card (Yukki wins, §4).
 inline std::string queuedText(int index, const CardTrack& t) {
-    return fmt("<b>Added to Queue:</b> #{index}\n"
+    return fmt("<b>Queued #{index}</b>\n"
                "\n"
-               "<b>▫ Track:</b> {track}\n"
-               "<b>▫ Duration:</b> {duration}\n"
-               "<b>▫ Requested by:</b> {by}",
+               "<b>{track} : {duration}</b>\n"
+               "<b>{by}</b>",
                {{"index", std::to_string(index)},
                 {"track", trackLink(t)},
                 {"duration", t.duration},
