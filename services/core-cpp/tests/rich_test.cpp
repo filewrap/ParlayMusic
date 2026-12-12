@@ -314,11 +314,17 @@ int main() {
                   !contains(j, "Why") && contains(j, "Alpha") &&
                   contains(j, "1. "),
               "compass: ML PICK badge + numbered picks, no Why table");
-        CHECK(card.keyboard.empty() && contains(j, "\"- 1\"") &&
-                  contains(j, "\"+ 1\"") &&
-                  !contains(j, "buttonStyleDanger") &&
-                  !contains(j, "buttonStyleSuccess"),
-              "compass: small nested -/+ feedback, no red/green rows");
+        CHECK(card.keyboard.size() == 1 &&
+                  card.keyboard[0].size() == 2 &&
+                  card.keyboard[0][0].text == "-" &&
+                  card.keyboard[0][1].text == "+" &&
+                  card.keyboard[0][0].callback_data ==
+                      "pl:compass:fb:tokminus" &&
+                  card.keyboard[0][1].callback_data ==
+                      "pl:compass:fb:tokplus" &&
+                  contains(kb, "buttonStyleDanger") &&
+                  contains(kb, "buttonStyleSuccess"),
+              "compass: plain -/+ markup feedback per pick");
         auto member = rich_ui::membershipCard("added", "Group", -1001,
                                               "kailashhh", 7, "classic");
         j = dump(member);

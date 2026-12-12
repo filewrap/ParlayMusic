@@ -163,27 +163,24 @@ int main() {
     {
         InlineKeyboard kb = playerKeyboard(-1001, false, true, 2, "tok123",
                                            true, 90, 200);
-        CHECK(kb.size() == 4, "playerKeyboard: 4 rows with progress");
-        CHECK(kb[0].size() == 1 &&
-                  kb[0][0].callback_data == "pl:player:progress:-1001",
-              "playerKeyboard: row 1 progress");
-        CHECK(kb[1].size() == 3 &&
-                  contains(kb[1][0].text, "Pause") &&
-                  kb[1][0].callback_data == "pl:player:pause:-1001" &&
-                  contains(kb[1][1].text, "Skip") &&
-                  kb[1][2].text == "Save" &&
-                  kb[1][2].callback_data == "pl:player:addlist:tok123",
+        CHECK(kb.size() == 3, "playerKeyboard: 3 rows, no progress bar");
+        CHECK(kb[0].size() == 3 &&
+                  contains(kb[0][0].text, "Pause") &&
+                  kb[0][0].callback_data == "pl:player:pause:-1001" &&
+                  contains(kb[0][1].text, "Skip") &&
+                  kb[0][2].text == "Save" &&
+                  kb[0][2].callback_data == "pl:player:addlist:tok123",
               "playerKeyboard: Pause/Skip/Save pills");
-        CHECK(kb[2].size() == 2 && kb[2][0].text == "Download" &&
-                  kb[2][0].callback_data == "pl:player:download:tok123" &&
-                  contains(kb[2][1].text, "Stop"),
+        CHECK(kb[1].size() == 2 && kb[1][0].text == "Download" &&
+                  kb[1][0].callback_data == "pl:player:download:tok123" &&
+                  contains(kb[1][1].text, "Stop"),
               "playerKeyboard: Download/Stop pills");
-        CHECK(kb[3].size() == 5 &&
-                  kb[3][0].callback_data == "pl:player:seekback15:-1001" &&
-                  kb[3][1].text == "\u21BB\uFE0E \u00D72" &&
-                  kb[3][2].callback_data == "pl:player:seek15:-1001" &&
-                  contains(kb[3][3].text, "Auto: On") &&
-                  kb[3][4].text == "\u2715\uFE0E",
+        CHECK(kb[2].size() == 5 &&
+                  kb[2][0].callback_data == "pl:player:seekback15:-1001" &&
+                  kb[2][1].text == "\u21BB\uFE0E \u00D72" &&
+                  kb[2][2].callback_data == "pl:player:seek15:-1001" &&
+                  contains(kb[2][3].text, "Auto: On") &&
+                  kb[2][4].text == "\u2715\uFE0E",
               "playerKeyboard: quiet seek/replay/autoplay/close row");
         bool has_thumb = false;
         for (const auto& row : kb)
@@ -264,23 +261,32 @@ int main() {
         s.auto_delete = false;
         s.auto_delete_min = 5;
         s.silent = false;
-        InlineKeyboard kb = settingsKeyboard(s);
-        CHECK(kb.size() == 14,
-              "settingsKeyboard: 12 rows + timer row + index row = 14");
-        CHECK(kb[0][1].callback_data == "pl:set:adminmode",
-              "settingsKeyboard: admin mode toggle");
-        CHECK(kb[0][1].text == "Auth Users",
-              "settingsKeyboard: admin mode 0 shows Auth Users");
-        CHECK(kb[10].size() == 6, "settingsKeyboard: timer row has 2-7");
-        CHECK(kb[10][3].text == "5 (current)",
-              "settingsKeyboard: current timer value is marked");
-        CHECK(kb[12].size() == 3 &&
-                  kb[12][0].callback_data == "pl:set:page" &&
-                  kb[12][1].callback_data == "pl:set:musicdl" &&
-                  kb[12][2].callback_data == "pl:set:quality",
-              "settingsKeyboard: index row links page/musicdl/quality screens");
-        CHECK(kb[13][0].callback_data == "pl:close",
-              "settingsKeyboard: last row closes");
+        // Paginated: 5 settings + nav row per page, 3 pages.
+        InlineKeyboard kb = settingsKeyboard(s, 0);
+        CHECK(kb.size() == 6 && settingsPageCount() == 3,
+              "settingsKeyboard: page 1 has 5 settings + nav");
+        CHECK(kb[0][1].callback_data == "pl:set:adminmode:pg0" &&
+                  kb[0][1].text == "Auth Users",
+              "settingsKeyboard: admin mode value carries its page");
+        CHECK(kb[5].size() == 3 &&
+                  kb[5][1].callback_data == "pl:set:pg:1" &&
+                  kb[5][2].callback_data == "pl:close",
+              "settingsKeyboard: page 1 nav is indicator/Next/Close");
+        InlineKeyboard kb2 = settingsKeyboard(s, 1);
+        CHECK(kb2.size() == 6 && kb2[5].size() == 4 &&
+                  kb2[5][0].callback_data == "pl:set:pg:0" &&
+                  kb2[5][2].callback_data == "pl:set:pg:2",
+              "settingsKeyboard: page 2 nav is Back/indicator/Next/Close");
+        CHECK(kb2[4][1].callback_data == "pl:set:timer:6:pg1",
+              "settingsKeyboard: delete-after value cycles 5 to 6");
+        InlineKeyboard kb3 = settingsKeyboard(s, 2);
+        CHECK(kb3.size() == 5 &&
+                  kb3[3][1].callback_data == "pl:set:quality:pg2" &&
+                  kb3[4].size() == 3,
+              "settingsKeyboard: page 3 has 4 settings incl. quality");
+        CHECK(contains(settingsPageText("G", -1, s, 0), "Admin Mode") &&
+                  contains(settingsPageText("G", -1, s, 0), "Page:</b> 1/3"),
+              "settingsPageText: explanations + page line");
     }
 
     // --- help menu --------------------------------------------------------
@@ -478,13 +484,13 @@ int main() {
     {
         InlineKeyboard idx = settingsIndexKeyboard();
         CHECK(idx.size() == 1 && idx[0].size() == 3 &&
-                  idx[0][0].callback_data == "pl:set:page" &&
-                  idx[0][1].callback_data == "pl:set:musicdl" &&
-                  idx[0][2].callback_data == "pl:set:quality",
+                  idx[0][0].callback_data == "pl:set:page:pg2" &&
+                  idx[0][1].callback_data == "pl:set:musicdl:pg2" &&
+                  idx[0][2].callback_data == "pl:set:quality:pg2",
               "settingsIndexKeyboard: page + musicdl + quality buttons");
         InlineKeyboard tog = settingsToggleKeyboard("page", true);
         CHECK(tog[0][0].callback_data == "pl:set:page:0" &&
-                  tog[0][1].callback_data == "pl:set:main",
+                  tog[0][1].callback_data == "pl:set:pg:2",
               "settingsToggleKeyboard: enabled page offers :0 + back");
     }
 
@@ -511,7 +517,7 @@ int main() {
                   contains(card, "7 (voice profile)") &&
                   contains(card, "VBR:</b> off (default)") &&
                   contains(card, "FEC:</b> on (chat setting)") &&
-                  contains(card, "apply immediately"),
+                  contains(card, "Changes apply live"),
               "qualityCardText: effective values + source per field + "
               "live-apply note");
         CHECK(!contains(card, "library currently holds"),
@@ -525,33 +531,35 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        // One button per row: bitrate 5 + frame 4 + complexity 3
-        // + DSP/VBR/FEC/DTX toggles + reset + back = 18 rows.
-        CHECK(kb.size() == 18 && kb[0].size() == 1 && kb[5].size() == 1,
-              "settingsQualityKeyboard: one button per row");
-        CHECK(kb[3][0].callback_data == "pl:set:quality:br:256" &&
-                  contains(kb[3][0].text, "256k"),
-              "settingsQualityKeyboard: bitrate buttons, current marked");
-        CHECK(kb[7][0].callback_data == "pl:set:quality:fr:40" &&
-                  contains(kb[7][0].text, "40ms"),
-              "settingsQualityKeyboard: frame buttons, current marked");
-        CHECK(kb[12][0].callback_data == "pl:set:quality:dsp:0" &&
-                  contains(kb[12][0].text, "DSP: On"),
+        // Label + cycle-value rows: bitrate/frame/complexity +
+        // DSP/VBR/FEC/DTX toggles + reset/back/close = 8 rows.
+        CHECK(kb.size() == 8 && kb[0].size() == 2 && kb[7].size() == 3,
+              "settingsQualityKeyboard: label+value rows, no value rows");
+        CHECK(kb[0][0].text == "Bitrate" &&
+                  contains(kb[0][1].text, "256k") &&
+                  kb[0][1].callback_data == "pl:set:quality:br:320:pg2",
+              "settingsQualityKeyboard: bitrate value cycles 256 to 320");
+        CHECK(contains(kb[1][1].text, "40ms") &&
+                  kb[1][1].callback_data == "pl:set:quality:fr:60:pg2",
+              "settingsQualityKeyboard: frame value cycles 40 to 60");
+        CHECK(kb[3][1].callback_data == "pl:set:quality:dsp:0:pg2" &&
+                  contains(kb[3][1].text, "On"),
               "settingsQualityKeyboard: dsp toggle offers off while on");
-        CHECK(kb[13][0].callback_data.rfind("pl:set:quality:vbr:", 0) == 0 &&
-                  kb[14][0].callback_data.rfind("pl:set:quality:fec:", 0) == 0 &&
-                  kb[15][0].callback_data.rfind("pl:set:quality:dtx:", 0) == 0,
-              "settingsQualityKeyboard: vbr/fec/dtx buttons exist");
-        CHECK(kb[16][0].callback_data == "pl:set:quality:reset" &&
-                  kb[17][0].callback_data == "pl:set:main",
-              "settingsQualityKeyboard: reset + back to settings");
+        CHECK(kb[4][1].callback_data.rfind("pl:set:quality:vbr:", 0) == 0 &&
+                  kb[5][1].callback_data.rfind("pl:set:quality:fec:", 0) == 0 &&
+                  kb[6][1].callback_data.rfind("pl:set:quality:dtx:", 0) == 0,
+              "settingsQualityKeyboard: vbr/fec/dtx toggles exist");
+        CHECK(kb[7][0].callback_data == "pl:set:quality:reset:pg2" &&
+                  kb[7][1].callback_data == "pl:set:pg:2" &&
+                  kb[7][2].callback_data == "pl:close",
+              "settingsQualityKeyboard: reset + back to page + close");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",
               "quality callbacks: builder shapes within 64 bytes");
         {
             InlineKeyboard back = qualityBackKeyboard();
-            CHECK(back.size() == 1 &&
-                      back[0][0].callback_data == "pl:set:main",
+            CHECK(back.size() == 1 && back[0].size() == 2 &&
+                      back[0][0].callback_data == "pl:set:pg:2",
                   "qualityBackKeyboard: load-failure screen offers Back");
         }
     }

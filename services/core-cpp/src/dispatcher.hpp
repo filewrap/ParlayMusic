@@ -834,7 +834,8 @@ private:
     // screen with a Back button); it answers nothing — the caller
     // answers the callback query exactly once first.
     bool fetchQuality(int64_t chat_id, ui_texts::QualityInfo& out);
-    void renderQualityScreen(const TgCallbackQuery& cq);
+    void renderQualityScreen(const TgCallbackQuery& cq,
+                             int from_page = 2);
     // Apply a quality change to the running call immediately
     // (backend rejoins + resumes same position). No-op when no
     // call is live. Returns false only on a live-apply failure.

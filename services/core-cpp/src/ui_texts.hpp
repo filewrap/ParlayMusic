@@ -1151,11 +1151,12 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
     using B = InlineButton;
     InlineKeyboard kb;
     (void)thumbnails_on;  // no Thumbnails button (2026-12-12)
-    if (include_progress) {
-        kb.push_back({B::callback(
-            progressLabel(pos_sec, dur_sec),
-            cbPlayer("progress", chat_id))});
-    }
+    // No progress bar row anywhere (user order 2026-12-12,
+    // repeated): the big 0:20 —●—— 4:09 button is gone from
+    // every path, rich and classic alike.
+    (void)include_progress;
+    (void)pos_sec;
+    (void)dur_sec;
     std::vector<B> row1;
     row1.push_back(B::callback(
         paused ? "\u25B8 Play" : "\u275A\u275A Pause",
@@ -1811,65 +1812,149 @@ inline const char* kSettingsText =
     "\n"
     "Configure the bot's behavior in this group using the buttons below.";
 
-// Settings panel keyboard (Tina wins, 9 rows + TgMusicBot rows 10–12,
-// §9). Label buttons -> pl:set:info:<key> (explainer alert), value
-// buttons -> pl:set:<key> (toggle/cycle + re-edit in place).
-// Forward: the settings index (Pagination + Music Download sub-screens,
-// §9) is defined below; the panel appends its row.
-inline InlineKeyboard settingsIndexKeyboard();
-
-inline InlineKeyboard settingsKeyboard(const ChatSettings& s) {
-    using B = InlineButton;
+// Settings panel, paginated (user order 2026-12-12): 5 settings
+// per page, each explained in the card text, Back/Next/Close
+// navigation. The page rides in every callback (":pg<n>") so a
+// toggle re-renders the same page and Back from a sub-screen
+// returns exactly where the user left. Classic inline buttons.
+struct SettingsEntry {
+    std::string label;
+    std::string value;
+    std::string callback;  // value button
+    std::string info_key;  // label button -> pl:set:info:<key>
+    std::string explain;
+    bool on = false;       // value renders green
+};
+inline constexpr int kSettingsPerPage = 5;
+inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
     auto on_off = [](bool v) { return v ? "Enabled" : "Disabled"; };
     std::string admin_mode = s.admin_mode == 1
                                  ? "Admins"
                                  : s.admin_mode == 2 ? "Everyone"
                                                      : "Auth Users";
-    std::string play_mode =
-        s.play_mode == "admins" ? "Admins" : "Everyone";
     std::string delay = s.clean_delay_min == 0
                             ? "15m"
                             : std::to_string(s.clean_delay_min) + "m";
-    std::string timer_label = "Delete after: " +
-                              std::to_string(s.auto_delete_min) +
-                              " minutes";
-    InlineKeyboard kb = {
-        {B::callback("Admin Mode", cbSetInfo("adminmode")),
-         B::callback(admin_mode, cbSet("adminmode"))},
-        {B::callback("Play Mode", cbSetInfo("playmode")),
-         B::callback(play_mode, cbSet("playmode"))},
-        {B::callback("Cmd Delete", cbSetInfo("cmddelete")),
-         B::callback(on_off(s.cmd_delete), cbSet("cmddelete"))},
-        {B::callback("Clean Mode", cbSetInfo("cleanmode")),
-         B::callback(on_off(s.clean_delay_min > 0), cbSet("cleanmode"))},
-        {B::callback("Clean Delay", cbSetInfo("cleanduration")),
-         B::callback(delay, cbSet("cleanduration"))},
-        {B::callback("Thumbnails", cbSetInfo("nothumb")),
-         B::callback(on_off(s.thumbnails), cbSet("nothumb"))},
-        {B::callback("Autoplay", cbSetInfo("autoplay")),
-         B::callback(on_off(s.autoplay), cbSet("autoplay"))},
-        {B::callback("Language", cbSetInfo("lang")),
-         B::callback(s.language, kCbLangSelect)},
-        {B::callback(std::string("Auto-delete: ") + on_off(s.auto_delete),
-                     cbSet("autodelete"))},
-        {B::callback(timer_label, cbSetInfo("timer"))},
-        {B::callback(std::string("Silent mode: ") + on_off(s.silent), cbSet("silent"))},
-        {B::callback("Close", kCbClose)},
+    int next_timer = s.auto_delete_min >= 7 ? 2 : s.auto_delete_min + 1;
+    std::vector<SettingsEntry> e = {
+        {"Admin Mode", admin_mode, cbSet("adminmode"), "adminmode",
+         "Who can manage playback: admins only, admins + authorized "
+         "users, or everyone. Tap the value to cycle.", false},
+        {"Play Mode", s.play_mode == "admins" ? "Admins" : "Everyone",
+         cbSet("playmode"), "playmode",
+         "Who can use /play: admins only, or everyone in the group.",
+         s.play_mode != "admins"},
+        {"Cmd Delete", on_off(s.cmd_delete), cbSet("cmddelete"),
+         "cmddelete",
+         "Deletes command messages after they run, keeping the chat "
+         "clean.", s.cmd_delete},
+        {"Clean Mode", on_off(s.clean_delay_min > 0), cbSet("cleanmode"),
+         "cleanmode",
+         "Auto-deletes the bot's own messages after the clean delay.",
+         s.clean_delay_min > 0},
+        {"Clean Delay", delay, cbSet("cleanduration"), "cleanduration",
+         "How long bot messages stay before Clean Mode deletes them. "
+         "Tap to cycle 15, 30, 60, 5 minutes.", false},
+        {"Thumbnails", on_off(s.thumbnails), cbSet("nothumb"), "nothumb",
+         "Album art on now-playing and queue cards.", s.thumbnails},
+        {"Autoplay", on_off(s.autoplay), cbSet("autoplay"), "autoplay",
+         "When the queue ends, similar songs keep playing on their "
+         "own.", s.autoplay},
+        {"Language", s.language, "pl:lang:select:settings", "lang",
+         "Language of the bot's replies. English only today.", false},
+        {"Auto-delete", on_off(s.auto_delete), cbSet("autodelete"),
+         "autodelete",
+         "Removes the bot's playback messages after the delete-after "
+         "timer.", s.auto_delete},
+        {"Delete after", std::to_string(s.auto_delete_min) + " min",
+         cbSetTimer(next_timer), "timer",
+         "Minutes playback messages stay before auto-delete removes "
+         "them. Tap to cycle 2 to 7.", false},
+        {"Silent mode", on_off(s.silent), cbSet("silent"), "silent",
+         "Hides the final success message of playback commands; "
+         "progress and errors stay visible.", s.silent},
+        {"Pagination", on_off(s.paginate_purge_old),
+         cbSet(std::string("page:") + (s.paginate_purge_old ? "0" : "1")),
+         "page",
+         "Old messages are deleted while paging lists, to ease chat "
+         "scrolling.", s.paginate_purge_old},
+        {"Music Download", on_off(s.chat_music_download),
+         cbSet(std::string("musicdl:") +
+               (s.chat_music_download ? "0" : "1")),
+         "musicdl",
+         "Download music files directly from chat, up to 200 MB.",
+         s.chat_music_download},
+        {"Audio Quality", "Open", cbSet("quality"), "quality",
+         "Bitrate, frame size, DSP and encoder settings. Opens the "
+         "quality screen.", false},
     };
-    // Timer buttons 2–7 min (TgMusicBot §5.7): current value marked.
-    std::vector<B> timers;
-    for (int n = 2; n <= 7; ++n) {
-        timers.push_back(B::callback(
-            (n == s.auto_delete_min ? std::to_string(n) + " (current)"
-                                  : std::to_string(n)),
-            cbSetTimer(n)));
+    for (size_t i = 0; i < e.size(); ++i)
+        if (e[i].callback.rfind("pl:lang:", 0) != 0)
+            e[i].callback += ":pg" +
+                             std::to_string(i / kSettingsPerPage);
+    return e;
+}
+inline int settingsPageCount() {
+    return (14 + kSettingsPerPage - 1) / kSettingsPerPage;
+}
+inline int clampSettingsPage(int page) {
+    if (page < 0) return 0;
+    if (page >= settingsPageCount()) return settingsPageCount() - 1;
+    return page;
+}
+inline InlineKeyboard settingsKeyboard(const ChatSettings& s,
+                                       int page = 0) {
+    using B = InlineButton;
+    page = clampSettingsPage(page);
+    auto entries = settingsEntries(s);
+    InlineKeyboard kb;
+    size_t begin = static_cast<size_t>(page * kSettingsPerPage);
+    size_t end = std::min(begin + kSettingsPerPage, entries.size());
+    for (size_t i = begin; i < end; ++i) {
+        const auto& e = entries[i];
+        kb.push_back(
+            {B::callback(e.label, cbSetInfo(e.info_key)),
+             B::callback(e.value, e.callback,
+                         e.on ? ButtonStyle::Success
+                              : e.info_key == "quality"
+                                    ? ButtonStyle::Primary
+                                    : ButtonStyle::Default)});
     }
-    kb.insert(kb.begin() + 10, std::move(timers));
-    // Pagination + chat-music-download sub-screens (IPC-6 keys, §9):
-    // their buttons live in the settings index row, kept just above Close.
-    auto index_row = settingsIndexKeyboard();
-    kb.insert(kb.end() - 1, index_row.begin(), index_row.end());
+    std::vector<B> nav;
+    if (page > 0)
+        nav.push_back(B::callback(
+            "Back", "pl:set:pg:" + std::to_string(page - 1),
+            ButtonStyle::Primary));
+    nav.push_back(B::callback(std::to_string(page + 1) + "/" +
+                                  std::to_string(settingsPageCount()),
+                              "pl:noop", ButtonStyle::Primary));
+    if (page + 1 < settingsPageCount())
+        nav.push_back(B::callback(
+            "Next", "pl:set:pg:" + std::to_string(page + 1),
+            ButtonStyle::Primary));
+    nav.push_back(
+        B::callback("Close", kCbClose, ButtonStyle::Danger));
+    kb.push_back(std::move(nav));
     return kb;
+}
+// Classic-text twin of one settings page: group, page, and the
+// five explanations (rich card renders the same lines).
+inline std::string settingsPageText(const std::string& title,
+                                    int64_t chat_id,
+                                    const ChatSettings& s, int page) {
+    page = clampSettingsPage(page);
+    auto entries = settingsEntries(s);
+    std::string out = "<h2>Chat Settings</h2>\n\n<b>Group:</b> " +
+                      htmlEscape(title) + "\n<b>Page:</b> " +
+                      std::to_string(page + 1) + "/" +
+                      std::to_string(settingsPageCount()) + "\n\n";
+    size_t begin = static_cast<size_t>(page * kSettingsPerPage);
+    size_t end = std::min(begin + kSettingsPerPage, entries.size());
+    for (size_t i = begin; i < end; ++i)
+        out += "<b>" + entries[i].label + ":</b> " + entries[i].explain +
+               "\n";
+    (void)chat_id;
+    return out;
 }
 
 // Setting explainers (pl:set:info:<key> alerts, §9).
@@ -1909,6 +1994,28 @@ inline std::string settingInfoText(const std::string& key) {
     if (key == "page")
         return "Pagination: previous messages are deleted during pagination "
                "to ease chat scrolling.";
+    if (key == "quality")
+        return "Audio Quality: bitrate, frame size, DSP and encoder "
+               "settings for this chat.";
+    if (key == "qbitrate")
+        return "Bitrate: audio data per second. Higher is clearer; "
+               "tap the value to cycle.";
+    if (key == "qframe")
+        return "Frame size: length of each audio chunk in ms. 20ms "
+               "is balanced; tap the value to cycle.";
+    if (key == "qcomplexity")
+        return "Complexity: how hard the encoder works. 10 is best "
+               "quality; tap the value to cycle.";
+    if (key == "qdsp")
+        return "DSP: audio processing on/off. Off ignores the other "
+               "quality settings.";
+    if (key == "qvbr")
+        return "VBR: variable bitrate, better quality per data.";
+    if (key == "qfec")
+        return "FEC: repair data that fixes lost packets on weak "
+               "networks.";
+    if (key == "qdtx")
+        return "DTX: sends less data during silence.";
     if (key == "musicdl")
         return "Download music via chat: download music files directly from "
                "chat (max 200 MB).";
@@ -1957,7 +2064,7 @@ inline InlineKeyboard langPickerKeyboard(const std::string& origin) {
     using B = InlineButton;
     std::string back = kCbStart;
     if (origin == "help") back = kCbHelpMain;
-    if (origin == "settings") back = kCbSetMain;
+    if (origin == "settings") back = "pl:set:pg:1";
     return {
         {B::callback("English", std::string(kCbLangEn) + ":" + origin)},
         {B::callback("Back", back)},
@@ -2048,9 +2155,9 @@ inline const char* kDlSettingsTemplatePrompt =
 
 inline InlineKeyboard settingsIndexKeyboard() {
     using B = InlineButton;
-    return {{B::callback("Pagination", cbSet("page")),
-             B::callback("Music Download", cbSet("musicdl")),
-             B::callback("Quality", cbSet("quality"))}};
+    return {{B::callback("Pagination", cbSet("page:pg2")),
+             B::callback("Music Download", cbSet("musicdl:pg2")),
+             B::callback("Quality", cbSet("quality:pg2"))}};
 }
 inline const char* kSettingsPageScreen =
     "<h2>Auto delete old messages</h2>\n"
@@ -2071,7 +2178,8 @@ inline InlineKeyboard settingsToggleKeyboard(const std::string& key,
                          cbSet(key + ":" + (enabled ? "0" : "1")),
                          enabled ? ButtonStyle::Success
                                  : ButtonStyle::Default),
-             B::callback("Back", kCbSetMain)}};
+             B::callback("Back", "pl:set:pg:2", ButtonStyle::Primary),
+             B::callback("Close", kCbClose, ButtonStyle::Danger)}};
 }
 
 // --- Opus quality (quality.get surface, 2026-11-05) -----------------------
@@ -2130,12 +2238,15 @@ inline std::string qualityCardText(const QualityInfo& q) {
         return std::to_string(bps) + " bps";
     };
     std::string out = "<h2>Audio Quality</h2>\n\n";
-    // DSP state first: it decides whether any of the values
-    // below are Parlay settings at all. "Off" means stock
-    // encoder behavior — no custom Opus config is applied and
-    // the bitrate / frame / profile settings are ignored until
-    // it is turned back on (applies on next join, like every
-    // other quality setting).
+    // Explanation bullets above the values (user order
+    // 2026-12-12): short, one line each, always visible.
+    out += "• <b>DSP</b> — audio processing on/off; off ignores the rest.\n"
+           "• <b>Bitrate</b> — data per second; higher is clearer.\n"
+           "• <b>Frame size</b> — chunk length in ms; 20ms is balanced.\n"
+           "• <b>Complexity</b> — encoder effort; 10 is best quality.\n"
+           "• <b>VBR</b> — variable rate, better quality per data.\n"
+           "• <b>FEC</b> — repair data for weak networks.\n"
+           "• <b>DTX</b> — sends less during silence.\n\n";
     if (q.dsp_enabled) {
         out += "<b>DSP:</b> on\n";
     } else {
@@ -2155,9 +2266,6 @@ inline std::string qualityCardText(const QualityInfo& q) {
            src("fec") + ")\n";
     out += "<b>DTX:</b> " + std::string(on_off(q.effective.dtx)) + " (" +
            src("dtx") + ")\n";
-    // Library readback: the values the next encoder will actually use.
-    // In steady state they equal the effective values; when they differ
-    // (a change landed after the last join) say so, honestly.
     bool lib_differs =
         q.library.bitrate_bps != q.effective.bitrate_bps ||
         q.library.frame_ms != q.effective.frame_ms ||
@@ -2174,16 +2282,7 @@ inline std::string qualityCardText(const QualityInfo& q) {
     if (q.active_call) {
         out += "\n<i>A call is live in this chat right now.</i>\n";
     }
-    out +=
-        "\n<details><summary>What do these settings do?</summary>"
-        "<p>\u2022 <b>DSP</b> \u2014 audio processing on/off; off ignores the rest.</p>"
-        "<p>\u2022 <b>Bitrate</b> \u2014 data per second; higher is clearer.</p>"
-        "<p>\u2022 <b>Frame size</b> \u2014 chunk length in ms; 20ms is balanced.</p>"
-        "<p>\u2022 <b>Complexity</b> \u2014 encoder effort; 10 is best quality.</p>"
-        "<p>\u2022 <b>VBR</b> \u2014 variable rate, better quality per data.</p>"
-        "<p>\u2022 <b>FEC</b> \u2014 repair data for weak networks.</p>"
-        "<p>\u2022 <b>DTX</b> \u2014 sends less during silence.</p>"
-        "</details>";
+    out += "\n<i>Tap a value to cycle it. Changes apply live.</i>";
     return out;
 }
 
@@ -2204,58 +2303,79 @@ inline std::string cbSetQualityDsp(bool enabled) {
     return std::string("pl:set:quality:dsp:") + (enabled ? "1" : "0");
 }
 
-// Quality menu keyboard (routing rows A97–A99, A102–A103):
-// voice-profile preset picks, bitrate and frame-size pickers
-// with the current value marked, the DSP on/off toggle, a
-// reset that clears the per-chat overrides, and Back to the
-// settings panel. Shared by the /quality menu and the
-// /settings quality sub-screen, so a tap re-renders the same
-// screen from either entry point.
-inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
+// Quality keyboard (user order 2026-12-12): one row per
+// setting — label button (explainer) + value button. Tapping
+// the value cycles to the next value (bitrate 128→160→192→
+// 256→320, frame 10→20→40→60ms, complexity 5→8→10); DSP/VBR/
+// FEC/DTX toggle, ON green. No row per value. Back returns to
+// the settings page the user came from (":pg<n>"), Close red.
+inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q,
+                                              int from_page = 2) {
     using B = InlineButton;
-    // Selected: tick LEFT + green. One button per row, easy to
-    // tap; every setting changeable here (user order 2026-12-12).
-    // ONE bitrate selection — no duplicate preset row.
-    auto pick = [](const std::string& label, bool selected,
-                   const std::string& data) {
-        return B::callback(selected ? "\u2713 " + label : label, data,
-                           selected ? ButtonStyle::Success
-                                    : ButtonStyle::Default);
+    std::string pg = ":pg" + std::to_string(clampSettingsPage(from_page));
+    auto next_of = [](int cur, std::initializer_list<int> vals) {
+        bool seen = false;
+        for (int v : vals) {
+            if (seen) return v;
+            if (v == cur) seen = true;
+        }
+        return *vals.begin();
     };
-    auto toggle = [&](const std::string& name, bool on,
-                      const std::string& key) {
-        return B::callback(
-            (on ? "\u2713 " : "") + name + ": " + (on ? "On" : "Off"),
-            "pl:set:quality:" + key + ":" + (on ? "0" : "1"),
-            on ? ButtonStyle::Success : ButtonStyle::Default);
+    int br = q.effective.bitrate_bps / 1000;
+    int next_br = next_of(br, {128, 160, 192, 256, 320});
+    int next_fr = next_of(q.effective.frame_ms, {10, 20, 40, 60});
+    int next_cx = next_of(q.effective.complexity, {5, 8, 10});
+    auto cycle = [&](const std::string& label, const std::string& info,
+                     const std::string& value,
+                     const std::string& data) {
+        return std::vector<B>{
+            B::callback(label, cbSetInfo(info)),
+            B::callback(value + " \u25B8", data, ButtonStyle::Primary)};
+    };
+    auto toggle = [&](const std::string& name, const std::string& info,
+                      bool on, const std::string& key) {
+        return std::vector<B>{
+            B::callback(name, cbSetInfo(info)),
+            B::callback(on ? "\u2713 On" : "Off",
+                        "pl:set:quality:" + key + ":" +
+                            (on ? "0" : "1") + pg,
+                        on ? ButtonStyle::Success
+                           : ButtonStyle::Default)};
     };
     InlineKeyboard kb;
-    for (int kbps : {128, 160, 192, 256, 320})
-        kb.push_back({pick("Bitrate " + std::to_string(kbps) + "k",
-                           q.effective.bitrate_bps == kbps * 1000,
-                           cbSetQualityBr(kbps))});
-    for (int ms : {10, 20, 40, 60})
-        kb.push_back({pick("Frame size " + std::to_string(ms) + "ms",
-                           q.effective.frame_ms == ms,
-                           cbSetQualityFr(ms))});
-    for (int cx : {5, 8, 10})
-        kb.push_back({pick("Complexity " + std::to_string(cx),
-                           q.effective.complexity == cx,
-                           "pl:set:quality:cx:" + std::to_string(cx))});
-    kb.push_back({toggle("DSP", q.dsp_enabled, "dsp")});
-    kb.push_back({toggle("VBR", q.effective.vbr, "vbr")});
-    kb.push_back({toggle("FEC", q.effective.fec, "fec")});
-    kb.push_back({toggle("DTX", q.effective.dtx, "dtx")});
-    kb.push_back({B::callback("Reset", cbSet("quality:reset"))});
-    kb.push_back({B::callback("Back", kCbSetMain)});
+    kb.push_back(cycle("Bitrate", "qbitrate",
+                       std::to_string(br) + "k",
+                       cbSetQualityBr(next_br) + pg));
+    kb.push_back(cycle("Frame size", "qframe",
+                       std::to_string(q.effective.frame_ms) + "ms",
+                       cbSetQualityFr(next_fr) + pg));
+    kb.push_back(cycle("Complexity", "qcomplexity",
+                       std::to_string(q.effective.complexity),
+                       "pl:set:quality:cx:" + std::to_string(next_cx) +
+                           pg));
+    kb.push_back(toggle("DSP", "qdsp", q.dsp_enabled, "dsp"));
+    kb.push_back(toggle("VBR", "qvbr", q.effective.vbr, "vbr"));
+    kb.push_back(toggle("FEC", "qfec", q.effective.fec, "fec"));
+    kb.push_back(toggle("DTX", "qdtx", q.effective.dtx, "dtx"));
+    kb.push_back(
+        {B::callback("Reset", cbSet("quality:reset") + pg),
+         B::callback("Back",
+                     "pl:set:pg:" +
+                         std::to_string(clampSettingsPage(from_page)),
+                     ButtonStyle::Primary),
+         B::callback("Close", kCbClose, ButtonStyle::Danger)});
     return kb;
 }
 
 // Back-only keyboard for the quality-load failure screen: the user
 // always has a way back to the settings panel (no dead ends, §7.5).
-inline InlineKeyboard qualityBackKeyboard() {
+inline InlineKeyboard qualityBackKeyboard(int from_page = 2) {
     using B = InlineButton;
-    return {{B::callback("Back", kCbSetMain)}};
+    return {{B::callback("Back",
+                         "pl:set:pg:" +
+                             std::to_string(clampSettingsPage(from_page)),
+                         ButtonStyle::Primary),
+             B::callback("Close", kCbClose, ButtonStyle::Danger)}};
 }
 
 inline const char* kQualityLoadFailed =

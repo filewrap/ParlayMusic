@@ -23,6 +23,7 @@
 // and their JSON are pinned now so those steps are born rich.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -352,6 +353,45 @@ inline RichCard settingsCard(
     return card;
 }
 
+// --- Settings page ---------------------------------------------------------
+// Paginated settings (user order 2026-12-12): heading, group +
+// page line, then the page's five settings each as bold label +
+// short explanation. Controls are classic inline buttons.
+inline RichCard settingsPageCard(const std::string& title,
+                                const ui_texts::ChatSettings& s,
+                                int page, InlineKeyboard kb,
+                                const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = kb;
+    page = ui_texts::clampSettingsPage(page);
+    bool built = card.message.heading(2, rich::rtPlain("Chat Settings"),
+                                      &card.error);
+    if (built)
+        built = card.message.paragraph(
+            rich::rtTexts(
+                {rich::rtBold(rich::rtPlain("Group: ")),
+                 rich::rtPlain(title),
+                 rich::rtPlain("  \u00B7  Page " +
+                               std::to_string(page + 1) + "/" +
+                               std::to_string(
+                                   ui_texts::settingsPageCount()))}),
+            &card.error);
+    auto entries = ui_texts::settingsEntries(s);
+    size_t begin =
+        static_cast<size_t>(page * ui_texts::kSettingsPerPage);
+    size_t end = std::min(begin + ui_texts::kSettingsPerPage,
+                          entries.size());
+    for (size_t i = begin; built && i < end; ++i)
+        built = card.message.paragraph(
+            rich::rtTexts(
+                {rich::rtBold(rich::rtPlain(entries[i].label + ": ")),
+                 rich::rtPlain(entries[i].explain)}),
+            &card.error);
+    card.ok = built;
+    return card;
+}
+
 // --- Audio Quality -----------------------------------------------------------
 // Heading + ON badges as nested inline buttons (inputPageBlock
 // ButtonRow chips — the only badge construct TDLib rich schema
@@ -391,6 +431,21 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
     if (built && !offs.empty())
         built = card.message.paragraph(rich::rtBold(rich::rtPlain(offs)),
                                        &card.error);
+    // Explanation bullets above the values, always visible
+    // (user order 2026-12-12), one short line each.
+    static const char* kQualityBullets[] = {
+        "\u2022 DSP \u2014 audio processing on/off; off ignores the rest.",
+        "\u2022 Bitrate \u2014 data per second; higher is clearer.",
+        "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.",
+        "\u2022 Complexity \u2014 encoder effort; 10 is best quality.",
+        "\u2022 VBR \u2014 variable rate, better quality per data.",
+        "\u2022 FEC \u2014 repair data for weak networks.",
+        "\u2022 DTX \u2014 sends less during silence.",
+    };
+    for (const char* line : kQualityBullets) {
+        if (!built) break;
+        built = card.message.paragraph(rich::rtPlain(line), &card.error);
+    }
     if (built) {
         std::vector<std::vector<RichMessage::TableCell>> rows;
         rows.push_back({detail::cell("Bitrate", true),
@@ -413,15 +468,10 @@ inline RichCard qualityCard(const ui_texts::QualityInfo& q,
         built = detail::addTable(card, "", std::move(rows), false);
     }
     if (built)
-        built = detail::addDetails(
-            card, "What do these settings do?",
-            {"\u2022 DSP \u2014 audio processing on/off; off ignores the rest.",
-             "\u2022 Bitrate \u2014 data per second; higher is clearer.",
-             "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.",
-             "\u2022 Complexity \u2014 encoder effort; 10 is best quality.",
-             "\u2022 VBR \u2014 variable rate, better quality per data.",
-             "\u2022 FEC \u2014 repair data for weak networks.",
-             "\u2022 DTX \u2014 sends less during silence."});
+        built = card.message.paragraph(
+            rich::rtPlain("Tap a value to cycle it. Changes apply "
+                          "live."),
+            &card.error);
     card.ok = built;
     return card;
 }
@@ -731,6 +781,10 @@ inline RichCard compassCard(const std::string& title,
     card.keyboard = {};
     bool built = card.message.heading(2, rich::rtPlain(title),
                                       &card.error);
+    // Feedback buttons: plain - / + on classic inline markup,
+    // one row per pick in list order. Nested rich-button
+    // callbacks were not delivering (user report 2026-12-12);
+    // markup callbacks are the proven path.
     if (built)
         built = card.message.buttonRow(
             {rich::RichButton::callback(rich::kBadgeMlPick, "pl:noop",
@@ -758,17 +812,14 @@ inline RichCard compassCard(const std::string& title,
         built = card.message.paragraph(rich::rtTexts(parts),
                                        &card.error);
         if (!built) break;
-        std::vector<rich::RichButton> fb;
+        std::vector<InlineButton> fb;
         if (!item.minus_callback.empty())
-            fb.push_back(rich::RichButton::callback(
-                "- " + std::to_string(n), item.minus_callback,
-                ButtonStyle::Default));
+            fb.push_back(InlineButton::callback(
+                "-", item.minus_callback, ButtonStyle::Danger));
         if (!item.plus_callback.empty())
-            fb.push_back(rich::RichButton::callback(
-                "+ " + std::to_string(n), item.plus_callback,
-                ButtonStyle::Default));
-        if (!fb.empty())
-            built = card.message.buttonRow(fb, "left", &card.error);
+            fb.push_back(InlineButton::callback(
+                "+", item.plus_callback, ButtonStyle::Success));
+        if (!fb.empty()) card.keyboard.push_back(std::move(fb));
     }
     if (built)
         built = card.message.footer(

@@ -498,7 +498,9 @@ int main(int argc, char** argv) {
     harvestKb(dlCollectionCardKeyboard(kRun, 12), harvested);
     harvestKb(dlRetryKeyboard(kRun), harvested);
     harvestKb(dlFxKeyboard(kRun), harvested);
-    harvestKb(settingsKeyboard(ChatSettings{}), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 0), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 1), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 2), harvested);
     harvestKb(settingsQualityKeyboard(QualityInfo{}), harvested);
     harvestKb(autoplayCardKeyboard(true), harvested);
     harvestKb(autoplayCardKeyboard(false), harvested);

@@ -1504,15 +1504,16 @@ bool Dispatcher::applyQualityLive(int64_t chat_id) {
     return r.ok;
 }
 
-void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq) {
+void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq,
+                                     int from_page) {
     ui_texts::QualityInfo q;
     if (!fetchQuality(cq.chat_id, q)) {
         editCbCard(cq, ui_texts::kQualityLoadFailed,
-                   ui_texts::qualityBackKeyboard());
+                   ui_texts::qualityBackKeyboard(from_page));
         return;
     }
     auto card = rich_ui::qualityCard(
-        q, ui_texts::settingsQualityKeyboard(q),
+        q, ui_texts::settingsQualityKeyboard(q, from_page),
         ui_texts::qualityCardText(q));
     if (card.ok) {
         std::string err;
@@ -1521,7 +1522,7 @@ void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq) {
             return;
     }
     editCbCard(cq, ui_texts::qualityCardText(q),
-               ui_texts::settingsQualityKeyboard(q));
+               ui_texts::settingsQualityKeyboard(q, from_page));
 }
 
 // --- per-chat runtime fields (NOT settings) ------------------------------
@@ -3334,7 +3335,7 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     // Rich edit with the photo block: a plain text edit strips the
     // thumbnail the send put there (seek tap ate it, 2026-12-11).
     std::string thumb = effectiveThumb(chat_id, trackThumb(track));
-    if (!is_photo && (thumb.empty() || rich::isUsableInputFile(thumb))) {
+    if (!is_photo) {
         ui_texts::CardTrack rct = ct;
         if (!requester.empty()) rct.requester = requester;
         rich_ui::RichCard card = rich_ui::nowPlayingCard(
@@ -3345,6 +3346,13 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
             tg_.editRichMessage(chat_id, message_id, card.message,
                                 card.keyboard,
                                 &rerr))
+            return;
+        // MESSAGE_NOT_MODIFIED: card already shows exactly this
+        // (progress ticker with nothing changed). That is success
+        // — falling through to a classic text edit strips the
+        // thumbnail and nested Now/source/profile buttons
+        // (user report 2026-12-12, log-proven).
+        if (rerr.find("MESSAGE_NOT_MODIFIED") != std::string::npos)
             return;
         std::cerr << "[card] rich refresh edit failed in chat "
                   << chat_id << ": " << rerr << "; text edit\n";
@@ -6804,22 +6812,11 @@ void Dispatcher::onSettings(const CommandContext& ctx) {
                                : std::to_string(chat);
     store_.set("chat_title:" + std::to_string(chat), title);
     ui_texts::ChatSettings s = chatSettings(chat);
-    std::string text = ui_texts::fmt(ui_texts::kSettingsText,
-                                     {{"title", ui_texts::htmlEscape(title)},
-                                      {"id", std::to_string(chat)}});
+    std::string text = ui_texts::settingsPageText(title, chat, s, 0);
     if (!settingsLive(chat)) text += kSettingsDegradedSuffix;
-    replyRich(ctx, rich_ui::settingsCard(
-                       "Chat Settings",
-                       {{"Group", title},
-                        {"Group ID", std::to_string(chat)},
-                        {"Play mode", s.play_mode},
-                        {"Autoplay", s.autoplay ? "Enabled" : "Disabled"},
-                        {"Thumbnails",
-                         s.thumbnails ? "Enabled" : "Disabled"}},
-                       "Configure the bot's behavior in this chat "
-                       "using the buttons below. Label buttons explain "
-                       "each setting; value buttons toggle or cycle it.",
-                       ui_texts::settingsKeyboard(s), text));
+    replyRich(ctx, rich_ui::settingsPageCard(
+                       title, s, 0, ui_texts::settingsKeyboard(s, 0),
+                       text));
 }
 
 void Dispatcher::onQuality(const CommandContext& ctx) {
@@ -10556,42 +10553,59 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         answerCb(cq, ui_texts::kSettingsGroupOnly, true);
         return;
     }
-    auto panel_text = [&]() {
-        std::string title;
-        auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
-        title = t ? *t : std::to_string(cq.chat_id);
-        std::string text = ui_texts::fmt(ui_texts::kSettingsText,
-                                         {{"title", ui_texts::htmlEscape(title)},
-                                          {"id", std::to_string(cq.chat_id)}});
-        if (!settingsLive(cq.chat_id)) text += kSettingsDegradedSuffix;
-        return text;
+    // Page state rides in the callback as a trailing ":pg<n>"
+    // segment (user order 2026-12-12): toggles re-render the
+    // same page, Back from quality/sub-screens returns exactly
+    // where the user left. Legacy callbacks without it map the
+    // key to its page.
+    int page = -1;
+    for (const auto& part : parts)
+        if (part.rfind("pg", 0) == 0 && part.size() > 2) {
+            try { page = std::stoi(part.substr(2)); } catch (...) {}
+        }
+    auto key_page = [](const std::string& k) {
+        if (k == "adminmode" || k == "playmode" || k == "cmddelete" ||
+            k == "cleanmode" || k == "cleanduration")
+            return 0;
+        if (k == "nothumb" || k == "autoplay" || k == "autodelete" ||
+            k == "timer")
+            return 1;
+        return 2;
     };
-    // Same rich card + classic inline markup on edit as on send.
-    auto render_settings = [&](const ui_texts::ChatSettings& st) {
+    auto render_settings = [&](const ui_texts::ChatSettings& st,
+                               int pg) {
+        pg = ui_texts::clampSettingsPage(pg);
         std::string title;
         auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
         title = t ? *t : std::to_string(cq.chat_id);
-        auto card = rich_ui::settingsCard(
-            "Chat Settings",
-            {{"Group", title},
-             {"Group ID", std::to_string(cq.chat_id)},
-             {"Play mode", st.play_mode},
-             {"Autoplay", st.autoplay ? "Enabled" : "Disabled"},
-             {"Thumbnails", st.thumbnails ? "Enabled" : "Disabled"}},
-            "Configure the bot's behavior in this chat "
-            "using the buttons below. Label buttons explain "
-            "each setting; value buttons toggle or cycle it.",
-            ui_texts::settingsKeyboard(st), panel_text());
+        std::string text =
+            ui_texts::settingsPageText(title, cq.chat_id, st, pg);
+        if (!settingsLive(cq.chat_id)) text += kSettingsDegradedSuffix;
+        auto card = rich_ui::settingsPageCard(
+            title, st, pg, ui_texts::settingsKeyboard(st, pg), text);
         std::string err;
         if (card.ok && tg_.editRichMessage(cq.chat_id, cq.message_id,
                                            card.message, card.keyboard,
                                            &err))
             return;
-        editCbCard(cq, panel_text(), ui_texts::settingsKeyboard(st));
+        editCbCard(cq, text, ui_texts::settingsKeyboard(st, pg));
     };
     if (parts[2] == "main") {
         answerCb(cq, "");
-        render_settings(chatSettings(cq.chat_id));
+        render_settings(chatSettings(cq.chat_id), 0);
+        return;
+    }
+    if (parts[2] == "pg") {  // Back/Next navigation
+        int target = -1;
+        if (parts.size() > 3) {
+            try { target = std::stoi(parts[3]); } catch (...) {}
+        }
+        if (target < 0 || target >= ui_texts::settingsPageCount()) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        answerCb(cq, "");
+        render_settings(chatSettings(cq.chat_id), target);
         return;
     }
     if (parts[2] == "info") {
@@ -10614,7 +10628,7 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     // bare tap shows the screen, the toggle keyboard sends :0/:1.
     if (key == "page" || key == "musicdl") {
         bool is_page = key == "page";
-        if (parts.size() > 3) {
+        if (parts.size() > 3 && parts[3].rfind("pg", 0) != 0) {
             if (parts[3] != "0" && parts[3] != "1") {
                 answerCb(cq, ui_texts::kToastUnknownAction, true);
                 return;
@@ -10631,6 +10645,10 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             }
         } else {
             answerCb(cq, "");
+        }
+        if (page >= 0) {
+            render_settings(s, page);
+            return;
         }
         editCbCard(cq,
                    is_page ? ui_texts::kSettingsPageScreen
@@ -10656,12 +10674,14 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     // the screen is re-rendered from a fresh quality.get after
     // the write.
     if (key == "quality") {
-        if (parts.size() == 3) {
+        int from_page = page >= 0 ? page : 2;
+        if (parts.size() == 3 ||
+            (parts.size() == 4 && parts[3].rfind("pg", 0) == 0)) {
             answerCb(cq, "");
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 4 && parts[3] == "reset") {
+        if (parts.size() >= 4 && parts[3] == "reset") {
             static const char* kQualityKeys[] = {
                 "quality_bitrate_bps", "quality_frame_ms",
                 "quality_complexity", "quality_vbr", "quality_fec",
@@ -10674,10 +10694,10 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                              : live ? "Applied live"
                                     : "Saved — live apply failed",
                      !ok || !live);
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 && parts[3] == "preset") {
+        if (parts.size() >= 5 && parts[3] == "preset") {
             int kbps = parts[4] == "ultra_320k"     ? 320
                        : parts[4] == "high_256k"    ? 256
                        : parts[4] == "standard_192k" ? 192
@@ -10699,10 +10719,10 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                              : live ? "Applied live"
                                     : "Saved — live apply failed",
                      !ok || !live);
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 &&
+        if (parts.size() >= 5 &&
             (parts[3] == "dsp" || parts[3] == "vbr" ||
              parts[3] == "fec" || parts[3] == "dtx" ||
              parts[3] == "cx")) {
@@ -10732,10 +10752,10 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                              : live ? "Applied live"
                                     : "Saved — live apply failed",
                      !ok || !live);
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 &&
+        if (parts.size() >= 5 &&
             (parts[3] == "br" || parts[3] == "fr")) {
             bool is_br = parts[3] == "br";
             int v = -1;
@@ -10760,7 +10780,7 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                              : live ? "Applied live"
                                     : "Saved — live apply failed",
                      !ok || !live);
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
         answerCb(cq, ui_texts::kToastUnknownAction, true);
@@ -10804,13 +10824,14 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
+    int stay = page >= 0 ? page : key_page(key);
     if (!saveChatSettings(cq.chat_id, s)) {
         answerCb(cq, ui_texts::kSettingsSaveFailed, true);
-        render_settings(before);
+        render_settings(before, stay);
         return;
     }
     answerCb(cq, ui_texts::kSettingsUpdated);
-    render_settings(s);
+    render_settings(s, stay);
 }
 
 void Dispatcher::cbLang(const TgCallbackQuery& cq,
@@ -10846,10 +10867,10 @@ void Dispatcher::cbLang(const TgCallbackQuery& cq,
         std::string title;
         auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
         title = t ? *t : std::to_string(cq.chat_id);
-        editCbCard(cq, ui_texts::fmt(ui_texts::kSettingsText,
-                                     {{"title", ui_texts::htmlEscape(title)},
-                                      {"id", std::to_string(cq.chat_id)}}),
-                   ui_texts::settingsKeyboard(chatSettings(cq.chat_id)));
+        auto st = chatSettings(cq.chat_id);
+        editCbCard(cq,
+                   ui_texts::settingsPageText(title, cq.chat_id, st, 1),
+                   ui_texts::settingsKeyboard(st, 1));
     } else {
         editCbCard(cq, startPmText(cq.from),
                    ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
