@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 
 	"parlay/backend-go/internal/store"
@@ -197,7 +198,8 @@ func (s *Service) Action(ctx context.Context, roomID string, userID int64, actio
 			if pctx.Err() == context.DeadlineExceeded {
 				return nil, roomErr("playback_timeout", "Group playback timed out. Retry the action.", 504)
 			}
-			return nil, roomErr("playback_unavailable", "Group playback did not confirm the action: "+perr.Error(), 503)
+			log.Printf("listenroom: playback action failed: %v", perr)
+			return nil, roomErr("playback_unavailable", "That song could not start. Try again, or pick another song.", 503)
 		}
 		if actual == nil {
 			s.mu.Unlock()

@@ -331,8 +331,6 @@ export default function App() {
   if (!roomId) {
     return (
       <main className="shell">
-        <div className="orb orb-a" />
-        <div className="orb orb-b" />
         <header className="topbar">
           <div>
             <h1>Parlay</h1>
@@ -395,8 +393,6 @@ export default function App() {
   if (!snapshot) {
     return (
       <main className="shell center">
-        <div className="orb orb-a" />
-        <div className="orb orb-b" />
         <section className="glass card gate">
           <Radio className="accent" size={40} />
           <h1>Parlay Room</h1>
@@ -459,8 +455,6 @@ export default function App() {
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
   return (
     <main className="shell">
-      <div className="orb orb-a" />
-      <div className="orb orb-b" />
       <header className="topbar">
         <div>
           <div className="title-row">
@@ -559,6 +553,7 @@ export default function App() {
               <div className="progress-fill" style={{ width: `${progress}%` }} />
             </div>
           </div>
+          {snapshot.playback.track && (<>
           <button
             className="control-btn"
             disabled={disabled || !snapshot.permissions.control}
@@ -575,6 +570,7 @@ export default function App() {
           >
             <SkipForward />
           </button>
+          </>)}
         </div>
         <p className="muted small pad-x">
           Local volume affects this device only. Mute it when you also hear the Telegram
@@ -671,10 +667,17 @@ export default function App() {
   );
 }
 
+function cleanError(error: string): string {
+  if (/403|engine_unavailable|voice bind|open stream/i.test(error))
+    return "That song could not start. Try again, or pick another song.";
+  if (/timed out|deadline/i.test(error)) return "That took too long. Try again.";
+  if (/not configured/i.test(error)) return "That is not set up yet.";
+  return error.length > 120 ? "Something went wrong. Try again." : error;
+}
 function ErrorBanner({ error, clear }: { error: string; clear(): void }) {
   return (
     <div className="banner banner-error">
-      <span>{error}</span>
+      <span>{cleanError(error)}</span>
       <button aria-label="Dismiss error" onClick={clear}>
         <X size={17} />
       </button>
@@ -783,7 +786,7 @@ function PeoplePanel({
             )}
             <div className="grow">
               <p className="truncate">
-                {member.first_name}
+                {/^\d+$/.test(member.first_name) ? "Member" : member.first_name}
                 {String(member.user_id) === ownId ? " (you)" : ""}
               </p>
               <p className="muted small capitalize">
@@ -835,7 +838,7 @@ function PeoplePanel({
               disabled={disabled || ownId !== String(snapshot.owner_id)}
               onClick={() => act("approve_reentry", { user_id: Number(id) })}
             >
-              <span>User {id}</span>
+              <span>Re-entry request</span>
               <span>Approve</span>
             </button>
           ))}

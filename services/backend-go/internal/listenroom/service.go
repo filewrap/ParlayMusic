@@ -327,7 +327,7 @@ func newData(ownerID int64) roomData {
 	return roomData{
 		Settings: Settings{Capacity: 2, OwnerLock: true, QueueAll: false, Theme: "default", TVSize: "medium"},
 		Invited:  []int64{}, Kicked: []int64{}, PendingReentry: []int64{},
-		Members:  []Member{{UserID: ownerID, FirstName: strconv.FormatInt(ownerID, 10), Role: "owner"}},
+		Members:  []Member{{UserID: ownerID, FirstName: "Owner", Role: "owner"}},
 		Playback: Playback{Status: "idle", ServerTime: float64(time.Now().UnixNano()) / 1e9, Queue: []Track{}},
 	}
 }
@@ -410,7 +410,7 @@ func (s *Service) EnsureGroup(ctx context.Context, chatID, callID, ownerID int64
 		if len(rec.Data.Members) >= rec.Data.Settings.Capacity {
 			return nil, roomErr("room_full", "The room is at capacity", 409)
 		}
-		rec.Data.Members = append(rec.Data.Members, Member{UserID: ownerID, FirstName: strconv.FormatInt(ownerID, 10), Role: "participant"})
+		rec.Data.Members = append(rec.Data.Members, Member{UserID: ownerID, FirstName: "Owner", Role: "participant"})
 		rec.Revision++
 		if err := s.save(rec); err != nil {
 			return nil, err
@@ -778,6 +778,16 @@ func (s *Service) snapshot(rec *roomRecord, userID *int64, groupAuthority bool) 
 		pending = append(pending, data.PendingReentry...)
 	}
 	members := append([]Member(nil), data.Members...)
+	for i := range members {
+		if _, err := strconv.ParseInt(members[i].FirstName, 10, 64); err == nil {
+			// Legacy rooms stored the UID as the name; never show it.
+			if members[i].Role == "owner" {
+				members[i].FirstName = "Owner"
+			} else {
+				members[i].FirstName = "Member"
+			}
+		}
+	}
 	if members == nil {
 		members = []Member{}
 	}

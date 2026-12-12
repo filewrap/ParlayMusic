@@ -94,14 +94,19 @@ func ValidateInitData(initData, botToken string, now float64) (*InitData, error)
 	var rawUser struct {
 		ID        *int64 `json:"id"`
 		FirstName string `json:"first_name"`
+		LastName  string `json:"last_name"`
+		Username  string `json:"username"`
 		PhotoURL  string `json:"photo_url"`
 	}
 	if json.Unmarshal([]byte(values["user"]), &rawUser) != nil || rawUser.ID == nil {
 		return nil, fmt.Errorf("invalid Telegram user")
 	}
-	first := rawUser.FirstName
+	first := strings.TrimSpace(rawUser.FirstName + " " + rawUser.LastName)
+	if first == "" && rawUser.Username != "" {
+		first = "@" + rawUser.Username
+	}
 	if first == "" {
-		first = strconv.FormatInt(*rawUser.ID, 10)
+		first = "Member"
 	}
 	out := &InitData{User: User{ID: *rawUser.ID, FirstName: truncate(first, 128), PhotoURL: truncate(rawUser.PhotoURL, 2000)}}
 	if sp, ok := values["start_param"]; ok {

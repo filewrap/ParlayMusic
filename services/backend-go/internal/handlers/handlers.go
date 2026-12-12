@@ -61,6 +61,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -549,6 +550,25 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 			break
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
+	}
+	if lastErr != nil && strings.Contains(lastErr.Error(), "HTTP 403") && h.deps.Registry != nil {
+		// Stale signed URL: drop cache, re-resolve fresh, retry once.
+		h.deps.Registry.Invalidate(track)
+		if fresh, rerr := h.deps.Registry.ResolveTrack(ctx, track); rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL {
+			log.Printf("handlers: bind chat %d track %s 403 stale URL, re-resolved fresh stream", chatID, track.ID)
+			if err := h.tryBindOnceAt(ctx, chatID, fresh, opts, startSec); err == nil {
+				frameCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)
+				cancel()
+				if frameErr == nil {
+					h.setFeeding(chatID, track.ID)
+					return true, nil
+				}
+				lastErr = frameErr
+			} else {
+				lastErr = err
+			}
+		}
 	}
 	h.clearFeeding(chatID)
 	return false, lastErr
