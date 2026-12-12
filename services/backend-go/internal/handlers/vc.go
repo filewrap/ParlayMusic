@@ -243,7 +243,26 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 		h.events.VoiceError(chatID, "join_failed", err.Error())
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
+	before := snap
 	_, snap, err = h.advancePlayback(ctx, chatID, "", true)
+	if (err != nil || snap.Track == nil) && before.Track != nil &&
+		h.hasLiveCall(chatID) {
+		// Atomic skip: no next track bound, old feed still
+		// playing (prove-then-swap never killed it). Restore
+		// state/position/feeding to match the audio instead
+		// of clearing state over a live feed (2026-12-12).
+		var reqBy int64
+		if len(before.Queue) > 0 {
+			reqBy = before.Queue[0].RequestedBy
+		}
+		if rerr := h.rooms.RestorePlaying(chatID, *before.Track, reqBy, before.PositionSec); rerr == nil {
+			h.setFeeding(chatID, before.Track.ID)
+			if restored, ok := h.rooms.Snapshot(chatID); ok {
+				log.Printf("handlers: skip chat %d found no next track; current track %s keeps playing", chatID, before.Track.ID)
+				return nowPlayingResp(restored), nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -1435,16 +1435,27 @@ func (m *Manager) Stop(chatID int64) error {
 	// kills the media leg, the assistant participant remains
 	// joined until TDLib leaveGroupCall runs in the core.
 	if m.leave != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := m.leave(ctx, chatID, groupCallID); err != nil {
-			log.Printf("voice: leave group call chat %d (group_call_id %d): %v", chatID, groupCallID, err)
-			if stopErr == nil {
-				stopErr = fmt.Errorf("voice: leave chat %d: %w", chatID, err)
+		// Leave ASYNC: the core may be blocked waiting for this
+		// vc.stop response, so a synchronous LeaveRequest back
+		// into the core deadlocked for the full deadline and
+		// blocked the next /play (2026-12-12). Feed and media
+		// leg are already stopped above; only the participant
+		// leave trails. Guard: if a new call joined meanwhile,
+		// do not leave it.
+		leave := m.leave
+		go func() {
+			if _, ok := m.Get(chatID); ok {
+				log.Printf("voice: skip leave chat %d, new call already joined", chatID)
+				return
 			}
-		} else {
-			log.Printf("voice: left group call chat %d (group_call_id %d)", chatID, groupCallID)
-		}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := leave(ctx, chatID, groupCallID); err != nil {
+				log.Printf("voice: leave group call chat %d (group_call_id %d): %v", chatID, groupCallID, err)
+			} else {
+				log.Printf("voice: left group call chat %d (group_call_id %d)", chatID, groupCallID)
+			}
+		}()
 	} else {
 		log.Printf("voice: WARNING no LeaveFunc wired; assistant stays in VC chat %d", chatID)
 	}

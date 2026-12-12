@@ -649,6 +649,29 @@ func (m *Manager) prependAndActivateLocked(rs *roomState, t model.Track) {
 	m.activateFrontLocked(rs)
 }
 
+// RestorePlaying puts a track back as the active front at a
+// position (atomic skip rollback: the next track never bound, the
+// old feed is still playing, state must match it).
+func (m *Manager) RestorePlaying(chatID int64, track model.Track, requestedBy int64, positionSec int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok {
+		return ErrNothingPlaying
+	}
+	rest := rs.st.Queue
+	if len(rest) > 0 && rest[0].Track.ID == track.ID {
+		rest = rest[1:]
+	}
+	rs.st.Queue = append([]model.QueueItem{{Position: 0, RequestedBy: requestedBy, Track: track}}, rest...)
+	rs.st.Playing = true
+	rs.st.Paused = false
+	rs.st.PositionSec = positionSec
+	rs.startedAt = time.Now().Add(-time.Duration(positionSec) * time.Second)
+	rs.st.LastTrackID = track.ID
+	return m.persistLocked(rs)
+}
+
 // popFrontLocked removes the front track and returns it.
 func (m *Manager) popFrontLocked(rs *roomState) (model.Track, bool) {
 	if len(rs.st.Queue) == 0 {

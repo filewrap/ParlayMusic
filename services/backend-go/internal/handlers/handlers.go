@@ -755,7 +755,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 			h.maybePrefetch(chatID, snap)
 			return out, snap, nil
 		case room.AdvanceIdle:
-			h.fireIdleEvents(chatID, out)
+			h.fireIdleEvents(chatID, out, fromSkip)
 			snap, _ := h.rooms.Snapshot(chatID)
 			h.prefetchCancel(chatID)
 			return out, snap, nil
@@ -809,7 +809,12 @@ func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome, from
 // Best effort; the room is idle either way. The feeding record is
 // cleared whether or not a call record exists: an idle room has
 // no feed.
-func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
+func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome, fromSkip bool) {
+	if fromSkip {
+		// Atomic skip: no ended/empty events, no leave — vcSkip
+		// restores the still-playing track and its card.
+		return
+	}
 	if out.EndedTrack != nil {
 		reason := "natural"
 		if out.Reason == "skipped" {
@@ -871,7 +876,8 @@ func (h *Handlers) bindAfterAdvance(ctx context.Context, chatID int64, track mod
 		// No error bubble for advance-internal failures: the
 		// advance loop tries the next candidate (autoplay chain
 		// resilience, 2026-12-12). Log only.
-		log.Printf("handlers: bind after advance chat %d track %s failed (%v); trying next candidate", chatID, track.ID, err)
+		h.deps.Registry.Invalidate(track)
+		log.Printf("handlers: bind after advance chat %d track %s failed (%v); cache invalidated, trying next candidate", chatID, track.ID, err)
 		return errEngineUnavailable("%v", err)
 	}
 	h.applyMuteIfNeeded(chatID)

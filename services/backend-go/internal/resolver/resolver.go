@@ -409,6 +409,14 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	return track, err
 }
 
+// Invalidate drops a track's cache entry (stale URL bind failure;
+// next play re-resolves through the ladder).
+func (r *Registry) Invalidate(track Track) {
+	if r.cache != nil {
+		_ = r.cache.Delete(CacheKeyForTrack(track))
+	}
+}
+
 // ResolveTrack re-resolves a known track (the prefetch path): the
 // cache is checked first, and on a miss the track is re-resolved
 // from its own URL / source-prefixed id, which yields a fresh

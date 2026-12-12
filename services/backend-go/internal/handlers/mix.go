@@ -343,7 +343,7 @@ func pickSimilarViaLadder(ctx context.Context, reg *resolver.Registry, last mode
 	var cands []model.Track
 	seen := map[string]bool{last.ID: true}
 	for _, q := range queries {
-		for _, src := range []resolver.Source{resolver.SourceJioSaavn, resolver.SourceNetEase} {
+		for _, src := range []resolver.Source{resolver.SourceJioSaavn, resolver.SourceDeezer, resolver.SourceNetEase} {
 			results, err := reg.Search(ctx, src, q, 8)
 			if err != nil {
 				continue
@@ -364,8 +364,10 @@ func pickSimilarViaLadder(ctx context.Context, reg *resolver.Registry, last mode
 	for _, c := range cands {
 		if c.Source == string(resolver.SourceJioSaavn) || strings.HasPrefix(c.ID, "jsvn:") {
 			jsvn = append(jsvn, c)
+		} else if c.Source == string(resolver.SourceNetEase) {
+			other = append(other, c) // NetEase last: no-URL picks
 		} else {
-			other = append(other, c)
+			jsvn = append(jsvn, c) // Deezer etc before NetEase
 		}
 	}
 	rand.Shuffle(len(jsvn), func(i, j int) { jsvn[i], jsvn[j] = jsvn[j], jsvn[i] })

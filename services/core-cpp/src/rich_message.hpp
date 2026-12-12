@@ -1830,11 +1830,11 @@ inline Json rtBadge(const std::string& label,
     std::vector<Json> parts;
     if (custom_emoji_id != 0)
         parts.push_back(rtCustomEmoji(custom_emoji_id, label));
-    parts.push_back(rtMarked(rtBold(rtPlain(" " + label + " "))));
+    parts.push_back(rtBold(rtPlain(label)));  // no highlight (user order)
     return rtTexts(std::move(parts));
 }
 inline std::string badgeHtml(const std::string& label) {
-    return "<mark><b> " + label + " </b></mark>";
+    return "<b>" + label + "</b>";  // no highlight (user order)
 }
 inline const char* kBadgeLive = "LIVE";
 inline const char* kBadgeNow = "Now";
