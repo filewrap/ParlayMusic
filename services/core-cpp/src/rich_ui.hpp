@@ -102,6 +102,11 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
                                const std::string& thumb,
                                bool paused, InlineKeyboard kb,
                                const std::string& classic_html) {
+    // Minimal layout (user order 2026-12-12, Stormify reference):
+    // big thumbnail, Playing heading + Now nested-button badge,
+    // "Track : duration", requester nested profile button, small
+    // quality line, divider, one tagline. Facts (artist/source/
+    // up next) live in a collapsed details block, not a table.
     RichCard card;
     card.classic_html = classic_html;
     card.keyboard = std::move(kb);
@@ -116,48 +121,58 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         built = card.message.heading(
             2, rich::rtPlain(paused ? "Playing — Paused" : "Playing"),
             &card.error);
-    // "Now" badge = nested inline button chip (user order
-    // 2026-12-12): a real inputPageBlockButtonRow button inside
-    // the card, NOT highlighted/marked text.
-    if (built)
-        built = card.message.buttonRow(
-            {rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
-                                        ButtonStyle::Primary)},
-            "left", &card.error);
-    if (built && !track.quality_line.empty())
-        built = card.message.paragraph(
-            rich::rtBold(rich::rtPlain(track.quality_line)),
-            &card.error);
     if (built) {
-        std::vector<std::vector<RichMessage::TableCell>> rows;
-        rows.push_back({detail::cell("Track", true),
-                        detail::cellRt(detail::trackRt(track))});
-        if (!track.artist.empty())
-            rows.push_back({detail::cell("Artist", true),
-                            detail::cell(detail::raw(track.artist))});
-        rows.push_back({detail::cell("Duration", true),
-                        detail::cell(track.duration)});
+        // Badge row: Now + source, both nested inline buttons.
+        std::vector<rich::RichButton> badges;
+        badges.push_back(rich::RichButton::callback(
+            rich::kBadgeNow, "pl:noop", ButtonStyle::Primary));
         if (!ui_texts::sourceLabel(track.source).empty())
-            rows.push_back(
-                {detail::cell("Source", true),
-                 detail::cell(ui_texts::sourceLabel(track.source))});
-        if (track.requester_id == 0)
-            rows.push_back({detail::cell("Requested by", true),
-                            detail::cell(detail::raw(track.requester))});
-        if (!track.next_title.empty())
-            rows.push_back({detail::cell("Up next", true),
-                            detail::cell(detail::raw(track.next_title))});
-        built = detail::addTable(card, "", std::move(rows), false);
+            badges.push_back(rich::RichButton::callback(
+                ui_texts::sourceLabel(track.source), "pl:noop",
+                ButtonStyle::Success));
+        built = card.message.buttonRow(badges, "left", &card.error);
     }
-    // Requested by = nested profile button (user suggestion
-    // 2026-12-12): opens the requester's profile.
+    if (built)
+        built = card.message.paragraph(
+            rich::rtBold(rich::rtTexts(
+                {detail::trackRt(track),
+                 rich::rtPlain(" : " + track.duration)})),
+            &card.error);
+    if (built && !track.artist.empty())
+        built = card.message.paragraph(
+            rich::rtItalic(rich::rtPlain(detail::raw(track.artist))),
+            &card.error);
     if (built && track.requester_id != 0)
         built = card.message.buttonRow(
             {rich::RichButton::link(
-                "Requested by: " + detail::raw(track.requester),
+                detail::raw(track.requester),
                 "tg://user?id=" + std::to_string(track.requester_id),
                 ButtonStyle::Default)},
             "left", &card.error);
+    else if (built && !track.requester.empty())
+        built = card.message.paragraph(
+            rich::rtPlain(detail::raw(track.requester)), &card.error);
+    if (built && !track.quality_line.empty())
+        built = card.message.paragraph(
+            rich::rtPlain(track.quality_line), &card.error);
+    if (built) built = card.message.divider(&card.error);
+    if (built)
+        built = card.message.pullQuote(
+            rich::rtItalic(rich::rtPlain(
+                "Clean sound, straight to the voice chat.")),
+            Json(), &card.error);
+    if (built) {
+        std::vector<std::string> facts;
+        if (!track.artist.empty())
+            facts.push_back("Artist: " + detail::raw(track.artist));
+        if (!ui_texts::sourceLabel(track.source).empty())
+            facts.push_back("Source: " +
+                            ui_texts::sourceLabel(track.source));
+        if (!track.next_title.empty())
+            facts.push_back("Up next: " + detail::raw(track.next_title));
+        if (!facts.empty())
+            built = detail::addDetails(card, "Details", facts);
+    }
     card.ok = built;
     return card;
 }

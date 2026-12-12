@@ -10187,7 +10187,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
     // (playnow/addlist) carry only the token — cbPlayerToken emits
     // "pl:player:<verb>:<token>" — and the chat comes from the
     // callback's own message.
-    if (verb == "playnow" || verb == "addlist") {
+    if (verb == "playnow" || verb == "addlist" || verb == "download") {
         if (parts.size() < 4) {
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
@@ -10271,6 +10271,37 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
         arr.push_back(*t);
         savePlaylist(store_, cq.from.id, Json(arr));
         answerCb(cq, ui_texts::kToastAddedToPlaylist);
+        return;
+    }
+    if (verb == "download") {
+        // Minimal-card Download pill: download the playing track
+        // through the normal /download flow.
+        Json item;
+        int64_t pos = 0;
+        if (!resolveQueueToken(chat_id, token, item, pos)) {
+            answerCb(cq, ui_texts::kToastExpired, true);
+            return;
+        }
+        const Json* t = item.find("track");
+        std::string query;
+        if (t) {
+            if (const Json* u = t->find("url"))
+                query = u->asString();
+            if (query.empty() && t->find("title"))
+                query = t->find("title")->asString();
+        }
+        if (query.empty()) {
+            answerCb(cq, ui_texts::kToastExpired, true);
+            return;
+        }
+        answerCb(cq, "");
+        CommandContext ctx;
+        ctx.message.chat.id = chat_id;
+        ctx.message.message_id = cq.message_id;
+        ctx.message.from = cq.from;
+        ctx.command = "download";
+        ctx.args = query;
+        onDownload(ctx);
         return;
     }
     if (verb == "stop") {

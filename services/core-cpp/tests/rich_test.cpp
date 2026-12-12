@@ -145,8 +145,10 @@ int main() {
                   contains(j, "\"Now\"") && contains(j, "Playing") &&
                   !contains(j, "richTextMarked"),
               "now-playing: Playing + Now nested-button badge, no highlight");
-        CHECK(contains(j, "inputPageBlockTable"),
-              "now-playing: facts table");
+        CHECK(!contains(j, "inputPageBlockTable") &&
+                  contains(j, "inputPageBlockDivider") &&
+                  contains(j, "Clean sound"),
+              "now-playing: minimal, divider + tagline, no table");
         CHECK(contains(j, "Song & Dance"),
               "now-playing: title unescaped for blocks");
         CHECK(!contains(j, "Song &amp; Dance"),

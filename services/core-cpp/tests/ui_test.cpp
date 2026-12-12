@@ -159,49 +159,46 @@ int main() {
     CHECK(cbSearchPick(10, 123456789012LL, "a1b2c3d4e5").size() <= 64,
           "callback_data: search pick fits 64 bytes");
 
-    // --- player keyboard: icon rows, no thumbnails button ----------
+    // --- player keyboard: minimal pill rows -------------------------
     {
         InlineKeyboard kb = playerKeyboard(-1001, false, true, 2, "tok123",
                                            true, 90, 200);
-        CHECK(kb.size() == 5, "playerKeyboard: 5 rows with progress");
-        CHECK(kb[0].size() == 1 && kb[0][0].callback_data == "pl:player:progress:-1001",
-              "playerKeyboard: row 1 is the progress no-op button");
-        CHECK(contains(kb[0][0].text, "1:30"),
-              "playerKeyboard: progress label shows the position");
-        CHECK(kb[1].size() == 4 && kb[1][0].text == "\u275A\u275A" &&
-                  kb[1][0].callback_data == "pl:player:pause:-1001",
-              "playerKeyboard: row 2 pause icon when playing");
-        CHECK(kb[1][1].text == "\u21BB\uFE0E \u00D72",
-              "playerKeyboard: loop icon shows the remaining count");
-        CHECK(kb[1][2].text == "\u25B8\u25B8\u2759" &&
-                  kb[1][3].text == "\u25A0",
-              "playerKeyboard: skip/stop text icons");
-        CHECK(kb[2].size() == 2 &&
-                  kb[2][0].callback_data == "pl:player:seekback15:-1001" &&
-                  kb[2][1].callback_data == "pl:player:seek15:-1001",
-              "playerKeyboard: row 3 is the seek pair");
-        CHECK(kb[3].size() == 1 &&
-                  contains(kb[3][0].text, "Autoplay: Enabled") &&
-                  kb[3][0].style == parlay::ButtonStyle::Success,
-              "playerKeyboard: row 4 autoplay toggle, green when on");
+        CHECK(kb.size() == 4, "playerKeyboard: 4 rows with progress");
+        CHECK(kb[0].size() == 1 &&
+                  kb[0][0].callback_data == "pl:player:progress:-1001",
+              "playerKeyboard: row 1 progress");
+        CHECK(kb[1].size() == 3 &&
+                  contains(kb[1][0].text, "Pause") &&
+                  kb[1][0].callback_data == "pl:player:pause:-1001" &&
+                  contains(kb[1][1].text, "Skip") &&
+                  kb[1][2].text == "Save" &&
+                  kb[1][2].callback_data == "pl:player:addlist:tok123",
+              "playerKeyboard: Pause/Skip/Save pills");
+        CHECK(kb[2].size() == 2 && kb[2][0].text == "Download" &&
+                  kb[2][0].callback_data == "pl:player:download:tok123" &&
+                  contains(kb[2][1].text, "Stop"),
+              "playerKeyboard: Download/Stop pills");
+        CHECK(kb[3].size() == 5 &&
+                  kb[3][0].callback_data == "pl:player:seekback15:-1001" &&
+                  kb[3][1].text == "\u21BB\uFE0E \u00D72" &&
+                  kb[3][2].callback_data == "pl:player:seek15:-1001" &&
+                  contains(kb[3][3].text, "Autoplay: On") &&
+                  kb[3][4].text == "\u2715\uFE0E",
+              "playerKeyboard: quiet seek/replay/autoplay/close row");
         bool has_thumb = false;
         for (const auto& row : kb)
             for (const auto& b : row)
                 if (contains(b.text, "Thumbnails")) has_thumb = true;
         CHECK(!has_thumb, "playerKeyboard: no Thumbnails button");
-        CHECK(kb[4].size() == 2 && kb[4][0].text == "\u2715\uFE0E" &&
-                  kb[4][1].text == "Add to Playlist" &&
-                  kb[4][1].callback_data == "pl:player:addlist:tok123",
-              "playerKeyboard: row 5 close icon + Add to Playlist");
     }
     {
         InlineKeyboard kb = playerKeyboard(-1001, true, false, 0, "", false, 0, 0);
-        CHECK(kb.size() == 4, "playerKeyboard: 4 rows without progress");
-        CHECK(kb[0][0].text == "\u25B8" &&
+        CHECK(kb.size() == 3, "playerKeyboard: 3 rows without progress");
+        CHECK(contains(kb[0][0].text, "Play") &&
                   kb[0][0].callback_data == "pl:player:resume:-1001",
-              "playerKeyboard: paused state shows the play icon");
-        CHECK(kb[3].size() == 1 && kb[3][0].text == "\u2715\uFE0E",
-              "playerKeyboard: no Add to Playlist without a token");
+              "playerKeyboard: paused shows Play pill");
+        CHECK(kb[0].size() == 2 && kb[1].size() == 1,
+              "playerKeyboard: no Save/Download without token");
     }
 
     // --- menu panel keyboard ---------------------------------------------

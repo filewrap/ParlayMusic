@@ -1041,25 +1041,20 @@ inline std::string trackLink(const CardTrack& t) {
 // Started-streaming card (Yukki wins for text, §4). Title truncated to
 // 25 chars in the card (Yukki ShortTitle).
 inline std::string nowPlayingText(const CardTrack& t) {
-    // Each field is its own <p> block: in Rich HTML a bare "\n"
-    // between inline runs is collapsed to a space, so the old
-    // "\n"-separated fields rendered as one run-on line. The classic
-    // caption path strips <p> back to newlines (see
-    // downgradeHeadingsForClassic), so photo captions keep working.
-    std::string out =
-        "<h2>Playing</h2>";
-    if (!t.quality_line.empty())
-        out += "<p><b>" + t.quality_line + "</b></p>";
-    out += "<p><b>▫ Track:</b> " + trackLink(t) + "</p>";
+    // Minimal layout (2026-12-12): heading, Track : duration,
+    // requester, small quality line, divider, tagline. Each field
+    // its own <p> (bare newlines collapse in Rich HTML).
+    std::string out = "<h2>Playing</h2>";
+    out += "<p><b>" + trackLink(t) + " : " + t.duration + "</b></p>";
     if (!t.artist.empty())
-        out += "<p><b>▫ Artist:</b> " + t.artist + "</p>";
-    out += "<p><b>▫ Duration:</b> " + t.duration + "</p>";
-    if (!sourceLabel(t.source).empty())
-        out += "<p><b>▫ Source:</b> " + sourceLabel(t.source) + "</p>";
-    out += "<p><b>▫ Requested by:</b> " + htmlEscape(t.requester) +
-           "</p>";
-    if (!t.next_title.empty())
-        out += "<p><b>▫ Up next:</b> " + t.next_title + "</p>";
+        out += "<p><i>" + t.artist + "</i></p>";
+    if (!t.requester.empty())
+        out += "<p>" + htmlEscape(t.requester) + "</p>";
+    if (!t.quality_line.empty())
+        out += "<p>" + t.quality_line + "</p>";
+    out += "<hr/>";
+    out += "<blockquote><i>Clean sound, straight to the voice "
+           "chat.</i></blockquote>";
     return out;
 }
 
@@ -1148,46 +1143,56 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
                                      bool include_progress,
                                      int64_t pos_sec, int64_t dur_sec,
                                      bool thumbnails_on = true) {
+    // Minimal pill rows (user order 2026-12-12, Stormify
+    // reference): progress, Pause/Skip/Save, Download/Stop, then
+    // one quiet row for seek/replay/autoplay/close. Text icon
+    // glyphs only, never emoji. Save = Add to Playlist (addlist);
+    // Download carries the track token (pl:player:download).
     using B = InlineButton;
     InlineKeyboard kb;
+    (void)thumbnails_on;  // no Thumbnails button (2026-12-12)
     if (include_progress) {
         kb.push_back({B::callback(
             progressLabel(pos_sec, dur_sec),
             cbPlayer("progress", chat_id))});
     }
-    // Text icon glyphs (user order 2026-12-12): monochrome
-    // symbols with U+FE0E text presentation, never emoji.
+    std::vector<B> row1;
+    row1.push_back(B::callback(
+        paused ? "\u25B8 Play" : "\u275A\u275A Pause",
+        cbPlayer(paused ? "resume" : "pause", chat_id),
+        ButtonStyle::Primary));
+    row1.push_back(B::callback("\u25B8\u25B8\u2759 Skip",
+                               cbPlayer("skip", chat_id),
+                               ButtonStyle::Primary));
+    if (!token.empty())
+        row1.push_back(B::callback(
+            "Save", cbPlayerToken("addlist", token),
+            ButtonStyle::Success));
+    kb.push_back(std::move(row1));
+    std::vector<B> row2;
+    if (!token.empty())
+        row2.push_back(B::callback(
+            "Download", cbPlayerToken("download", token),
+            ButtonStyle::Primary));
+    row2.push_back(B::callback("\u25A0 Stop",
+                               cbPlayer("stop", chat_id),
+                               ButtonStyle::Danger));
+    kb.push_back(std::move(row2));
     std::string replay = loop_count > 0
                              ? "\u21BB\uFE0E \u00D7" +
                                    std::to_string(loop_count)
                              : "\u21BB\uFE0E";
     kb.push_back({
-        B::callback(paused ? "\u25B8" : "\u275A\u275A",
-                    cbPlayer(paused ? "resume" : "pause", chat_id),
-                    ButtonStyle::Primary),
-        B::callback(replay, cbPlayer("replay", chat_id)),
-        B::callback("\u25B8\u25B8\u2759", cbPlayer("skip", chat_id)),
-        B::callback("\u25A0", cbPlayer("stop", chat_id),
-                    ButtonStyle::Danger),
-    });
-    kb.push_back({
         B::callback("\u25C2\u25C2 15s", cbPlayer("seekback15", chat_id)),
+        B::callback(replay, cbPlayer("replay", chat_id)),
         B::callback("15s \u25B8\u25B8", cbPlayer("seek15", chat_id)),
+        B::callback(std::string("Autoplay: ") +
+                        (autoplay_on ? "On" : "Off"),
+                    cbPlayer("autoplay", chat_id),
+                    autoplay_on ? ButtonStyle::Success
+                                : ButtonStyle::Default),
+        B::callback("\u2715\uFE0E", kCbClose),
     });
-    kb.push_back({B::callback(
-        std::string("Autoplay: ") + (autoplay_on ? "Enabled" : "Disabled"),
-        cbPlayer("autoplay", chat_id),
-        autoplay_on ? ButtonStyle::Success : ButtonStyle::Default)});
-    // No Thumbnails button on this card (user order 2026-12-12);
-    // the thumbnails feature/toggle code stays untouched.
-    (void)thumbnails_on;
-    std::vector<B> row5;
-    row5.push_back(B::callback("\u2715\uFE0E", kCbClose));
-    if (!token.empty())
-        row5.push_back(
-            B::callback("Add to Playlist", cbPlayerToken("addlist", token),
-                        ButtonStyle::Success));
-    kb.push_back(std::move(row5));
     return kb;
 }
 
