@@ -202,6 +202,7 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.seek":               h.vcSeek,
 		"vc.queue":              h.vcQueue,
 		"vc.play_next":          h.vcPlayNext,
+		"vc.quality_live":       h.vcQualityLive,
 		"vc.loop":               h.vcLoop,
 		"vc.shuffle":            h.vcShuffle,
 		"vc.autoplay":           h.vcAutoplay,
@@ -644,7 +645,7 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 // track whose bind just failed, marked stuck for the watchdog
 // (item 14), which advances past it on its next tick — the queue
 // drains one broken track per watchdog tick instead of wedging.
-const maxBindAttempts = 3
+const maxBindAttempts = 8
 
 // advancePlayback runs one room Advance and drives voice + events
 // from the outcome. It is the single advance path for vc.skip,
@@ -867,7 +868,10 @@ func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
 func (h *Handlers) bindAfterAdvance(ctx context.Context, chatID int64, track model.Track) error {
 	_, err := h.bindTrack(ctx, chatID, track)
 	if err != nil {
-		h.events.VoiceError(chatID, "stream_error", err.Error())
+		// No error bubble for advance-internal failures: the
+		// advance loop tries the next candidate (autoplay chain
+		// resilience, 2026-12-12). Log only.
+		log.Printf("handlers: bind after advance chat %d track %s failed (%v); trying next candidate", chatID, track.ID, err)
 		return errEngineUnavailable("%v", err)
 	}
 	h.applyMuteIfNeeded(chatID)
@@ -892,9 +896,9 @@ func (h *Handlers) advanceFromFeedEnd(chatID int64, endedID string, feedErr erro
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
 	if feedErr != nil {
-		h.events.VoiceError(chatID, "stream_error", feedErr.Error())
+		log.Printf("handlers: feed end chat %d with error (%v); advancing", chatID, feedErr)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	// Errors are already surfaced via VoiceError; the room
 	// transition (or NoOp, when the user already skipped or
@@ -910,7 +914,7 @@ func (h *Handlers) advanceFromFeedEnd(chatID int64, endedID string, feedErr erro
 func (h *Handlers) advanceFromTrigger(chatID int64, endedID string) {
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	_, _, _ = h.advancePlayback(ctx, chatID, endedID, false)
 }

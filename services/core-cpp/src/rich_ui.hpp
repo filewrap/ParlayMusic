@@ -124,6 +124,10 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
             {rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
                                         ButtonStyle::Primary)},
             "left", &card.error);
+    if (built && !track.quality_line.empty())
+        built = card.message.paragraph(
+            rich::rtBold(rich::rtPlain(track.quality_line)),
+            &card.error);
     if (built) {
         std::vector<std::vector<RichMessage::TableCell>> rows;
         rows.push_back({detail::cell("Track", true),
@@ -304,6 +308,103 @@ inline RichCard settingsCard(
     }
     if (built && !note.empty())
         built = detail::addDetails(card, "About these settings", {note});
+    card.ok = built;
+    return card;
+}
+
+// --- Audio Quality -----------------------------------------------------------
+// Heading + ON badges as nested inline buttons (inputPageBlock
+// ButtonRow chips — the only badge construct TDLib rich schema
+// renders; there is no badge type, highlight is forbidden),
+// OFF settings clearly listed, bold facts table, explainable
+// dropdown. Controls stay on the one-per-row reply keyboard.
+inline RichCard qualityCard(const ui_texts::QualityInfo& q,
+                            InlineKeyboard kb,
+                            const std::string& classic_html) {
+    RichCard card;
+    card.classic_html = classic_html;
+    card.keyboard = std::move(kb);
+    bool built = card.message.heading(2, rich::rtPlain("Audio Quality"),
+                                      &card.error);
+    std::vector<rich::RichButton> badges;
+    auto badge = [&](const std::string& label, bool on) {
+        if (on)
+            badges.push_back(rich::RichButton::callback(
+                label + " ON", "pl:noop", ButtonStyle::Success));
+    };
+    badge("DSP", q.dsp_enabled);
+    badge("VBR", q.effective.vbr);
+    badge("FEC", q.effective.fec);
+    badge("DTX", q.effective.dtx);
+    if (built && !badges.empty())
+        built = card.message.buttonRow(badges, "left", &card.error);
+    std::string offs;
+    auto off = [&](const std::string& label, bool on) {
+        if (!on) offs += (offs.empty() ? "" : "  \u00B7  ") + label + " OFF";
+    };
+    off("DSP", q.dsp_enabled);
+    off("VBR", q.effective.vbr);
+    off("FEC", q.effective.fec);
+    off("DTX", q.effective.dtx);
+    if (built && !offs.empty())
+        built = card.message.paragraph(rich::rtBold(rich::rtPlain(offs)),
+                                       &card.error);
+    if (built) {
+        std::vector<std::vector<RichMessage::TableCell>> rows;
+        rows.push_back({detail::cell("Bitrate", true),
+                        detail::cell(std::to_string(
+                                         q.effective.bitrate_bps / 1000) +
+                                     "k")});
+        rows.push_back({detail::cell("Frame size", true),
+                        detail::cell(std::to_string(q.effective.frame_ms) +
+                                     "ms")});
+        rows.push_back({detail::cell("Complexity", true),
+                        detail::cell(std::to_string(q.effective.complexity))});
+        rows.push_back({detail::cell("DSP", true),
+                        detail::cell(q.dsp_enabled ? "On" : "Off")});
+        rows.push_back({detail::cell("VBR", true),
+                        detail::cell(q.effective.vbr ? "On" : "Off")});
+        rows.push_back({detail::cell("FEC", true),
+                        detail::cell(q.effective.fec ? "On" : "Off")});
+        rows.push_back({detail::cell("DTX", true),
+                        detail::cell(q.effective.dtx ? "On" : "Off")});
+        built = detail::addTable(card, "", std::move(rows), false);
+    }
+    if (built)
+        built = card.message.paragraph(
+            rich::rtItalic(rich::rtPlain(
+                "Changes apply immediately — a live call rejoins "
+                "with the new settings and the song resumes from "
+                "the same position.")),
+            &card.error);
+    if (built) {
+        // Explainable dropdown: reuse the classic card's details
+        // text by stripping tags is lossy; plain explanations here.
+        built = detail::addDetails(
+            card, "What do these settings do?",
+            {"Tap any value button below to change it. The change "
+             "applies immediately; a playing song resumes from the "
+             "same position. Reset clears every choice.",
+             "DSP: Parlay audio processing. On = settings below "
+             "shape the sound. Off = stock encoder, settings ignored.",
+             "Bitrate: audio data per second. 320k clearest, most "
+             "data; 128k lightest on weak networks; 192k balanced.",
+             "Frame size (ms): length of each audio chunk sent. "
+             "10ms least delay but more overhead and gaps on weak "
+             "networks; 20ms best balance for voice chats; 40/60ms "
+             "steadier on bad networks but more delay and a lost "
+             "chunk cuts a bigger hole. 20ms is the safe pick.",
+             "Complexity: how hard the encoder works. 10 best "
+             "quality, more CPU; lower is lighter, slightly worse.",
+             "VBR (on by default): quiet parts use less data, loud "
+             "parts more — better quality for the same average.",
+             "FEC (off by default): repair data for lost packets "
+             "on bad networks, at a small quality cost. Off = every "
+             "bit goes to the sound.",
+             "DTX (off by default): barely sends silence, saving "
+             "data in quiet parts. Off = continuous audio, quiet "
+             "song parts never cut."});
+    }
     card.ok = built;
     return card;
 }

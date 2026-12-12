@@ -15,6 +15,8 @@
 package resolver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -38,7 +40,45 @@ type Cache struct {
 // "no TTL": entries are stored only when the URL carries its own
 // expire= signature.
 func NewCache(st *store.Store, defaultTTLSeconds int) *Cache {
-	return NewCacheWithClock(st, time.Duration(defaultTTLSeconds)*time.Second, time.Now)
+	ttl := time.Duration(defaultTTLSeconds) * time.Second
+	if ttl <= 0 {
+		// JioSaavn CDN URLs carry no expiry signature; with a
+		// zero fallback nothing was ever cached and every repeat
+		// play refetched (2026-12-12). 6h default; stale entries
+		// invalidate on bind failure and fall back to the ladder.
+		ttl = 6 * time.Hour
+	}
+	return NewCacheWithClock(st, ttl, time.Now)
+}
+
+// QueryKey is the persistent cache key for a free-text query:
+// normalized (lowercase, collapsed whitespace) + hashed.
+func QueryKey(query string) string {
+	norm := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	sum := sha256.Sum256([]byte(norm))
+	return "query:" + hex.EncodeToString(sum[:16])
+}
+
+// GetQuery returns the cached resolve result for a free-text query.
+func (c *Cache) GetQuery(query string) (model.Track, bool) {
+	return c.Get(QueryKey(query))
+}
+
+// PutQuery stores a resolve result under its query key (and the
+// track key) so a repeat play of the same words hits cache.
+func (c *Cache) PutQuery(query string, track model.Track) bool {
+	if !cacheableTrack(track) {
+		return false
+	}
+	now := c.now()
+	exp := ParseStreamExpiry(track.StreamURL, c.defaultTTL, now)
+	if !exp.After(now) {
+		return false
+	}
+	_ = c.st.PutCacheEntry(QueryKey(query), store.CacheEntry{
+		Track: track, ExpiresAt: exp.Unix(), CachedAt: now.Unix(),
+	})
+	return c.Put(track)
 }
 
 // NewCacheWithClock builds a cache with an explicit clock (tests).

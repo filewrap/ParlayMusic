@@ -345,6 +345,48 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 	return nowPlayingResp(snap), nil
 }
 
+// vcQualityLive applies a quality change to the RUNNING call
+// immediately (user order 2026-12-12): the Opus encoder reads its
+// config at creation, so the call rejoins with the new config and
+// the current track resumes from the exact position it left.
+// Queue and room state are untouched. No live call: no-op success
+// (the setting applies when a call starts).
+func (h *Handlers) vcQualityLive(ctx context.Context, req uds.Request) (any, error) {
+	chatID, err := h.mustChatID(req)
+	if err != nil {
+		return nil, err
+	}
+	h.chatLock(chatID).Lock()
+	defer h.chatLock(chatID).Unlock()
+	call, ok := h.deps.Voice.Get(chatID)
+	if !ok || call.State != voice.StateConnected {
+		return map[string]any{"applied_live": false}, nil
+	}
+	snap, _ := h.rooms.Snapshot(chatID)
+	pos := snap.PositionSec
+	wasPaused := snap.Paused
+	if err := h.deps.Voice.Stop(chatID); err != nil {
+		log.Printf("handlers: vc.quality_live stop chat %d: %v", chatID, err)
+	}
+	if err := h.ensureCall(ctx, chatID); err != nil {
+		return nil, errEngineUnavailable("voice rejoin failed: %v", err)
+	}
+	if snap.Track != nil {
+		if _, berr := h.bindTrackAt(ctx, chatID, *snap.Track, pos); berr != nil {
+			return nil, errEngineUnavailable("voice resume failed: %v", berr)
+		}
+		h.applyMuteIfNeeded(chatID)
+		if wasPaused {
+			_, _ = h.deps.Voice.Pause(chatID)
+		}
+	}
+	snap, _ = h.rooms.Snapshot(chatID)
+	resp := nowPlayingResp(snap)
+	resp["applied_live"] = true
+	resp["resumed_at_sec"] = pos
+	return resp, nil
+}
+
 // --- vc.queue (§1.7) -------------------------------------------------
 
 // vcQueue implements add/remove/clear/list with locked 0-based

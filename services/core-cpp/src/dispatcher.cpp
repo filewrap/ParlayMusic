@@ -1492,12 +1492,33 @@ bool Dispatcher::fetchQuality(int64_t chat_id,
 // before calling this. On a backend failure the screen is the
 // honest load-failure text with a Back button — never a silent
 // no-op, never a dead end.
+bool Dispatcher::applyQualityLive(int64_t chat_id) {
+    if (!callActive(chat_id)) return true;
+    CommandContext fake;
+    fake.message.chat.id = chat_id;
+    IpcResult r = vcCall(fake, "quality_live",
+                         Json::objectOf({{"chat_id", Json(chat_id)}}));
+    if (!r.ok)
+        std::cerr << "[quality] live apply failed in chat " << chat_id
+                  << ": " << r.error_message << "\n";
+    return r.ok;
+}
+
 void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq) {
     ui_texts::QualityInfo q;
     if (!fetchQuality(cq.chat_id, q)) {
         editCbCard(cq, ui_texts::kQualityLoadFailed,
                    ui_texts::qualityBackKeyboard());
         return;
+    }
+    auto card = rich_ui::qualityCard(
+        q, ui_texts::settingsQualityKeyboard(q),
+        ui_texts::qualityCardText(q));
+    if (card.ok) {
+        std::string err;
+        if (tg_.editRichMessage(cq.chat_id, cq.message_id,
+                                card.message, card.keyboard, &err))
+            return;
     }
     editCbCard(cq, ui_texts::qualityCardText(q),
                ui_texts::settingsQualityKeyboard(q));
@@ -1923,6 +1944,14 @@ static std::string normalizeThumbUrl(const std::string& url) {
     return scheme + id + "/hqdefault.jpg";
 }
 
+std::string Dispatcher::qualityLine(int64_t chat_id) {
+    ui_texts::QualityInfo q;
+    if (!fetchQuality(chat_id, q)) return "";
+    return std::to_string(q.effective.bitrate_bps / 1000) +
+           "k \u00B7 " + std::to_string(q.effective.frame_ms) +
+           "ms \u00B7 DSP " + (q.dsp_enabled ? "on" : "off");
+}
+
 ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
                                          const std::string& requester) {
     ui_texts::CardTrack t;
@@ -2113,6 +2142,7 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    ct.quality_line = qualityLine(chat_id);
     if (auto rid = store_.get("last_requester_id:" +
                               std::to_string(chat_id)))
         try { ct.requester_id = std::stoll(*rid); } catch (...) {}
@@ -6804,6 +6834,7 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
             replyHtml(ctx, ui_texts::kSettingsSaveFailed);
             return;
         }
+        applyQualityLive(chat);
         replyHtml(ctx, enable ? ui_texts::kQualityDspOn
                               : ui_texts::kQualityDspOff);
         return;
@@ -6813,6 +6844,10 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kQualityLoadFailed);
         return;
     }
+    auto card = rich_ui::qualityCard(
+        q, ui_texts::settingsQualityKeyboard(q),
+        ui_texts::qualityCardText(q));
+    if (card.ok && replyRich(ctx, card) > 0) return;
     replyKb(ctx, ui_texts::qualityCardText(q),
             ui_texts::settingsQualityKeyboard(q));
 }
@@ -10556,9 +10591,11 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             bool ok = true;
             for (const char* k : kQualityKeys)
                 ok = setSetting(cq.chat_id, k, Json(nullptr)) && ok;
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
             renderQualityScreen(cq);
             return;
         }
@@ -10579,22 +10616,44 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             ok = setSetting(cq.chat_id, "quality_dsp_enabled",
                             Json(true)) &&
                  ok;
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
             renderQualityScreen(cq);
             return;
         }
-        if (parts.size() == 5 && parts[3] == "dsp") {
-            if (parts[4] != "0" && parts[4] != "1") {
-                answerCb(cq, ui_texts::kToastUnknownAction, true);
-                return;
+        if (parts.size() == 5 &&
+            (parts[3] == "dsp" || parts[3] == "vbr" ||
+             parts[3] == "fec" || parts[3] == "dtx" ||
+             parts[3] == "cx")) {
+            bool ok = false;
+            if (parts[3] == "cx") {
+                int v = -1;
+                try { v = std::stoi(parts[4]); } catch (...) {}
+                if (v != 5 && v != 8 && v != 10) {
+                    answerCb(cq, ui_texts::kToastUnknownAction, true);
+                    return;
+                }
+                ok = setSetting(cq.chat_id, "quality_complexity",
+                                Json(static_cast<int64_t>(v)));
+            } else {
+                if (parts[4] != "0" && parts[4] != "1") {
+                    answerCb(cq, ui_texts::kToastUnknownAction, true);
+                    return;
+                }
+                std::string key = parts[3] == "dsp"
+                                      ? "quality_dsp_enabled"
+                                      : "quality_" + parts[3];
+                ok = setSetting(cq.chat_id, key,
+                                Json(parts[4] == "1"));
             }
-            bool ok = setSetting(cq.chat_id, "quality_dsp_enabled",
-                                 Json(parts[4] == "1"));
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
             renderQualityScreen(cq);
             return;
         }
@@ -10618,9 +10677,11 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                 cq.chat_id,
                 is_br ? "quality_bitrate_bps" : "quality_frame_ms",
                 Json(static_cast<int64_t>(is_br ? v * 1000 : v)));
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
             renderQualityScreen(cq);
             return;
         }

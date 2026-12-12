@@ -349,6 +349,11 @@ func (r *Registry) SetCache(c *Cache) { r.cache = c }
 func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	start := time.Now()
 	if r.cache != nil {
+		if track, hit := r.cache.GetQuery(query); hit {
+			log.Printf("cache hit: query %q -> track %s (%s), no refetch", query, track.ID, track.Source)
+			LogResolve(ClassifyQuery(query), start, nil)
+			return track, nil
+		}
 		if key, ok := CacheKeyForQuery(query); ok {
 			if track, hit := r.cache.Get(key); hit {
 				LogResolve(ClassifyQuery(query), start, nil)
@@ -374,7 +379,7 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 				r.recordHealth(alt, true)
 				log.Printf("resolve: %s ladder ok for %q", alt, query)
 				if r.cache != nil {
-					r.cache.Put(atrack)
+					r.cache.PutQuery(query, atrack)
 				}
 				LogResolve(alt, start, nil)
 				return atrack, nil
@@ -398,7 +403,7 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	track, err := res.Resolve(ctx, query)
 	r.recordHealth(src, err == nil && track.StreamURL != "")
 	if err == nil && r.cache != nil {
-		r.cache.Put(track)
+		r.cache.PutQuery(query, track)
 	}
 	LogResolve(src, start, err)
 	return track, err

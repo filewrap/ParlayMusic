@@ -377,7 +377,7 @@ int main() {
         bool short_labels = true;
         for (auto& row : qkb)
             for (auto& b : row)
-                if (b.text.size() > 12) short_labels = false;
+                if (b.text.size() > 22) short_labels = false;
         CHECK(short_labels, "quality keyboard: labels fit phone width");
         CHECK(contains(kBotAdded, "Thanks for adding me") &&
                   contains(kBotAdded, "<li>"),
@@ -514,9 +514,9 @@ int main() {
                   contains(card, "7 (voice profile)") &&
                   contains(card, "VBR:</b> off (default)") &&
                   contains(card, "FEC:</b> on (chat setting)") &&
-                  contains(card, "next join"),
+                  contains(card, "apply immediately"),
               "qualityCardText: effective values + source per field + "
-              "next-join note");
+              "live-apply note");
         CHECK(!contains(card, "library currently holds"),
               "qualityCardText: no library note when library == effective");
         q.library.bitrate_bps = 192000;
@@ -528,27 +528,25 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        // 7 rows: presets (3) + bitrates (3+2) + frames (4) +
-        // DSP toggle + reset + back. Short labels, no truncation.
-        CHECK(kb.size() == 7 && kb[0].size() == 3 && kb[1].size() == 3 &&
-                  kb[2].size() == 2 && kb[3].size() == 4,
-              "settingsQualityKeyboard: split rows, short labels");
-        CHECK(kb[0][1].callback_data == "pl:set:quality:preset:high_256k" &&
-                  contains(kb[0][1].text, "High 256k") &&
-                  kb[0][0].text == "Ultra 320k",
-              "settingsQualityKeyboard: preset buttons, current marked");
-        CHECK(kb[2][0].callback_data == "pl:set:quality:br:256" &&
-                  contains(kb[2][0].text, "256k") &&
-                  kb[1][0].text == "128k",
+        // One button per row: bitrate 5 + frame 4 + complexity 3
+        // + DSP/VBR/FEC/DTX toggles + reset + back = 18 rows.
+        CHECK(kb.size() == 18 && kb[0].size() == 1 && kb[5].size() == 1,
+              "settingsQualityKeyboard: one button per row");
+        CHECK(kb[3][0].callback_data == "pl:set:quality:br:256" &&
+                  contains(kb[3][0].text, "256k"),
               "settingsQualityKeyboard: bitrate buttons, current marked");
-        CHECK(kb[3][2].callback_data == "pl:set:quality:fr:40" &&
-                  contains(kb[3][2].text, "40ms"),
+        CHECK(kb[7][0].callback_data == "pl:set:quality:fr:40" &&
+                  contains(kb[7][0].text, "40ms"),
               "settingsQualityKeyboard: frame buttons, current marked");
-        CHECK(kb[4][0].callback_data == "pl:set:quality:dsp:0" &&
-                  contains(kb[4][0].text, "DSP: On"),
+        CHECK(kb[12][0].callback_data == "pl:set:quality:dsp:0" &&
+                  contains(kb[12][0].text, "DSP: On"),
               "settingsQualityKeyboard: dsp toggle offers off while on");
-        CHECK(kb[5][0].callback_data == "pl:set:quality:reset" &&
-                  kb[6][0].callback_data == "pl:set:main",
+        CHECK(kb[13][0].callback_data.rfind("pl:set:quality:vbr:", 0) == 0 &&
+                  kb[14][0].callback_data.rfind("pl:set:quality:fec:", 0) == 0 &&
+                  kb[15][0].callback_data.rfind("pl:set:quality:dtx:", 0) == 0,
+              "settingsQualityKeyboard: vbr/fec/dtx buttons exist");
+        CHECK(kb[16][0].callback_data == "pl:set:quality:reset" &&
+                  kb[17][0].callback_data == "pl:set:main",
               "settingsQualityKeyboard: reset + back to settings");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",

@@ -1032,6 +1032,7 @@ struct CardTrack {
     std::string source;      // raw source id (jiosaavn/netease/...)
     std::string next_title;  // escaped up-next title / autoplay note
     int64_t requester_id = 0;  // for the nested profile button
+    std::string quality_line;  // e.g. "320k \u00B7 40ms \u00B7 DSP on"
 };
 
 // Pretty source label for cards.
@@ -1064,8 +1065,10 @@ inline std::string nowPlayingText(const CardTrack& t) {
     // caption path strips <p> back to newlines (see
     // downgradeHeadingsForClassic), so photo captions keep working.
     std::string out =
-        "<h2>Playing</h2>"
-        "<p><b>▫ Track:</b> " + trackLink(t) + "</p>";
+        "<h2>Playing</h2>";
+    if (!t.quality_line.empty())
+        out += "<p><b>" + t.quality_line + "</b></p>";
+    out += "<p><b>▫ Track:</b> " + trackLink(t) + "</p>";
     if (!t.artist.empty())
         out += "<p><b>▫ Artist:</b> " + t.artist + "</p>";
     out += "<p><b>▫ Duration:</b> " + t.duration + "</p>";
@@ -2179,42 +2182,66 @@ inline std::string qualityCardText(const QualityInfo& q) {
         out += "\n<i>Note: the encoder library currently holds " +
                bitrate(q.library.bitrate_bps) + " / " +
                std::to_string(q.library.frame_ms) +
-               " ms; the values above take effect on next join.</i>\n";
+               " ms; applying live now.</i>\n";
     }
     if (q.active_call) {
         out += "\n<i>A call is live in this chat right now.</i>\n";
     }
-    out += "\n<i>Changes apply on next join — a running call keeps its "
-           "current encoder settings.</i>";
+    out += "\n<i>Changes apply immediately — a live call rejoins "
+           "with the new settings and the song resumes from the "
+           "same position.</i>";
     // Explanations dropdown (user order 2026-12-12): what each
     // setting does, plain words, collapsed by default.
     out +=
         "\n<details><summary>What do these settings do?</summary>"
+        "<p>Tap any value button below to change it. The change "
+        "applies immediately: if a song is playing, the call "
+        "rejoins with the new settings and the song resumes from "
+        "the same position. Reset clears every choice back to "
+        "defaults.</p>"
         "<p><b>DSP:</b> Parlay's own audio processing. On = the "
         "settings below shape the sound. Off = plain stock encoder, "
-        "every setting below is ignored.</p>"
+        "every setting below is ignored. Change: the DSP On/Off "
+        "button.</p>"
         "<p><b>Bitrate:</b> how much audio data is sent every "
-        "second. Higher (320k) = clearer, fuller sound, uses more "
-        "data. Lower (128k) = lighter on weak networks, slightly "
-        "flatter sound. 192k is the balanced pick.</p>"
-        "<p><b>Frame size:</b> how big each audio packet is. "
-        "Smaller (10ms) = lower delay, more packets. Bigger (60ms) "
-        "= fewer packets, a little more delay. 20ms suits voice "
-        "chats best.</p>"
+        "second — the single row of 128k to 320k buttons. Higher "
+        "(320k) = clearer, fuller sound, uses more data. Lower "
+        "(128k) = lighter on weak networks, slightly flatter "
+        "sound. 192k is the balanced pick. Change: tap a bitrate "
+        "button; the green ticked one is active.</p>"
+        "<p><b>Frame size (ms):</b> the length of each small "
+        "chunk of audio the encoder packs and sends. Think of "
+        "it as parcel size: 10ms = many tiny parcels — the "
+        "sound arrives with the least delay, but more parcels "
+        "means more overhead and a weak network drops them more "
+        "easily, causing gaps. 20ms = the standard parcel, best "
+        "balance of delay and stability for voice chats. 40ms "
+        "and 60ms = fewer, bigger parcels — less overhead and "
+        "steadier on bad networks, but each parcel takes longer "
+        "to fill, so you hear everything a little later and a "
+        "lost parcel cuts a bigger hole in the sound. For music "
+        "in a voice chat, 20ms is the safe pick; try 40ms only "
+        "if the sound keeps breaking up. Change: tap a frame "
+        "button (10/20/40/60ms).</p>"
         "<p><b>Complexity:</b> how hard the encoder works to "
         "squeeze quality out of the bitrate. 10 = best quality, "
-        "more CPU. Lower = lighter on the server, slightly worse "
-        "sound.</p>"
-        "<p><b>VBR:</b> variable bitrate. On = quiet parts use "
-        "less data, loud parts get more — better quality for the "
-        "same average. Off = one fixed rate all the time.</p>"
-        "<p><b>FEC:</b> forward error correction. On = extra "
-        "repair data rides along so lost packets on a bad network "
-        "cause fewer glitches, at a small quality cost. Off = "
-        "every bit goes to the sound itself.</p>"
-        "<p><b>DTX:</b> discontinuous transmission. On = silence "
-        "is barely sent, saving data during quiet parts. Off = "
-        "audio is sent continuously, silence included.</p>"
+        "more CPU. Change: Complexity buttons below.</p>"
+        "<p><b>VBR:</b> variable bitrate, on by default. On = "
+        "quiet parts use less data, loud parts get more — "
+        "better quality for the same average. Off = one fixed "
+        "rate all the time. Change: VBR On/Off button below.</p>"
+        "<p><b>FEC:</b> forward error correction, off by "
+        "default. On = extra repair data rides along so lost "
+        "packets on a bad network cause fewer glitches, at a "
+        "small quality cost. Off (default) = every bit goes to "
+        "the sound itself, best quality on a normal network. "
+        "Change: FEC On/Off button below.</p>"
+        "<p><b>DTX:</b> discontinuous transmission, off by "
+        "default. On = silence is barely sent, saving data "
+        "during quiet parts — built for voice calls with long "
+        "pauses, not music. Off (default) = audio is sent "
+        "continuously, silence included, so quiet song parts "
+        "never get cut. Change: DTX On/Off button below.</p>"
         "</details>";
     return out;
 }
@@ -2245,57 +2272,42 @@ inline std::string cbSetQualityDsp(bool enabled) {
 // screen from either entry point.
 inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
     using B = InlineButton;
-    struct QualityPreset {
-        const char* name;
-        int kbps;
-        const char* label;
-    };
-    static const QualityPreset kQualityPresets[] = {
-        {"ultra_320k", 320, "Ultra 320k"},
-        {"high_256k", 256, "High 256k"},
-        {"standard_192k", 192, "Std 192k"},
-    };
-    // Selected item: tick on the LEFT, green (Success) style
-    // (user order 2026-12-12).
+    // Selected: tick LEFT + green. One button per row, easy to
+    // tap; every setting changeable here (user order 2026-12-12).
+    // ONE bitrate selection — no duplicate preset row.
     auto pick = [](const std::string& label, bool selected,
                    const std::string& data) {
         return B::callback(selected ? "\u2713 " + label : label, data,
                            selected ? ButtonStyle::Success
                                     : ButtonStyle::Default);
     };
-    std::vector<B> presets;
-    for (const QualityPreset& p : kQualityPresets) {
-        presets.push_back(pick(
-            p.label,
-            q.dsp_enabled && q.effective.bitrate_bps == p.kbps * 1000,
-            cbSetQualityPreset(p.name)));
-    }
-    std::vector<B> bitrates;
-    for (int kbps : {128, 160, 192, 256, 320}) {
-        bitrates.push_back(pick(std::to_string(kbps) + "k",
-                                q.effective.bitrate_bps == kbps * 1000,
-                                cbSetQualityBr(kbps)));
-    }
-    std::vector<B> frames;
-    for (int ms : {10, 20, 40, 60}) {
-        frames.push_back(pick(std::to_string(ms) + "ms",
-                              q.effective.frame_ms == ms,
-                              cbSetQualityFr(ms)));
-    }
-    // Rows split so labels never truncate on phone width:
-    // presets 3, bitrates 3+2, frames 4 short labels.
-    std::vector<B> br1(bitrates.begin(), bitrates.begin() + 3);
-    std::vector<B> br2(bitrates.begin() + 3, bitrates.end());
-    return {presets,
-            br1,
-            br2,
-            frames,
-            {B::callback(q.dsp_enabled ? "\u2713 DSP: On" : "DSP: Off",
-                         cbSetQualityDsp(!q.dsp_enabled),
-                         q.dsp_enabled ? ButtonStyle::Success
-                                       : ButtonStyle::Default)},
-            {B::callback("Reset", cbSet("quality:reset"))},
-            {B::callback("Back", kCbSetMain)}};
+    auto toggle = [&](const std::string& name, bool on,
+                      const std::string& key) {
+        return B::callback(
+            (on ? "\u2713 " : "") + name + ": " + (on ? "On" : "Off"),
+            "pl:set:quality:" + key + ":" + (on ? "0" : "1"),
+            on ? ButtonStyle::Success : ButtonStyle::Default);
+    };
+    InlineKeyboard kb;
+    for (int kbps : {128, 160, 192, 256, 320})
+        kb.push_back({pick("Bitrate " + std::to_string(kbps) + "k",
+                           q.effective.bitrate_bps == kbps * 1000,
+                           cbSetQualityBr(kbps))});
+    for (int ms : {10, 20, 40, 60})
+        kb.push_back({pick("Frame size " + std::to_string(ms) + "ms",
+                           q.effective.frame_ms == ms,
+                           cbSetQualityFr(ms))});
+    for (int cx : {5, 8, 10})
+        kb.push_back({pick("Complexity " + std::to_string(cx),
+                           q.effective.complexity == cx,
+                           "pl:set:quality:cx:" + std::to_string(cx))});
+    kb.push_back({toggle("DSP", q.dsp_enabled, "dsp")});
+    kb.push_back({toggle("VBR", q.effective.vbr, "vbr")});
+    kb.push_back({toggle("FEC", q.effective.fec, "fec")});
+    kb.push_back({toggle("DTX", q.effective.dtx, "dtx")});
+    kb.push_back({B::callback("Reset", cbSet("quality:reset"))});
+    kb.push_back({B::callback("Back", kCbSetMain)});
+    return kb;
 }
 
 // Back-only keyboard for the quality-load failure screen: the user
@@ -2315,13 +2327,11 @@ inline const char* kQualityLoadFailed =
 // a running call keeps its current encoder settings.
 inline const char* kQualityDspOff =
     "Opus DSP off — the encoder now runs stock (no custom Opus "
-    "config applied; bitrate / frame / profile settings are "
-    "ignored until it is turned back on). Applies on next join — "
-    "a running call keeps its current encoder settings.";
+    "config applied; bitrate / frame settings are ignored until "
+    "it is turned back on). Applied immediately.";
 inline const char* kQualityDspOn =
-    "Opus DSP on — the chat's quality settings apply again on "
-    "next join. A running call keeps its current encoder "
-    "settings.";
+    "Opus DSP on — the chat's quality settings apply again, "
+    "immediately.";
 inline const char* kQualityUsage =
     "Usage: /quality — show the audio quality menu.\n"
     "/quality off — turn the Opus DSP off (stock encoder, no "

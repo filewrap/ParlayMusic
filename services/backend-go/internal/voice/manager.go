@@ -2,6 +2,9 @@ package voice
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"path/filepath"
 	"context"
 	"errors"
 	"fmt"
@@ -661,12 +664,79 @@ func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts 
 // No real media format starts with those bytes (MP3 "ID3"/0xFF,
 // FLAC "fLaC", OGG "OggS", WebM 0x1A, MP4 box size + "ftyp",
 // WAV "RIFF").
+// Persistent audio cache: spooled files survive in the data dir
+// keyed by CDN host+path (signature query ignored). Repeat play
+// opens the cached file directly — no refetch (2026-12-12).
+func audioCacheDir() string {
+	if d := os.Getenv("PARLAY_AUDIO_CACHE_DIR"); d != "" {
+		return d
+	}
+	if _, err := os.Stat("/data"); err == nil {
+		return "/data/audio-cache"
+	}
+	return filepath.Join(os.TempDir(), "parlay-audio-cache")
+}
+
+func audioCachePath(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(u.Host + u.Path))
+	return filepath.Join(audioCacheDir(), hex.EncodeToString(sum[:16]))
+}
+
+func persistAudioCache(source, spoolPath string) {
+	dst := audioCachePath(source)
+	if dst == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	in, err := os.Open(spoolPath)
+	if err != nil {
+		return
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err == nil {
+		if st, serr := os.Stat(dst); serr == nil {
+			log.Printf("cache store: audio %s %d bytes", streamURLShort(source), st.Size())
+		}
+	}
+}
+
 func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 	return openSourceAt(ctx, source, 0)
 }
 
 func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		if cp := audioCachePath(source); cp != "" {
+			if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
+				if f, ferr := os.Open(cp); ferr == nil {
+					log.Printf("cache hit: audio %s %d bytes, no refetch", streamURLShort(source), st.Size())
+					return validateMediaStream(ctx, f, source, nil)
+				}
+			}
+		}
 		// The body must outlive the vc.play request deadline: playback
 		// streams for minutes after the handler returns. Detach from
 		// the request context (own 10m cap); the returned reader's
@@ -795,9 +865,13 @@ func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, ca
 	pf := &progressiveAudioFile{file: tmp, path: tmp.Name(), body: r, cancel: cancel}
 	pf.cond = sync.NewCond(&pf.mu)
 	go pf.download(br)
-	// Initial buffer: enough for probe + first frames. Bounded by
-	// the caller's ctx so a stalled CDN fails the bind honestly.
-	if err := pf.waitDownloaded(ctx, initialSpoolBytes); err != nil {
+	// Initial buffer: enough for probe + first frames. Detached
+	// 120s deadline: the caller's ctx (30s advance budget) killed
+	// autoplay binds mid-spool ("spool media: context deadline
+	// exceeded", assistant left VC — 2026-12-12).
+	spoolCtx, spoolCancel2 := context.WithTimeout(context.WithoutCancel(ctx), 120*time.Second)
+	defer spoolCancel2()
+	if err := pf.waitDownloaded(spoolCtx, initialSpoolBytes); err != nil {
 		_ = pf.Close()
 		return nil, fmt.Errorf("open stream: spool media: %w", err)
 	}
@@ -808,11 +882,12 @@ func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, ca
 		// before first frame (live 2026-12-11). Spool the whole
 		// file first — CDN is fast, deadline is 120s — then the
 		// DSP feeder pushes from disk and probe seeks freely.
-		if err := pf.waitDownloaded(ctx, 1<<62); err != nil {
+		if err := pf.waitDownloaded(spoolCtx, 1<<62); err != nil {
 			_ = pf.Close()
 			return nil, fmt.Errorf("open stream: spool mp4: %w", err)
 		}
 		log.Printf("voice: mp4 spool complete %s %d bytes", display, pf.downloadedBytes())
+		go persistAudioCache(source, pf.path)
 	}
 	log.Printf("voice: progressive spool %s buffered %d bytes, download continues", display, pf.downloadedBytes())
 	return pf, nil

@@ -356,26 +356,32 @@ func pickSimilarViaLadder(ctx context.Context, reg *resolver.Registry, last mode
 				cands = append(cands, t)
 			}
 		}
-		if len(cands) >= 8 {
-			break
-		}
 	}
-	if len(cands) == 0 {
-		// Last resort: free-text ladder resolve of artist query.
-		if len(queries) > 0 {
-			if t, err := reg.Resolve(ctx, queries[0]); err == nil &&
-				t.ID != "" && t.ID != last.ID && t.StreamURL != "" {
-				return t, nil
-			}
-		}
-		return model.Track{}, nil
-	}
-	rand.Shuffle(len(cands), func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
+	// JioSaavn candidates first: NetEase picks repeatedly had no
+	// playable URL without login and killed the autoplay chain
+	// (2026-12-12). Shuffle within each source tier.
+	var jsvn, other []model.Track
 	for _, c := range cands {
+		if c.Source == string(resolver.SourceJioSaavn) || strings.HasPrefix(c.ID, "jsvn:") {
+			jsvn = append(jsvn, c)
+		} else {
+			other = append(other, c)
+		}
+	}
+	rand.Shuffle(len(jsvn), func(i, j int) { jsvn[i], jsvn[j] = jsvn[j], jsvn[i] })
+	rand.Shuffle(len(other), func(i, j int) { other[i], other[j] = other[j], other[i] })
+	for _, c := range append(jsvn, other...) {
 		if c.StreamURL != "" {
 			return c, nil
 		}
 		if t, err := reg.ResolveTrack(ctx, c); err == nil && t.StreamURL != "" {
+			return t, nil
+		}
+	}
+	// Last resort: free-text ladder resolve of every query.
+	for _, q := range queries {
+		if t, err := reg.Resolve(ctx, q); err == nil &&
+			t.ID != "" && t.ID != last.ID && !exclude[t.ID] && t.StreamURL != "" {
 			return t, nil
 		}
 	}

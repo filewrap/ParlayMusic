@@ -820,6 +820,7 @@ private:
                                     const std::string& title,
                                     const std::string& artist,
                                     const std::string& bot_username);
+    std::string qualityLine(int64_t chat_id);
     ui_texts::CardTrack cardTrack(const Json& track, int64_t requested_by);
     // Per-chat settings snapshot (backend chat.settings, Q7) +
     // diffed write-back. False when a backend write failed.
@@ -834,6 +835,10 @@ private:
     // answers the callback query exactly once first.
     bool fetchQuality(int64_t chat_id, ui_texts::QualityInfo& out);
     void renderQualityScreen(const TgCallbackQuery& cq);
+    // Apply a quality change to the running call immediately
+    // (backend rejoins + resumes same position). No-op when no
+    // call is live. Returns false only on a live-apply failure.
+    bool applyQualityLive(int64_t chat_id);
     bool thumbnailsOn(int64_t chat_id) {
         return settingsFor(chat_id).thumbnails;
     }
