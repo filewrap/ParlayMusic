@@ -307,6 +307,18 @@ impl DecodeSlot {
             }
         }
 
+        // 1b. MP4/M4A: isomp4 probe calls byte_len() and errors
+        // "stream is not seekable" while input is still growing
+        // (byte_len is None until finished), even though BufReader
+        // is seekable. Wait for the feeder to finish pushing the
+        // whole file before probing. Go spools MP4 fully to disk
+        // first, so this wait is just the push of a local file.
+        self.buf.wait_for_bytes(12);
+        let head = self.buf.peek(12);
+        if head.len() >= 8 && &head[4..8] == b"ftyp" {
+            self.buf.wait_finished();
+        }
+
         // 2. Symphonia probe (blocks in BufReader until data/finished).
         let reader = BufReader::new(Arc::clone(&self.buf));
         let source = MediaSourceStream::new(Box::new(reader), Default::default());

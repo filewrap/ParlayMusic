@@ -122,6 +122,23 @@ impl SharedBuf {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).needs_reset
     }
 
+    /// Copy at most  bytes from the start without blocking.
+    pub fn peek(&self, n: usize) -> Vec<u8> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.data[..n.min(st.data.len())].to_vec()
+    }
+
+    /// Block until input finishes or the engine shuts down.
+    /// isomp4 probe needs byte_len(), which is only known once
+    /// finished; probing a still-growing MP4 fails with
+    /// "stream is not seekable" (live 2026-12-12).
+    pub fn wait_finished(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.finished && !st.shutdown {
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn is_finished(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).finished
     }

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1646,6 +1647,8 @@ void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
 
 bool Dispatcher::editPlayStatusError(int64_t chat, int64_t status_id,
                                      const IpcResult& r) {
+    last_voice_error_[chat] = {r.error_message,
+                               (int64_t)std::time(nullptr)};
     std::string title, reason;
     errorCardParts(r, title, reason);
     std::string classic = "<b>" + title + "</b>\n\n" + reason;
@@ -2988,6 +2991,17 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
     if (event == "VoiceError") {
         const Json* msg = data.find("message");
         std::string text = msg ? msg->asString() : "voice error";
+        // One failure, one bubble: if a /play is in flight its IPC
+        // result renders the error on the ack message; if the same
+        // error was just rendered, this event is its duplicate.
+        if (play_status_.count(chat_id)) return;
+        auto dup = last_voice_error_.find(chat_id);
+        if (dup != last_voice_error_.end() &&
+            std::time(nullptr) - dup->second.second < 60 &&
+            (dup->second.first.find(text) != std::string::npos ||
+             text.find(dup->second.first) != std::string::npos))
+            return;
+        last_voice_error_[chat_id] = {text, (int64_t)std::time(nullptr)};
         const Json* code = data.find("code");
         std::string err;
         tg_.sendMessageHtml(

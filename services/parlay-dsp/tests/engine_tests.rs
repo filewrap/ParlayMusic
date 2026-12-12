@@ -804,3 +804,32 @@ fn abi_validation() {
     assert_eq!(unsafe { parlay_dsp_reset_slot(d.handle, 1) }, 0);
 }
 
+
+/// Regression (live 2026-12-12): JioSaavn AAC MP4 pushed in chunks
+/// while pull runs concurrently. isomp4 probe needs byte_len(),
+/// known only after finish_input; probing the still-growing buffer
+/// failed "stream is not seekable" before first frame.
+#[test]
+fn mp4_chunked_push_pull_before_finish() {
+    let dir = tmpdir("mp4chunk");
+    let path = sine_fixture(&dir, "tone.m4a", 44100, 3, "aac");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    let d = Driver::new();
+    let handle = d.handle;
+    let feeder = std::thread::spawn(move || {
+        for chunk in bytes.chunks(32 * 1024) {
+            assert_eq!(
+                unsafe { parlay_dsp_push(handle, 0, chunk.as_ptr(), chunk.len()) },
+                0
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { parlay_dsp_finish_input(handle, 0) }, 0);
+    });
+    let (samples, _) = d.pull_all_f32(400);
+    feeder.join().unwrap();
+    assert!(!samples.is_empty(), "no PCM frames from chunked MP4");
+    assert!(samples.iter().any(|s| *s != 0.0), "frames are silent");
+    let _ = std::fs::remove_dir_all(&dir);
+}

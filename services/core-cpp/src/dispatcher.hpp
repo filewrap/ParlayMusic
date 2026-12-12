@@ -1391,6 +1391,11 @@ private:
         bool has_pending = false;
     };
     std::map<int64_t, PlayStatus> play_status_;
+    // Last voice error rendered per chat (text, epoch seconds).
+    // Backend emits VoiceError AND returns the vc.play IPC error;
+    // without this the user gets two error bubbles for one failure
+    // (live 2026-12-12). Main thread only.
+    std::map<int64_t, std::pair<std::string, int64_t>> last_voice_error_;
     // Pending duplex JoinRequests, drained by processPendingWork().
     struct PendingJoin {
         int64_t chat_id = 0;
