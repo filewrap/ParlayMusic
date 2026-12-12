@@ -478,15 +478,17 @@ inline RichCard roomCard(const std::string& room_name,
                          const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    bool built = card.message.heading(
-        2,
-        rich::rtTexts({rich::rtPlain(room_name + " "),
-                       rich::rtBadge(rich::kBadgeRoom)}),
-        &card.error);
+    bool built = card.message.heading(2, rich::rtPlain(room_name),
+                                      &card.error);
+    if (built)
+        built = card.message.buttonRow(
+            {rich::RichButton::callback(rich::kBadgeRoom, "pl:noop",
+                                        ButtonStyle::Primary)},
+            "left", &card.error);
     if (built && !now_playing.empty())
         built = card.message.paragraph(
-            rich::rtTexts({rich::rtBadge(rich::kBadgeLive),
-                           rich::rtPlain(" " + now_playing)}),
+            rich::rtTexts({rich::rtBold(rich::rtPlain("Now playing: ")),
+                           rich::rtPlain(now_playing)}),
             &card.error);
     if (built && !members.empty()) {
         std::vector<std::vector<RichMessage::TableCell>> rows;

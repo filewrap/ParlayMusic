@@ -13436,9 +13436,14 @@ void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
     std::string room_id = jsonStr(*room, "id");
     std::string kind = jsonStr(*room, "kind");
     std::vector<std::string> members;
+    bool self_member = false;
     if (const Json* list = jsonField(*room, "members")) {
         for (const auto& m : list->asArray()) {
+            int64_t mid = m.find("user_id") ? m.find("user_id")->asInt() : 0;
+            if (mid == ctx.message.from.id) self_member = true;
             std::string name = jsonStr(m, "first_name");
+            if (name.empty() && mid != 0)
+                name = tg_.getUserMention(mid);  // full name, never UID
             std::string role = jsonStr(m, "role");
             if (!name.empty())
                 members.push_back(name + (role.empty() ? "" : " (" + role + ")"));
@@ -13458,8 +13463,10 @@ void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
     // Join/leave block buttons act as the presser (owner 0 = any
     // verified human; the backend still gates admission).
     Json join_payload = Json::objectOf({{"room_id", Json(room_id)}});
-    std::string join_cb = listenRoomCallback(0, "join_room", join_payload);
-    std::string leave_cb = listenRoomCallback(0, "leave_room", join_payload);
+    std::string join_cb = self_member
+        ? "" : listenRoomCallback(0, "join_room", join_payload);
+    std::string leave_cb = self_member
+        ? listenRoomCallback(0, "leave_room", join_payload) : "";
     rich_ui::RichCard card = rich_ui::roomCard(
         name, members, now_playing, join_cb, leave_cb, classic);
     InlineKeyboard kb;
@@ -13470,10 +13477,16 @@ void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
     const Json* perms = jsonField(*room, "permissions");
     bool can_control = perms && perms->find("control") &&
                        perms->find("control")->asBool();
-    if (can_control) {
+    std::string pb_status;
+    if (const Json* pb = jsonField(*room, "playback"))
+        pb_status = jsonStr(*pb, "status");
+    if (can_control && !now_playing.empty()) {
         std::vector<InlineButton> row;
         const std::pair<const char*, const char*> verbs[] = {
-            {"❚❚ Pause", "pause"}, {"▸ Resume", "resume"}, {"▸▸❙ Skip", "skip"}};
+            pb_status == "paused"
+                ? std::pair<const char*, const char*>{"▸ Resume", "resume"}
+                : std::pair<const char*, const char*>{"❚❚ Pause", "pause"},
+            {"▸▸❙ Skip", "skip"}};
         for (const auto& [label, verb] : verbs) {
             Json payload = Json::objectOf({{"room_id", Json(room_id)},
                                            {"verb", Json(verb)}});
