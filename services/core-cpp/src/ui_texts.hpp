@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1595,10 +1596,31 @@ inline std::string playTooLongText(int minutes) {
 // /play ack (user order 2026-12-12): ONE emoji reply the moment
 // /play lands; find/join/play all happen in background with no
 // step narration, then that same message is edited into the
-// Now Playing (or queued / error) card. Star-struck, not the
-// music note (user order 2026-12-12): 🤩 is in Telegram's native
-// animated-emoji set, so a lone 🤩 message animates in clients.
-inline const char* kPlayAckEmoji = "🤩";
+// Now Playing (or queued / error) card. MANY different emojis,
+// a different one each time (user correction 2026-12-12) — never
+// the music note, never heart-eyes. Every pool entry is in
+// Telegram's native animated-emoji set, so a lone emoji message
+// animates in clients.
+inline const char* kPlayAckEmojis[] = {
+    "🤩", "🔥", "🥳", "😎", "🤯", "👻",
+    "🎉", "🎊", "🤣", "🙃", "😜", "👏",
+};
+inline constexpr size_t kPlayAckEmojiCount =
+    sizeof(kPlayAckEmojis) / sizeof(kPlayAckEmojis[0]);
+
+// Random ack emoji for a chat, never repeating the previous ack
+// in that same chat.
+inline const char* nextPlayAckEmoji(int64_t chat_id) {
+    static std::map<int64_t, size_t> last_by_chat;
+    static std::mt19937 rng{std::random_device{}()};
+    size_t pick = std::uniform_int_distribution<size_t>(
+        0, kPlayAckEmojiCount - 1)(rng);
+    auto it = last_by_chat.find(chat_id);
+    if (it != last_by_chat.end() && pick == it->second)
+        pick = (pick + 1) % kPlayAckEmojiCount;
+    last_by_chat[chat_id] = pick;
+    return kPlayAckEmojis[pick];
+}
 
 // /mix lifecycle (TgMusicBot mix.go): usage when there is no query
 // and nothing playing to seed from; the fetching line while the

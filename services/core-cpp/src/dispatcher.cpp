@@ -3611,8 +3611,9 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // plays keep the legacy synchronous path: silence covers the
     // success outcome, and a status message would be visible output.
     if (!ctx.silent_success) {
-        int64_t status_id = sendPlayStatus(ctx, vcTarget(ctx),
-                                           ui_texts::kPlayAckEmoji);
+        int64_t status_id = sendPlayStatus(
+            ctx, vcTarget(ctx),
+            ui_texts::nextPlayAckEmoji(vcTarget(ctx)));
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
                                    ctx.message.from.id, status_id);
@@ -3950,7 +3951,8 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
     // wait visible. Silent plays skip the status (legacy path).
     int64_t status_id = 0;
     if (!ctx.silent_success)
-        status_id = sendPlayStatus(ctx, chat, ui_texts::kPlayAckEmoji);
+        status_id = sendPlayStatus(ctx, chat,
+                                   ui_texts::nextPlayAckEmoji(chat));
     std::string saved, err;
     if (!tg_.downloadFile(file_id, cfg_.data_dir + "/replied", saved, err)) {
         if (status_id > 0) {
@@ -4242,7 +4244,7 @@ void Dispatcher::onMix(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kMixUsage);
         return;
     }
-    int64_t fetching = reply(ctx, ui_texts::kPlayAckEmoji);
+    int64_t fetching = reply(ctx, ui_texts::nextPlayAckEmoji(chat));
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
         {"query", Json(query)},
