@@ -1456,6 +1456,8 @@ private:
     // routed to the chat they belong to (live-voice speaker
     // detection). Main thread only.
     std::map<int32_t, int64_t> group_call_chats_;
+    std::map<int64_t, int64_t> vc_participant_count_;
+    std::map<int64_t, int64_t> vc_empty_since_;
     // user_id -> display name cache for participant feed
     // (getUserMention is a TDLib round-trip; speaking toggles
     // must not pay it every time).

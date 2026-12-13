@@ -9439,6 +9439,36 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
         if (upd.is_joined) body.set("unavailable_reason", Json(""));
     }
     vcCall(fake, "activity.update", body);
+    // Empty VC rule: do not leave instantly. Leave at song end,
+    // or 2-minute deadline if song longer. Clear state/card.
+    if (upd.participant_count > 0)
+        vc_participant_count_[chat_id] = upd.participant_count;
+    if (upd.is_active && upd.is_joined && upd.participant_count == 1 &&
+        !vc_empty_since_.count(chat_id)) {
+        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        vc_empty_since_[chat_id] = now;
+        Json np, track;
+        int64_t wait_sec = 120;
+        if (nowPlaying(chat_id, np, track)) {
+            int64_t dur = track.find("duration_sec") ? track.find("duration_sec")->asInt() : 0;
+            int64_t pos = np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+            if (dur > pos) wait_sec = std::min<int64_t>(120, dur - pos);
+        }
+        std::thread([this, chat_id, now, wait_sec]() {
+            std::this_thread::sleep_for(std::chrono::seconds(wait_sec));
+            auto it = vc_empty_since_.find(chat_id);
+            if (it == vc_empty_since_.end() || it->second != now) return;
+            if (vc_participant_count_[chat_id] > 1) return;
+            vc_empty_since_.erase(it);
+            CommandContext ctx; ctx.message.chat.id = chat_id;
+            vcCall(ctx, "stop", Json::objectOf({{"chat_id", Json(chat_id)}}));
+            setCallActive(chat_id, false);
+            int64_t cid = 0; bool ph = false;
+            if (cardInfo(chat_id, cid, ph)) tg_.deleteMessage(chat_id, cid);
+        }).detach();
+    }
+    if (upd.participant_count > 1) vc_empty_since_.erase(chat_id);
 }
 
 void Dispatcher::handleGroupCallParticipant(
