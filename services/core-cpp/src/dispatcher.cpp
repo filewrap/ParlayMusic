@@ -388,6 +388,8 @@ void Dispatcher::registerCommands() {
     // Search / download / radio / share / engine.
     add({"search"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onSearch(c); });
+    add({"genre", "genres"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onGenre(c); });
     add({"download"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onDownload(c); });
     add({"radio"}, Scope::Any, Perm::Everyone,
@@ -5587,6 +5589,67 @@ void Dispatcher::onSearch(const CommandContext& ctx) {
     }
     store_.set("searchcool:" + std::to_string(ctx.message.from.id),
                std::to_string(now_s));
+    // Typed search (lemonic createSearchResults): /search album|
+    // playlist|artist <query> lists Deezer collections; tapping one
+    // opens its tracklist card (pl:search:col:...).
+    {
+        std::string first = lowerStr(query.substr(0, query.find(' ')));
+        if ((first == "album" || first == "playlist" ||
+             first == "artist") &&
+            query.size() > first.size()) {
+            std::string rest = trim(query.substr(first.size()));
+            if (!rest.empty()) {
+                Json tbody = Json::objectOf({
+                    {"query", Json(rest)},
+                    {"type", Json(first)},
+                    {"limit", Json(static_cast<int64_t>(10))},
+                });
+                IpcResult tr = ipc_.post("search", tbody, 20);
+                if (!tr.ok) {
+                    replyError(ctx, tr);
+                    return;
+                }
+                const Json* cols = tr.data.find("collections");
+                if (!cols || cols->size() == 0) {
+                    replyHtml(ctx, ui_texts::kSearchNoResults);
+                    return;
+                }
+                std::string text = "<b>" + first + " results for " +
+                                   ui_texts::htmlEscape(rest) +
+                                   "</b> (Deezer)\n";
+                InlineKeyboard kb;
+                int i = 0;
+                for (const auto& c : cols->asArray()) {
+                    ++i;
+                    std::string title = c.find("title")
+                                            ? c.find("title")->asString()
+                                            : "";
+                    std::string artist = c.find("artist")
+                                             ? c.find("artist")->asString()
+                                             : "";
+                    std::string cid =
+                        c.find("id") ? c.find("id")->asString() : "";
+                    text += std::to_string(i) + ". <b>" +
+                            ui_texts::htmlEscape(title) + "</b>";
+                    if (!artist.empty())
+                        text += " — " + ui_texts::htmlEscape(artist);
+                    if (const Json* tc = c.find("track_count");
+                        tc && tc->asInt() > 0)
+                        text += " (" + std::to_string(tc->asInt()) +
+                                " tracks)";
+                    text += "\n";
+                    std::string label = std::to_string(i) + ". " + title;
+                    if (label.size() > 48) label = label.substr(0, 48);
+                    kb.push_back({InlineButton::callback(
+                        label,
+                        "pl:search:col:" + first + ":" + cid + ":" +
+                            std::to_string(ctx.message.from.id))});
+                }
+                replyKb(ctx, text, kb);
+                return;
+            }
+        }
+    }
     // Optional source prefix: ne: -> NetEase, else vc-ts (all sources).
     bool netease = query.rfind("ne:", 0) == 0 ||
                    query.rfind("netease:", 0) == 0;
@@ -5629,6 +5692,201 @@ void Dispatcher::onSearch(const CommandContext& ctx) {
                  searchResultsText(q, *results, 1)));
     if (msg > 0)
         storeSearchSession(ctx.message.from.id, q, *results, msg);
+}
+
+
+// --- /genre + typed collections (port group C, items 19/24) --------
+// beetube genre/latest browse + lemonic typed album/playlist search,
+// over the backend's Deezer-backed search.query typed modes.
+
+void Dispatcher::onGenre(const CommandContext& ctx) {
+    std::string arg = trim(ctx.args);
+    IpcResult r = ipc_.post(
+        "search",
+        Json::objectOf({{"type", Json("genres")},
+                        {"query", Json("")}}),
+        20);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* genres = r.data.find("genres");
+    if (!genres || genres->size() == 0) {
+        replyHtml(ctx, ui_texts::kSearchNoResults);
+        return;
+    }
+    if (!arg.empty()) {
+        // /genre <name|id>: straight to that genre's chart tracks.
+        std::string want = lowerStr(arg);
+        for (const auto& g : genres->asArray()) {
+            std::string name =
+                g.find("name") ? g.find("name")->asString() : "";
+            int64_t gid = g.find("id") ? g.find("id")->asInt() : 0;
+            if (lowerStr(name) == want ||
+                std::to_string(gid) == arg) {
+                TgCallbackQuery cq;
+                cq.chat_id = ctx.message.chat.id;
+                cq.from = ctx.message.from;
+                cq.has_message = false;
+                cbSearch(cq, {"pl", "search", "genre",
+                              std::to_string(gid),
+                              std::to_string(ctx.message.from.id)});
+                return;
+            }
+        }
+        replyHtml(ctx, "Unknown genre. Send /genre for the list.");
+        return;
+    }
+    std::string text = "<b>Genres</b> (Deezer charts)\nTap one for its top tracks.";
+    InlineKeyboard kb;
+    std::vector<InlineButton> row;
+    for (const auto& g : genres->asArray()) {
+        std::string name =
+            g.find("name") ? g.find("name")->asString() : "";
+        int64_t gid = g.find("id") ? g.find("id")->asInt() : 0;
+        if (name.empty() || gid == 0) continue;
+        row.push_back(InlineButton::callback(
+            name, "pl:search:genre:" + std::to_string(gid) + ":" +
+                      std::to_string(ctx.message.from.id)));
+        if (row.size() == 2) {
+            kb.push_back(row);
+            row.clear();
+        }
+    }
+    if (!row.empty()) kb.push_back(row);
+    replyKb(ctx, text, kb);
+}
+
+bool Dispatcher::renderCollectionCard(const TgCallbackQuery& cq,
+                                      const std::string& kind,
+                                      const std::string& id) {
+    Json body = Json::objectOf({
+        {"type", Json("collection")},
+        {"kind", Json(kind)},
+        {"id", Json(id)},
+        {"query", Json("")},
+        {"limit", Json(static_cast<int64_t>(50))},
+    });
+    IpcResult r = ipc_.post("search", body, 20);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return false;
+    }
+    const Json* col = r.data.find("collection");
+    const Json* results = r.data.find("results");
+    std::string title = col && col->find("title")
+                            ? col->find("title")->asString()
+                            : kind;
+    std::string artist = col && col->find("artist")
+                             ? col->find("artist")->asString()
+                             : "";
+    if (!results || results->size() == 0) {
+        answerCb(cq, ui_texts::kSearchNoResults, true);
+        return false;
+    }
+    std::string text = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+    if (!artist.empty())
+        text += " — " + ui_texts::htmlEscape(artist);
+    text += "\n" + kind + " · " +
+            std::to_string(results->size()) + " tracks (Deezer)\n";
+    int i = 0;
+    for (const auto& t : results->asArray()) {
+        ++i;
+        if (i > 20) {
+            text += "… and " +
+                    std::to_string(results->size() - 20) + " more\n";
+            break;
+        }
+        std::string tt =
+            t.find("title") ? t.find("title")->asString() : "";
+        std::string ta =
+            t.find("artist") ? t.find("artist")->asString() : "";
+        text += std::to_string(i) + ". " + ui_texts::htmlEscape(tt);
+        if (!ta.empty()) text += " — " + ui_texts::htmlEscape(ta);
+        text += "\n";
+    }
+    std::string uid = std::to_string(cq.from.id);
+    InlineKeyboard kb = {
+        {InlineButton::callback(
+             "Play all",
+             "pl:search:playall:" + kind + ":" + id + ":" + uid,
+             ButtonStyle::Primary),
+         InlineButton::callback(
+             "Download all",
+             "pl:search:dlall:" + kind + ":" + id + ":" + uid)}};
+    InlineKeyboard nums =
+        searchResultsKeyboard(cq.from.id, title, *results, 1);
+    for (auto& row : nums) kb.push_back(row);
+    // Number picks resolve through the search session.
+    storeSearchSession(cq.from.id, title, *results, cq.message_id);
+    if (cq.has_message) {
+        editCbCard(cq, text, kb);
+    } else {
+        CommandContext ctx;
+        ctx.message.chat.id = cq.chat_id;
+        ctx.message.from = cq.from;
+        replyKb(ctx, text, kb);
+    }
+    answerCb(cq, "");
+    return true;
+}
+
+// Download-all for a Deezer album/playlist/artist (lemonic
+// spotifyHandlers download-all shape): one ZIP, honest failures.
+void Dispatcher::deliverDeezerCollection(const TgCallbackQuery& cq,
+                                         const std::string& kind,
+                                         const std::string& id,
+                                         const std::string& mode) {
+    Json body = Json::objectOf({
+        {"kind", Json(kind)},
+        {"id", Json(id)},
+        {"mode", Json(mode)},
+        {"requested_by", Json(cq.from.id)},
+        {"chat_id", Json(cq.chat_id)},
+    });
+    IpcResult r = ipc_.post("download/deezer", body, 300);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return;
+    }
+    const Json* count = r.data.find("count");
+    int total = count ? static_cast<int>(count->asInt()) : 0;
+    const Json* failed = r.data.find("failed");
+    int nfailed = failed ? static_cast<int>(failed->size()) : 0;
+    std::string note = std::to_string(total) + " tracks";
+    if (nfailed > 0)
+        note += ", " + std::to_string(nfailed) + " failed";
+    if (const Json* tr = r.data.find("truncated");
+        tr && tr->asBool())
+        note += " (capped at 50)";
+    if (mode == "files") {
+        const Json* files = r.data.find("file_paths");
+        int sent = 0;
+        if (files) {
+            for (const auto& f : files->asArray()) {
+                std::string fp = f.asString();
+                std::string err;
+                if (!fp.empty() && std::filesystem::exists(fp) &&
+                    tg_.sendAudioFile(cq.chat_id, fp, "", &err) >= 0)
+                    ++sent;
+            }
+        }
+        answerCb(cq, "Sent " + std::to_string(sent) + " of " + note +
+                         ".");
+        return;
+    }
+    const Json* path = r.data.find("file_path");
+    std::string zip = path ? path->asString() : "";
+    if (zip.empty() || !std::filesystem::exists(zip)) {
+        answerCb(cq, "The ZIP file is not available.", true);
+        return;
+    }
+    std::string err;
+    if (tg_.sendFile(cq.chat_id, zip, "", &err) < 0) {
+        answerCb(cq, err, true);
+        return;
+    }
+    answerCb(cq, "Downloaded " + note + ".");
 }
 
 void Dispatcher::onDownload(const CommandContext& ctx) {
@@ -5872,6 +6130,25 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
         edit_progress(text, InlineKeyboard{});
         return;
     }
+    // beetube chat_music_download off (group chats): deliver a link
+    // card instead of the audio file. No URL = say so plainly,
+    // never silently send the file anyway.
+    if (ctx.message.chat.id < 0 &&
+        !settingsFor(ctx.message.chat.id).chat_music_download) {
+        std::string link =
+            track && track->find("url") ? track->find("url")->asString()
+                                        : "";
+        std::string text = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+        if (!artist.empty())
+            text += " — " + ui_texts::htmlEscape(artist);
+        text += "\nMusic download in chat is off for this chat.";
+        if (!link.empty())
+            text += "\n<a href=\"" + link + "\">Open track</a>";
+        else
+            text += "\nNo external link is available for this track.";
+        edit_progress(text, InlineKeyboard{});
+        return;
+    }
     // Deliver the file with the Music163bot caption (§8), then offer
     // the FX picker on its own message.
     std::string caption =
@@ -6026,6 +6303,108 @@ void Dispatcher::deepLinkDownload(const CommandContext& ctx,
         return;
     }
     edit_progress(ui_texts::kDlSuccess);
+}
+
+// Chosen inline result upgrade (lemonic chosen_inline_result.ts):
+// the sent article (no stream URL at search time) is edited in
+// place into the real audio file once downloaded. Results that
+// already carried audio, results without an inline_message_id
+// (no keyboard), and unknown ids are left exactly as sent — the
+// article + deep-link button remain the honest fallback. The
+// download runs on a worker thread; the edit is queued onto the
+// pump thread like finishDownload.
+void Dispatcher::handleChosenInlineResult(
+    const TgChosenInlineResult& chosen) {
+    if (chosen.inline_message_id.empty() || chosen.result_id.empty())
+        return;
+    if (isBlUser(chosen.from.id) && !isOwner(chosen.from.id)) return;
+    Json track;
+    std::string url;
+    if (loadInlineTrack(chosen.from.id, chosen.result_id, track)) {
+        std::string stream = track.find("stream_url")
+                                 ? track.find("stream_url")->asString()
+                                 : "";
+        if (!stream.empty()) return;  // already sent as audio
+        url = track.find("url") ? track.find("url")->asString() : "";
+    }
+    if (url.empty()) {
+        if (chosen.result_id.rfind("spotify:", 0) == 0)
+            url = "https://open.spotify.com/track/" +
+                  chosen.result_id.substr(8);
+        else if (chosen.result_id.rfind("yt:", 0) == 0)
+            url = "https://www.youtube.com/watch?v=" +
+                  chosen.result_id.substr(3);
+    }
+    if (url.empty()) return;
+    std::string low = lowerStr(url);
+    bool is_spotify = low.find("spotify.com") != std::string::npos ||
+                      low.rfind("spotify:", 0) == 0;
+    std::string action =
+        is_spotify ? "download/spotify" : "download/youtube";
+    Json body = is_spotify
+                    ? Json::objectOf({
+                          {"url", Json(url)},
+                          {"requested_by", Json(chosen.from.id)},
+                      })
+                    : Json::objectOf({
+                          {"query", Json(url)},
+                          {"requested_by", Json(chosen.from.id)},
+                      });
+    std::string inline_id = chosen.inline_message_id;
+    std::string fallback_title =
+        track.find("title") ? track.find("title")->asString() : "";
+    std::string fallback_artist =
+        track.find("artist") ? track.find("artist")->asString() : "";
+    int64_t fallback_dur = track.find("duration_sec")
+                               ? track.find("duration_sec")->asInt()
+                               : 0;
+    std::thread([this, action, body, inline_id, fallback_title,
+                 fallback_artist, fallback_dur] {
+        IpcResult r = ipc_.post(action, body, 180);
+        std::lock_guard<std::mutex> lk(work_mu_);
+        pending_work_.push_back(
+            [this, r, inline_id, fallback_title, fallback_artist,
+             fallback_dur] {
+                if (!r.ok) {
+                    std::cerr << "[inline] chosen-result upgrade "
+                                 "download failed: "
+                              << r.error_message << "\n";
+                    return;
+                }
+                const Json* oversize = r.data.find("oversize");
+                if (oversize && oversize->asBool()) return;
+                const Json* resp_track = r.data.find("track");
+                const Json* path = r.data.find("file_path");
+                std::string file_path =
+                    path ? path->asString() : "";
+                if (file_path.empty() ||
+                    !std::filesystem::exists(file_path))
+                    return;
+                std::string title =
+                    resp_track && resp_track->find("title")
+                        ? resp_track->find("title")->asString()
+                        : fallback_title;
+                std::string artist =
+                    resp_track && resp_track->find("artist")
+                        ? resp_track->find("artist")->asString()
+                        : fallback_artist;
+                int64_t dur =
+                    resp_track && resp_track->find("duration_sec")
+                        ? resp_track->find("duration_sec")->asInt()
+                        : fallback_dur;
+                std::string caption =
+                    "<b>" + ui_texts::htmlEscape(title) + "</b>";
+                if (!artist.empty())
+                    caption += " - " + ui_texts::htmlEscape(artist);
+                std::string err;
+                if (!tg_.editInlineMessageAudio(
+                        inline_id, file_path, title, artist, dur,
+                        caption, InlineKeyboard{}, &err))
+                    std::cerr << "[inline] chosen-result edit "
+                                 "failed: "
+                              << err << "\n";
+            });
+    }).detach();
 }
 
 // Deliver one Spotify playlist/album pick (cbDl zip / 1by1, §8).
@@ -8156,11 +8535,45 @@ void Dispatcher::onStatus(const CommandContext& ctx) {
     // VC activity line (Parlay _cmd_status -> activity.status_text)
     // as a rich card in groups.
     std::string total = "0";
+    std::string providers_text;
     {
         IpcResult stats = ipc_.post("library.stats", Json::objectOf({}), 10);
         if (stats.ok) {
             if (const Json* n = stats.data.find("cached_songs"))
                 total = std::to_string(n->asInt());
+            // Real provider health (music-bot handlers.py /status):
+            // per-source state from the resolver ladder history +
+            // config checks. Absent = unknown, never "ok".
+            if (const Json* provs = stats.data.find("providers");
+                provs && provs->isArray() && provs->size() > 0) {
+                providers_text = "\n\n<b>Providers</b>";
+                for (const auto& pr : provs->asArray()) {
+                    auto pf = [&](const char* k) {
+                        const Json* v = pr.find(k);
+                        return v ? v->asString() : std::string();
+                    };
+                    std::string state = pf("state");
+                    std::string icon = state == "ok" ? "🟢"
+                                       : state == "degraded" ? "🟡"
+                                       : state == "unconfigured" ? "⚪"
+                                       : state == "unreachable" ? "🔴"
+                                                                : "⚪";
+                    providers_text += "\n" + icon + " <b>" +
+                                      ui_texts::htmlEscape(pf("source")) +
+                                      "</b>: " +
+                                      ui_texts::htmlEscape(state);
+                    if (!pf("detail").empty())
+                        providers_text +=
+                            " — " + ui_texts::htmlEscape(pf("detail"));
+                }
+            } else {
+                providers_text =
+                    "\n\n<b>Providers</b>: unknown (backend did not "
+                    "report health)";
+            }
+        } else {
+            providers_text =
+                "\n\n<b>Providers</b>: unknown (backend unreachable)";
         }
     }
     std::string classic = ui_texts::fmt(
@@ -8169,7 +8582,7 @@ void Dispatcher::onStatus(const CommandContext& ctx) {
          {"chat", std::to_string(ctx.message.chat.id)},
          {"chatCount", "0"},
          {"userID", std::to_string(ctx.message.from.id)},
-         {"userCount", "0"}});
+         {"userCount", "0"}}) + providers_text;
     if (!isGroup(ctx) || assistant_id_ == 0) {
         replyHtml(ctx, classic);
         return;
@@ -8268,43 +8681,80 @@ bool Dispatcher::syncDownloadPrefs(int64_t user_id,
 namespace {
 // Shared /cleanup + pl:cleanup rendering: rich table card with
 // styled Preview / Clean now buttons (step 7).
-rich_ui::RichCard cleanupCard(const Json& d, bool dry_run) {
+rich_ui::RichCard cleanupCard(const Json& d, bool dry_run,
+                              bool audioless = false) {
     auto num = [&](const char* k) {
         const Json* v = d.find(k);
         return std::to_string(v ? v->asInt() : 0);
     };
     std::string classic = "<b>Download Cleanup</b>\n";
     classic += dry_run ? "Preview only — nothing deleted.\n" : "";
-    classic += "Removed: " + num("removed") + " files (" + num("bytes") +
-               " bytes)\nKept: " + num("kept") +
-               "\nIdle threshold: " + num("idle_hours") + " h";
+    if (audioless) {
+        // music-bot audioless release cleanup: folders with no
+        // audio anywhere beneath them (sidecars only).
+        classic += "Audioless folders removed: " + num("dirs_removed") +
+                   "\nSidecar files: " + num("removed") + " (" +
+                   num("bytes") + " bytes)\nKept: " + num("kept");
+        if (const Json* dirs = d.find("dirs"); dirs && dirs->isArray()) {
+            int shown = 0;
+            for (const auto& dir : dirs->asArray()) {
+                if (++shown > 10) {
+                    classic += "\n… and " +
+                               std::to_string(dirs->size() - 10) + " more";
+                    break;
+                }
+                classic += "\n• " +
+                           ui_texts::htmlEscape(dir.asString());
+            }
+        }
+    } else {
+        classic += "Removed: " + num("removed") + " files (" +
+                   num("bytes") + " bytes)\nKept: " + num("kept") +
+                   "\nIdle threshold: " + num("idle_hours") + " h";
+    }
     rich_ui::RichCard card = rich_ui::chartCard(
-        dry_run ? "Download Cleanup (preview)" : "Download Cleanup",
-        {{"Removed", num("removed") + " files"},
-         {"Reclaimed", num("bytes") + " bytes"},
-         {"Kept", num("kept") + " files"},
-         {"Idle threshold", num("idle_hours") + " h"}},
+        audioless ? (dry_run ? "Audioless Cleanup (preview)"
+                             : "Audioless Cleanup")
+                  : (dry_run ? "Download Cleanup (preview)"
+                             : "Download Cleanup"),
+        audioless
+            ? std::vector<std::pair<std::string, std::string>>{
+                  {"Folders removed", num("dirs_removed")},
+                  {"Sidecar files", num("removed")},
+                  {"Reclaimed", num("bytes") + " bytes"},
+                  {"Kept", num("kept")}}
+            : std::vector<std::pair<std::string, std::string>>{
+                  {"Removed", num("removed") + " files"},
+                  {"Reclaimed", num("bytes") + " bytes"},
+                  {"Kept", num("kept") + " files"},
+                  {"Idle threshold", num("idle_hours") + " h"}},
         classic);
-    card.keyboard = {{InlineButton::callback("Preview", "pl:cleanup:dry",
+    std::string prefix = audioless ? "pl:cleanup:audioless:" : "pl:cleanup:";
+    card.keyboard = {{InlineButton::callback("Preview", prefix + "dry",
                                              ButtonStyle::Primary),
-                      InlineButton::callback("Clean now", "pl:cleanup:run",
+                      InlineButton::callback("Clean now", prefix + "run",
                                              ButtonStyle::Danger)}};
     return card;
 }
 }  // namespace
 
 void Dispatcher::onCleanup(const CommandContext& ctx) {
-    // /cleanup [preview] (sudo): reclaim idle orphan downloads
-    // (download.cleanup). Library-indexed files are never touched.
-    bool dry = trim(ctx.args) == "preview" || trim(ctx.args) == "dry";
-    IpcResult r = ipc_.post(
-        "download.cleanup",
-        Json::objectOf({{"dry_run", Json(dry)}}), 30);
+    // /cleanup [preview] (sudo): reclaim idle orphan downloads.
+    // /cleanup audioless [preview]: remove release folders holding
+    // no audio (music-bot cleanup). Library-indexed files and
+    // live-run folders are never touched either way.
+    std::string args = lowerStr(trim(ctx.args));
+    bool audioless = args.rfind("audioless", 0) == 0;
+    bool dry = args.find("preview") != std::string::npos ||
+               args.find("dry") != std::string::npos;
+    Json body = Json::objectOf({{"dry_run", Json(dry)}});
+    if (audioless) body.set("mode", Json("audioless"));
+    IpcResult r = ipc_.post("download.cleanup", body, 60);
     if (!r.ok) {
         reply(ctx, r.error_message);
         return;
     }
-    replyRich(ctx, cleanupCard(r.data, dry));
+    replyRich(ctx, cleanupCard(r.data, dry, audioless));
 }
 
 void Dispatcher::cbCleanup(const TgCallbackQuery& cq,
@@ -8313,20 +8763,24 @@ void Dispatcher::cbCleanup(const TgCallbackQuery& cq,
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    bool dry = parts.size() >= 3 && parts[2] == "dry";
-    if (parts.size() < 3 || (parts[2] != "dry" && parts[2] != "run")) {
+    // pl:cleanup:dry|run (idle) | pl:cleanup:audioless:dry|run
+    bool audioless = parts.size() >= 4 && parts[2] == "audioless";
+    std::string verb = audioless ? parts[3]
+                                 : (parts.size() >= 3 ? parts[2] : "");
+    bool dry = verb == "dry";
+    if (verb != "dry" && verb != "run") {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    IpcResult r = ipc_.post(
-        "download.cleanup",
-        Json::objectOf({{"dry_run", Json(dry)}}), 30);
+    Json body = Json::objectOf({{"dry_run", Json(dry)}});
+    if (audioless) body.set("mode", Json("audioless"));
+    IpcResult r = ipc_.post("download.cleanup", body, 60);
     if (!r.ok) {
         answerCb(cq, r.error_message, true);
         return;
     }
     answerCb(cq, dry ? "Preview updated." : "Cleanup done.");
-    rich_ui::RichCard card = cleanupCard(r.data, dry);
+    rich_ui::RichCard card = cleanupCard(r.data, dry, audioless);
     editCbCard(cq, card.classic_html, card.keyboard);
 }
 
@@ -11475,8 +11929,165 @@ void Dispatcher::cbSearch(const TgCallbackQuery& cq,
             return;
         }
         answerCb(cq, "");
+        // beetube paginate_purge_old: delete the old page message
+        // and send the new page fresh, easing chat scrolling.
+        // Off: edit in place as before.
+        if (cq.chat_id < 0 && cq.has_message &&
+            settingsFor(cq.chat_id).paginate_purge_old) {
+            CommandContext pctx;
+            pctx.message.chat.id = cq.chat_id;
+            pctx.message.from = cq.from;
+            int64_t fresh = replyKb(
+                pctx, searchResultsText(query, results, page),
+                searchResultsKeyboard(req_user, query, results, page));
+            if (fresh > 0) {
+                tg_.deleteMessage(cq.chat_id, cq.message_id);
+                storeSearchSession(req_user, query, results, fresh);
+                return;
+            }
+        }
         editCbCard(cq, searchResultsText(query, results, page),
                    searchResultsKeyboard(req_user, query, results, page));
+        return;
+    }
+    // Typed collections + genre (port group C):
+    // pl:search:col|dlall|playall:<kind>:<id>:<uid>
+    // pl:search:genre:<genre_id>:<uid>
+    if (parts[2] == "col" || parts[2] == "dlall" ||
+        parts[2] == "playall") {
+        if (parts.size() < 6) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        int64_t req_user = 0;
+        try {
+            req_user = std::stoll(parts[5]);
+        } catch (...) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (cq.from.id != req_user) {
+            answerCb(cq, ui_texts::kToastNotAllowed, true);
+            return;
+        }
+        const std::string& kind = parts[3];
+        const std::string& cid = parts[4];
+        if (kind != "album" && kind != "playlist" &&
+            kind != "artist") {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (parts[2] == "col") {
+            renderCollectionCard(cq, kind, cid);
+            return;
+        }
+        if (parts[2] == "dlall") {
+            answerCb(cq, "Downloading…");
+            deliverDeezerCollection(cq, kind, cid, "zip");
+            return;
+        }
+        // playall: group voice chat only.
+        if (cq.chat_id >= 0) {
+            answerCb(cq,
+                     "Play all needs a group voice chat — or use "
+                     "Download all here.",
+                     true);
+            return;
+        }
+        Json body = Json::objectOf({
+            {"type", Json("collection")},
+            {"kind", Json(kind)},
+            {"id", Json(cid)},
+            {"query", Json("")},
+            {"limit", Json(static_cast<int64_t>(50))},
+        });
+        IpcResult r = ipc_.post("search", body, 20);
+        const Json* results = r.ok ? r.data.find("results") : nullptr;
+        if (!results || results->size() == 0) {
+            answerCb(cq,
+                     r.ok ? ui_texts::kSearchNoResults
+                          : r.error_message,
+                     true);
+            return;
+        }
+        CommandContext pctx;
+        pctx.message.chat.id = cq.chat_id;
+        pctx.message.from = cq.from;
+        pctx.command = "play";
+        const Json& first = results->asArray()[0];
+        pctx.args = first.find("url") ? first.find("url")->asString()
+                                      : "";
+        if (pctx.args.empty() && first.find("title"))
+            pctx.args = first.find("title")->asString();
+        onPlay(pctx);
+        int queued = 0;
+        for (size_t i = 1; i < results->size(); ++i) {
+            Json add = Json::objectOf({
+                {"chat_id", Json(cq.chat_id)},
+                {"action", Json("add")},
+                {"track", results->asArray()[i]},
+                {"requested_by", Json(cq.from.id)},
+            });
+            if (vcCall(pctx, "queue", add).ok) ++queued;
+        }
+        answerCb(cq, "Playing first track, queued " +
+                         std::to_string(queued) + " more.");
+        return;
+    }
+    if (parts[2] == "genre") {
+        if (parts.size() < 5) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        int64_t genre_id = 0;
+        int64_t req_user = 0;
+        try {
+            genre_id = std::stoll(parts[3]);
+            req_user = std::stoll(parts[4]);
+        } catch (...) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (cq.from.id != req_user) {
+            answerCb(cq, ui_texts::kToastNotAllowed, true);
+            return;
+        }
+        Json body = Json::objectOf({
+            {"type", Json("genre")},
+            {"genre_id", Json(genre_id)},
+            {"query", Json("")},
+            {"limit", Json(static_cast<int64_t>(20))},
+        });
+        IpcResult r = ipc_.post("search", body, 20);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        const Json* results = r.data.find("results");
+        if (!results || results->size() == 0) {
+            answerCb(cq, ui_texts::kSearchNoResults, true);
+            return;
+        }
+        std::string title = "Genre top tracks";
+        int total_pages =
+            static_cast<int>((results->size() + 9) / 10);
+        (void)total_pages;
+        storeSearchSession(req_user, title, *results, cq.message_id);
+        if (cq.has_message) {
+            editCbCard(cq, searchResultsText(title, *results, 1),
+                       searchResultsKeyboard(req_user, title,
+                                             *results, 1));
+        } else {
+            CommandContext gctx;
+            gctx.message.chat.id = cq.chat_id;
+            gctx.message.from = cq.from;
+            int64_t msg = replyKb(
+                gctx, searchResultsText(title, *results, 1),
+                searchResultsKeyboard(req_user, title, *results, 1));
+            if (msg > 0)
+                storeSearchSession(req_user, title, *results, msg);
+        }
+        answerCb(cq, "");
         return;
     }
     // Pick: pl:search:<n>:<req_user_id>:<track_id>
@@ -12677,6 +13288,46 @@ bool TdLibTelegramSender::answerInlineQuery(
     Json resp = bot_.call(req, 30.0);
     if (resp.isNull()) {
         if (error_out) *error_out = "answerInlineQuery timed out";
+        return false;
+    }
+    if (TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::editInlineMessageAudio(
+    const std::string& inline_message_id, const std::string& file_path,
+    const std::string& title, const std::string& performer,
+    int64_t duration_sec, const std::string& caption,
+    const InlineKeyboard& kb, std::string* error_out) {
+    // TDLib editInlineMessageMedia (Bot API editMessageMedia with
+    // inline_message_id): the new content is a local audio upload.
+    std::string err;
+    Json ft = formattedText(caption, "HTML", err);
+    if (ft.isNull()) ft = formattedText(caption, "", err);
+    Json content = Json::objectOf({
+        {"@type", Json("inputMessageAudio")},
+        {"audio", Json::objectOf({
+            {"@type", Json("inputFileLocal")},
+            {"path", Json(file_path)},
+        })},
+        {"duration", Json(duration_sec)},
+        {"title", Json(title)},
+        {"performer", Json(performer)},
+        {"caption", ft},
+    });
+    Json req = Json::objectOf({
+        {"@type", Json("editInlineMessageMedia")},
+        {"inline_message_id", Json(inline_message_id)},
+        {"input_message_content", content},
+        {"reply_markup", inlineMarkup(kb)},
+    });
+    // Local upload: give TDLib room like sendMessage does.
+    Json resp = bot_.call(req, 300.0);
+    if (resp.isNull()) {
+        if (error_out) *error_out = "editInlineMessageMedia timed out";
         return false;
     }
     if (TdLibClient::isError(resp)) {

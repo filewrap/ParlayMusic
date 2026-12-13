@@ -48,14 +48,26 @@ func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, erro
 // handleDeezer implements download.deezer (§2.2). Without DEEZER_ARL
 // only 30 s previews download (the resolver falls back honestly);
 // with ARL the full track arrives via the native Go ARL client with
-// in-process Blowfish-CBC decryption. Album input -> ZIP of previews
-// (or full tracks with ARL) — the resolver's Download handles one
-// track; an album query resolves to its first track here and the
-// response notes the count honestly via the track itself.
+// in-process Blowfish-CBC decryption. Collection input (kind+id, or
+// a deezer.com album/playlist/artist URL) downloads every track
+// (cap MaxPlaylistTracks) as one ZIP or per-file list — lemonic
+// download-all (port group C item 19), same response shape as
+// download.spotify_playlist.
 func (s *Service) handleDeezer(ctx context.Context, req uds.Request) (any, error) {
 	body, err := decodeDownloadRequest(req)
 	if err != nil {
 		return nil, err
+	}
+	kind, id := strings.ToLower(strings.TrimSpace(body.Kind)), strings.TrimSpace(body.ID)
+	if kind == "" {
+		if ref := resolver.ExtractDeezerURL(body.Query); ref != "" {
+			if k, i, ok := strings.Cut(ref, ":"); ok && k != "track" {
+				kind, id = k, i
+			}
+		}
+	}
+	if kind != "" {
+		return s.handleDeezerCollection(ctx, req, body, kind, id)
 	}
 	if strings.TrimSpace(body.Query) == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required")

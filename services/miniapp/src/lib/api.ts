@@ -1,7 +1,7 @@
 // Ported from Parlay web/lib/api.ts, re-pointed at the unified
 // backend gateway (same origin by default; ?api= overrides for
 // dev). Added: rooms list/create + ML picks (step 4 surface).
-import type { ApiErrorDetail, Auth, PendingReentry, Snapshot, Track } from "./types";
+import type { ApiErrorDetail, Auth, Collection, Discovery, DiscoveryTrack, Genre, LibraryTrack, PendingReentry, SleepTimer, Snapshot, Track } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -120,6 +120,28 @@ export function client(token: string) {
       }),
     compassReset: () => request("/api/compass/reset", { method: "POST", body: "{}" }),
     compassDelete: () => request("/api/compass/delete", { method: "POST", body: "{}" }),
+    discovery: (): Promise<Discovery> => request("/api/discovery"),
+    collection: (
+      kind: string,
+      id: string,
+    ): Promise<{ collection: Collection; tracks: DiscoveryTrack[] }> =>
+      request(`/api/collections/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`),
+    genres: (): Promise<{ genres: Genre[] }> => request("/api/genres"),
+    genreTracks: (id: string): Promise<{ tracks: DiscoveryTrack[] }> =>
+      request(`/api/genres/${encodeURIComponent(id)}/tracks`),
+    favorites: (): Promise<{ favorites: LibraryTrack[] }> => request("/api/favorites"),
+    setFavorite: (track: LibraryTrack, favorite: boolean): Promise<{ favorites: LibraryTrack[] }> =>
+      request("/api/favorites", { method: "POST", body: JSON.stringify({ track, favorite }) }),
+    recent: (): Promise<{ recent: LibraryTrack[] }> => request("/api/recent"),
+    addRecent: (track: LibraryTrack): Promise<{ recent: LibraryTrack[] }> =>
+      request("/api/recent", { method: "POST", body: JSON.stringify({ track }) }),
+    sleep: (roomId: string): Promise<{ sleep: SleepTimer | null }> =>
+      request(`/api/sleep?room_id=${encodeURIComponent(roomId)}`),
+    setSleep: (roomId: string, minutes: number): Promise<{ sleep: SleepTimer | null }> =>
+      request("/api/sleep", {
+        method: "POST",
+        body: JSON.stringify({ room_id: roomId, minutes }),
+      }),
   };
 }
 

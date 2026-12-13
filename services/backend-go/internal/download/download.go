@@ -102,6 +102,12 @@ type downloadRequest struct {
 	URL         string `json:"url"`
 	RequestedBy int64  `json:"requested_by"`
 	Async       bool   `json:"async"`
+	// Collection download-all (port group C item 19): kind+id
+	// (album|playlist|artist) or a Deezer collection URL in query;
+	// mode zip|files, same delivery shape as download.spotify_playlist.
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	Mode string `json:"mode"`
 }
 
 // decodeDownloadRequest decodes a download.* body.

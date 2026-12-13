@@ -50,6 +50,13 @@ func NewNavidromeResolver() *NavidromeResolver {
 // Source implements Resolver.
 func (n *NavidromeResolver) Source() Source { return SourceNavidrome }
 
+// configured reports whether base/user/password are all present
+// (config file or env) — the /status provider-health check.
+func (n *NavidromeResolver) configured() bool {
+	_, _, _, err := n.endpoints()
+	return err == nil
+}
+
 // endpoints returns (base, user, password) or the honest
 // missing-config error naming every missing var. The [backend]
 // navidrome_* values win when Registry.Configure set them; else

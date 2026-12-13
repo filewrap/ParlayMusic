@@ -88,7 +88,9 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 
 | Command | Args | Who | Implements |
 |---|---|---|---|
-| `/search` | `<query>` | E | `search.query` (backend-go; `ne:` → NetEase); numbered buttons (5/row), 10/page pagination, tap-to-play, or reply with the result number (5 s per-user cooldown) |
+| `/search` | `<query>` \| `album\|playlist\|artist <query>` | E | `search.query` (backend-go; `ne:` → NetEase); numbered buttons (5/row), 10/page pagination (purge-old-pages setting deletes the old page), tap-to-play, or reply with the result number (5 s per-user cooldown). Typed form lists Deezer albums/playlists/artists; tapping opens the tracklist card with Play all / Download all (zip) |
+| `/genre` | `[name]` | E | Deezer genre browse: genre buttons → that genre's top tracks as a playable search card |
+| `/cleanup` | `[preview] \| audioless [preview]` | sudo | `download.cleanup`: idle orphan downloads, or `audioless` = release folders holding no audio (sidecars only); library-indexed and live-run folders protected |
 | `/download` | `<song or link>` | admin | `download.youtube` / `download.spotify` / `download.deezer` / `download.tiktok` / `download.navidrome`; in-place progress message, Spotify playlist/album → zip-or-one-by-one picker, lossy-fallback prompt, FX prompt after delivery |
 | `/lyrics` | `[song]` | E | current track → card (chunked at 4096); named song → `.lrc` document with expandable lyric caption (NetEase); when `netease.lyrics` returns `lrc_path` the backend-written file is sent, otherwise the core writes its own stripped copy |
 | `/radio` | `[station]` | admin | `radio.list` (no arg) / `radio.start` + `vc.play` of the stream URL (station) |
@@ -145,7 +147,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/id` | — | E | this chat's id |
 | `/keyboard` | `[on\|off]` | E | persistent reply keyboard |
 | `/about` | — | E | about card |
-| `/status` | — | E | cached-song status (core keeps no song cache — counts are 0); in a group, also the assistant VC activity card (call/membership/transport) |
+| `/status` | — | E | real cached-song count (`library.stats`) + per-provider health (ok/degraded/unconfigured/unreachable/unknown from resolver history + config; Soulseek probed live); in a group, also the assistant VC activity card |
 | `/compass` | `on\|off\|reset\|delete\|count [1-10]\|suggestions` | E | Compass recommendations (step 5): opt-in hourly picks DM'd as a rich card with styled -/+ feedback; `on` needs DM + prior `/start`; inline query `compass` lists picks |
 | `/mood`, `/recs` | — | E | ML companion picks now (`ml.recommend` via backend broker; ml down = honest unavailable) |
 | `/never` | `[artist]` | E | ML never-play preference (`ml.prefs`) |
@@ -274,7 +276,7 @@ a plain audio result, not cached audio — the Track carries no
   yet (same gap as the `/download-settings` row above).
 - Private-bot notice: the string exists but no private-mode config
   exists in core-cpp, so `/start` shows the normal card.
-- `/status` counts are 0: the core keeps no song cache.
+- `/status` counts come from the backend library index; provider states are reported as unknown when the backend does not answer, never as ok.
 - `/play` from replied-to media: implemented — core takes the `file_id` from `reply_to_message` (audio/document/voice/video_note) and plays it through the `vc.play_file` UDS action.
 - `/speed` / `/bass` audio filter: stored per room only, applied by
   nothing yet — the Phase 5 DSP applies them (see
@@ -284,3 +286,29 @@ a plain audio result, not cached audio — the Track carries no
 - `/broadcast` errors file: implemented — failures
   go out as an `errors.txt` attachment via real Bot API `sendDocument`
   (multipart upload); inline list only if the upload itself fails.
+
+## Port group C (2026-12-13, items 17-24)
+
+- Soulseek scorer: over-cap copies (bit depth / sample rate above
+  `MAX_BIT_DEPTH` / `MAX_SAMPLE_RATE_HZ`) are hard-excluded, same
+  recording groups across track-number prefixes at equal duration,
+  and a peer measured slow (default under 50 KB/s sustained,
+  `SLSKD_SLOW_BPS`) is cancelled in slskd and switched, max 2
+  switches per download.
+- Check Again: lemonic tracks still processing now surface the
+  not-available-yet card with the Check Again button.
+- Chosen inline result: an article result sent from inline search
+  is edited in place into the real audio file once downloaded
+  (`editInlineMessageMedia`); failures leave the article + deep
+  link untouched.
+- MiniApp: discovery rails (trending / latest albums / top albums /
+  artists from Deezer charts), album/artist page with queue-all,
+  favorites, recently played, genre browse, and a per-room sleep
+  timer that pauses playback at the deadline (persisted, re-armed
+  on backend restart). API: `GET /api/discovery`,
+  `GET /api/collections/{kind}/{id}`, `GET /api/genres[/{id}/tracks]`,
+  `GET|POST /api/favorites`, `GET|POST /api/recent`,
+  `GET|POST /api/sleep`.
+- Chat toggles now applied: `paginate_purge_old` deletes the old
+  search page while paging; `chat_music_download` off delivers a
+  link card instead of the audio file in group chats.

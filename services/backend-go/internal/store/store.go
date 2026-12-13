@@ -74,6 +74,11 @@ var (
 	bucketMlOutbox = []byte("ml_outbox")
 	bucketMlRecs   = []byte("ml_rec_items")
 	bucketMlMeta   = []byte("ml_meta")
+	// Port group C (Mini App favorites/recent/sleep, ParvatiMusic
+	// webapp.rs): per-user favorites + recently-played lists and
+	// sleep-timer deadlines, keyed fav:<uid> / recent:<uid> /
+	// sleep:<uid>:<room>.
+	bucketMiniAppLibrary = []byte("miniapp_library")
 )
 
 var topBuckets = [][]byte{
@@ -85,6 +90,7 @@ var topBuckets = [][]byte{
 	bucketListenRooms, bucketListenRoomActions, bucketMiniAppSessions,
 	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
+	bucketMiniAppLibrary,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -98,6 +104,7 @@ const (
 	BucketListenCallbacks   = "listenroom_callbacks"
 	BucketDMConsent         = "bot_dm_consent"
 	BucketMembershipCache   = "listenroom_membership"
+	BucketMiniAppLibrary    = "miniapp_library"
 )
 
 var kvBuckets = map[string][]byte{
@@ -108,6 +115,7 @@ var kvBuckets = map[string][]byte{
 	BucketListenCallbacks:   bucketListenCallbacks,
 	BucketDMConsent:         bucketDMConsent,
 	BucketMembershipCache:   bucketMembershipCache,
+	BucketMiniAppLibrary:    bucketMiniAppLibrary,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

@@ -77,10 +77,10 @@ const deezerLegacyURLKey = "jo6aey6haid2Teih"
 // deezerBlowfishIV is the fixed Blowfish-CBC IV 00 01..07.
 var deezerBlowfishIV = []byte{0, 1, 2, 3, 4, 5, 6, 7}
 
-const (
-	deezerAPI     = "https://api.deezer.com"
-	deezerGWLight = "https://www.deezer.com/ajax/gw-light.php"
-)
+// deezerAPI is a var so collections tests can point it at httptest.
+var deezerAPI = "https://api.deezer.com"
+
+const deezerGWLight = "https://www.deezer.com/ajax/gw-light.php"
 
 var deezerURLRe = regexp.MustCompile(`(?:https?://(?:www\.)?deezer\.com/(?:[a-z]{2}/)?)(track|album|playlist|artist)/(\d+)`)
 

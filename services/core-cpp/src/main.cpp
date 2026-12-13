@@ -539,8 +539,24 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         dispatcher.handleInlineQuery(iq);
         return true;
     }
-    // Everything else (message edits, chosen inline results, chat
-    // updates, ...) has no dispatcher entry and is ignored.
+    if (t == "updateNewChosenInlineResult") {
+        // Chosen-result media upgrade (lemonic
+        // chosen_inline_result.ts): article results are edited
+        // into real audio by the dispatcher.
+        parlay::TgChosenInlineResult chosen;
+        const parlay::Json* uid = upd.find("sender_user_id");
+        chosen.from.id = uid ? uid->asInt() : 0;
+        const parlay::Json* query = upd.find("query");
+        chosen.query = query ? query->asString() : "";
+        const parlay::Json* rid = upd.find("result_id");
+        chosen.result_id = rid ? rid->asString() : "";
+        const parlay::Json* imid = upd.find("inline_message_id");
+        chosen.inline_message_id = imid ? imid->asString() : "";
+        dispatcher.handleChosenInlineResult(chosen);
+        return true;
+    }
+    // Everything else (message edits, chat updates, ...) has no
+    // dispatcher entry and is ignored.
     return true;
 }
 

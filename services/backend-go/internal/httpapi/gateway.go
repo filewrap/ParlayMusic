@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/listenroom"
+	"parlay/backend-go/internal/store"
 )
 
 const gatewayMaxBody = 65536
@@ -50,17 +51,23 @@ type CompassHooks interface {
 }
 
 type gatewayState struct {
-	svc       *listenroom.Service
-	botToken  string
-	origins   map[string]bool // empty = same-origin only
-	search    func(ctx context.Context, query string) ([]listenroom.Track, error)
-	compass   CompassHooks
-	ml        MLHooks
-	presence  *listenroom.PresenceTracker
-	limitsMu  sync.Mutex
-	limits    map[string][]time.Time
-	socketsMu sync.Mutex
-	sockets   map[string]map[*gatewaySocket]struct{}
+	svc      *listenroom.Service
+	botToken string
+	origins  map[string]bool // empty = same-origin only
+	search   func(ctx context.Context, query string) ([]listenroom.Track, error)
+	compass  CompassHooks
+	ml       MLHooks
+	// Mini App library (port group C items 22/23): per-user
+	// favorites/recent/sleep persisted in the store; nil until
+	// EnableMiniAppLibrary wires it (handlers answer 501).
+	libraryStore *store.Store
+	sleepMu      sync.Mutex
+	sleepTimers  map[string]*time.Timer
+	presence     *listenroom.PresenceTracker
+	limitsMu     sync.Mutex
+	limits       map[string][]time.Time
+	socketsMu    sync.Mutex
+	sockets      map[string]map[*gatewaySocket]struct{}
 }
 
 type gatewaySocket struct {
@@ -125,6 +132,18 @@ func (s *Server) EnableListenRoom(svc *listenroom.Service, botToken string, orig
 	mux.HandleFunc("POST /api/compass/delete", g.cors(g.authed(g.handleCompassDelete)))
 	mux.HandleFunc("DELETE /api/compass", g.cors(g.authed(g.handleCompassDelete)))
 	mux.HandleFunc("GET /api/ml/picks", g.cors(g.authed(g.handleMLPicks)))
+	// Discovery rails + album page + genre browse (items 22/24) and
+	// favorites/recent/sleep (item 23).
+	mux.HandleFunc("GET /api/discovery", g.cors(g.authed(g.handleDiscovery)))
+	mux.HandleFunc("GET /api/collections/{kind}/{id}", g.cors(g.authed(g.handleCollection)))
+	mux.HandleFunc("GET /api/genres", g.cors(g.authed(g.handleGenres)))
+	mux.HandleFunc("GET /api/genres/{id}/tracks", g.cors(g.authed(g.handleGenreTracks)))
+	mux.HandleFunc("GET /api/favorites", g.cors(g.authed(g.handleFavoritesList)))
+	mux.HandleFunc("POST /api/favorites", g.cors(g.authed(g.handleFavoriteToggle)))
+	mux.HandleFunc("GET /api/recent", g.cors(g.authed(g.handleRecentList)))
+	mux.HandleFunc("POST /api/recent", g.cors(g.authed(g.handleRecentAdd)))
+	mux.HandleFunc("GET /api/sleep", g.cors(g.authed(g.handleSleepGet)))
+	mux.HandleFunc("POST /api/sleep", g.cors(g.authed(g.handleSleepSet)))
 	mux.HandleFunc("GET /api/rooms/{id}/ws", g.handleWS)
 	mux.HandleFunc("OPTIONS /api/{rest...}", g.cors(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

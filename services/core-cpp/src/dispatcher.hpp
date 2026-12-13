@@ -206,6 +206,20 @@ public:
                                    const std::string& switch_pm_text,
                                    const std::string& switch_pm_parameter,
                                    std::string* error_out = nullptr) = 0;
+    // editInlineMessageMedia: replace a sent inline result's media
+    // with a local audio file (chosen-result upgrade, lemonic
+    // chosen_inline_result.ts). Default: unsupported (test doubles
+    // that do not exercise it).
+    virtual bool editInlineMessageAudio(
+        const std::string& inline_message_id, const std::string& file_path,
+        const std::string& title, const std::string& performer,
+        int64_t duration_sec, const std::string& caption,
+        const InlineKeyboard& kb, std::string* error_out = nullptr) {
+        (void)inline_message_id; (void)file_path; (void)title;
+        (void)performer; (void)duration_sec; (void)caption; (void)kb;
+        if (error_out) *error_out = "editInlineMessageMedia unsupported";
+        return false;
+    }
 
     // getFile/download: download a Telegram file by remote file id
     // into the TDLib files dir (synchronous downloadFile); saved_path_out
@@ -330,6 +344,14 @@ public:
                            const std::string& switch_pm_text,
                            const std::string& switch_pm_parameter,
                            std::string* error_out = nullptr) override;
+    bool editInlineMessageAudio(const std::string& inline_message_id,
+                                const std::string& file_path,
+                                const std::string& title,
+                                const std::string& performer,
+                                int64_t duration_sec,
+                                const std::string& caption,
+                                const InlineKeyboard& kb,
+                                std::string* error_out = nullptr) override;
     bool downloadFile(const std::string& file_id,
                       const std::string& dest_dir,
                       std::string& saved_path_out,
@@ -485,6 +507,10 @@ public:
     // Blacklisted users and (under maintenance) non-sudo users get
     // empty results, silently — the same rule as chat auth (§13).
     void handleInlineQuery(const TgInlineQuery& iq);
+    // Chosen inline result (lemonic chosen_inline_result.ts): when
+    // the sent result was an article (no stream URL), download the
+    // track and edit the inline message into real audio in place.
+    void handleChosenInlineResult(const TgChosenInlineResult& chosen);
     // Forward a DM media message to the pending share target (§22).
     // Audio/voice go by file_id with the feedback buttons; other
     // media is forwarded as-is (no send-by-file_id call exists for
@@ -1225,6 +1251,18 @@ private:
     void onLyrics(const CommandContext& ctx);
     // Handlers: search / download / radio / share / engine.
     void onSearch(const CommandContext& ctx);
+    // /genre [name|id]: Deezer genre browse (beetube providers/music.js).
+    void onGenre(const CommandContext& ctx);
+    // Typed collection card (lemonic createSearchResults): fetch
+    // search.query type=collection, render tracklist + Play all /
+    // Download all, store tracks as the search session.
+    bool renderCollectionCard(const TgCallbackQuery& cq,
+                              const std::string& kind,
+                              const std::string& id);
+    void deliverDeezerCollection(const TgCallbackQuery& cq,
+                                 const std::string& kind,
+                                 const std::string& id,
+                                 const std::string& mode);
     void onDownload(const CommandContext& ctx);
     // The blocking download.* POST runs here, on a worker thread —
     // never on the main thread, which must keep pumping TDLib

@@ -41,6 +41,81 @@ type queryRequest struct {
 	Query  string `json:"query"`
 	Source string `json:"source"`
 	Limit  int    `json:"limit"`
+	// Typed modes (port group C items 19/22/24), riding search.query
+	// so no new IPC action is minted:
+	//   type=album|playlist|artist + query -> {collections}
+	//   type=collection + kind + id        -> {collection, results}
+	//   type=discovery                     -> {discovery rails}
+	//   type=genres                        -> {genres}
+	//   type=genre + genre_id              -> {results}
+	// Empty/track = the original track fan-out, unchanged.
+	Type    string `json:"type"`
+	Kind    string `json:"kind"`
+	ID      string `json:"id"`
+	GenreID string `json:"genre_id"`
+}
+
+// handleTypedQuery serves the typed/discovery/genre modes above
+// from the public Deezer API (resolver/collections.go).
+func (s *Service) handleTypedQuery(ctx context.Context, body queryRequest) (any, error) {
+	limit := body.Limit
+	switch body.Type {
+	case "album", "playlist", "artist":
+		if strings.TrimSpace(body.Query) == "" {
+			return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required for typed search")
+		}
+		cols, err := resolver.TypedSearch(ctx, body.Type, body.Query, limit)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		if cols == nil {
+			cols = []resolver.Collection{}
+		}
+		return map[string]any{"collections": cols, "results": []model.Track{},
+			"type": body.Type}, nil
+	case "collection":
+		meta, err := resolver.CollectionMeta(ctx, body.Kind, body.ID)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		tracks, err := resolver.CollectionTracks(ctx, body.Kind, body.ID, limit)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		if tracks == nil {
+			tracks = []model.Track{}
+		}
+		return map[string]any{"collection": meta,
+			"results": s.enrichWithLibrary(tracks), "type": "collection"}, nil
+	case "discovery":
+		d, err := resolver.DiscoveryRails(ctx, limit)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		return map[string]any{"discovery": d, "type": "discovery"}, nil
+	case "genres":
+		genres, err := resolver.Genres(ctx)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		if genres == nil {
+			genres = []resolver.Genre{}
+		}
+		return map[string]any{"genres": genres, "type": "genres"}, nil
+	case "genre":
+		tracks, err := resolver.GenreTracks(ctx, body.GenreID, limit)
+		if err != nil {
+			return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
+		}
+		if tracks == nil {
+			tracks = []model.Track{}
+		}
+		return map[string]any{"results": s.enrichWithLibrary(tracks),
+			"type": "genre", "genre_id": body.GenreID}, nil
+	default:
+		return nil, uds.NewHandlerError(uds.ErrBadRequest,
+			fmt.Sprintf("unknown search type %q (want track|album|playlist|artist|collection|discovery|genres|genre)", body.Type))
+	}
 }
 
 // handleQuery implements search.query (§7.9): fan-out across sources,
@@ -57,6 +132,9 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 		if err := json.Unmarshal(req.Payload, &body); err != nil {
 			return nil, uds.NewHandlerError(uds.ErrBadRequest, fmt.Sprintf("bad search.query request: %v", err))
 		}
+	}
+	if body.Type != "" && body.Type != "track" {
+		return s.handleTypedQuery(ctx, body)
 	}
 	query := body.Query
 	if query == "" {

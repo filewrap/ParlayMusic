@@ -103,3 +103,44 @@ export type YouTubePlayer = {
   getCurrentTime(): number;
   destroy(): void;
 };
+
+// Discovery / library (port group C items 22/23/24). Backend:
+// httpapi/miniapp_library.go over the public Deezer API.
+export type Collection = {
+  kind: "album" | "playlist" | "artist";
+  id: string;
+  title: string;
+  artist?: string;
+  thumbnail?: string;
+  url?: string;
+  track_count?: number;
+  source: string;
+};
+export type DiscoveryTrack = {
+  id: string;
+  title: string;
+  artist?: string;
+  thumbnail?: string;
+  url?: string;
+  duration_sec?: number;
+  source: string;
+};
+export type Discovery = {
+  trending: DiscoveryTrack[];
+  latest: Collection[];
+  albums: Collection[];
+  artists: Collection[];
+};
+export type Genre = { id: string; name: string; thumbnail?: string };
+export type LibraryTrack = {
+  id: string;
+  title: string;
+  artist?: string;
+  thumbnail?: string;
+  source_url?: string;
+  youtube_id?: string;
+  duration?: number;
+  source?: string;
+  at: number;
+};
+export type SleepTimer = { user_id: number; room_id: string; deadline_unix: number };

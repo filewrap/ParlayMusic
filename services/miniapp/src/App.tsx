@@ -21,6 +21,8 @@ import {
   Compass,
   Crown,
   Heart,
+  Library,
+  Moon,
   LoaderCircle,
   LogOut,
   Pause,
@@ -41,7 +43,18 @@ import {
 } from "lucide-react";
 import { ApiError, authenticate, client, quietHour, roomCandidate, trackQuery, websocketUrl } from "./lib/api";
 import { authoritativePosition, formatTime } from "./lib/timeline";
-import type { Auth, ConnectionState, Presence, Snapshot, Track } from "./lib/types";
+import type {
+  Auth,
+  Collection,
+  ConnectionState,
+  Discovery,
+  DiscoveryTrack,
+  Genre,
+  LibraryTrack,
+  Presence,
+  Snapshot,
+  Track,
+} from "./lib/types";
 import YouTubePlayerView from "./components/YouTubePlayer";
 
 const RoomScene = lazy(() => import("./components/RoomScene"));
@@ -85,7 +98,18 @@ export default function App() {
   const [joinId, setJoinId] = useState("");
   const [reentryRequired, setReentryRequired] = useState(false);
   const [reentryPending, setReentryPending] = useState(false);
-  const [panel, setPanel] = useState<"queue" | "people" | "settings" | "picks">("queue");
+  const [panel, setPanel] = useState<"queue" | "people" | "settings" | "picks" | "library">("queue");
+  // Discovery + library (items 22/23/24).
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [favorites, setFavorites] = useState<LibraryTrack[]>([]);
+  const [recent, setRecent] = useState<LibraryTrack[]>([]);
+  const [genres, setGenres] = useState<Genre[]>([]);
+  const [genreName, setGenreName] = useState("");
+  const [genreTracks, setGenreTracks] = useState<DiscoveryTrack[]>([]);
+  const [albumPage, setAlbumPage] = useState<{ collection: Collection; tracks: DiscoveryTrack[] } | null>(null);
+  const [sleepDeadline, setSleepDeadline] = useState<number | null>(null);
+  const pendingQueue = useRef<string[]>([]);
+  const lastRecentId = useRef("");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Track[]>([]);
   const [picks, setPicks] = useState<Track[]>([]);
@@ -110,6 +134,17 @@ export default function App() {
     token.current = session.token;
     setAuth(session);
     return session;
+  }, []);
+
+  const loadLibrary = useCallback(async () => {
+    if (!token.current) return;
+    const activeApi = client(token.current);
+    // Each rail/list is best-effort on its own: one failing source
+    // must not blank the rest of the home screen.
+    activeApi.discovery().then(setDiscovery).catch(() => {});
+    activeApi.favorites().then((o) => setFavorites(o.favorites)).catch(() => {});
+    activeApi.recent().then((o) => setRecent(o.recent)).catch(() => {});
+    activeApi.genres().then((o) => setGenres(o.genres)).catch(() => {});
   }, []);
 
   const loadRooms = useCallback(async () => {
@@ -141,6 +176,7 @@ export default function App() {
           setConnection("online");
           void loadRooms();
         }
+        void loadLibrary();
       })
       .catch((e) => {
         setError(errorText(e));
@@ -151,7 +187,7 @@ export default function App() {
       socket.current?.close();
       if (reconnect.current) clearTimeout(reconnect.current);
     };
-  }, [freshAuth, loadRooms]);
+  }, [freshAuth, loadRooms, loadLibrary]);
 
   // Local 1s render tick for the progress bar only — state itself
   // is WS-synced, never polled.
@@ -327,6 +363,103 @@ export default function App() {
     }
   };
 
+  const queueQuery = (artist: string | undefined, title: string) =>
+    artist ? `${artist} - ${title}` : title;
+
+  // Home tap-to-play: create a room, queue once its snapshot lands.
+  const playFromHome = async (queries: string[]) => {
+    if (!api || queries.length === 0) return;
+    try {
+      pendingQueue.current = queries;
+      const created = await api.createRoom(7200);
+      openRoom(created.id);
+    } catch (e) {
+      pendingQueue.current = [];
+      setError(errorText(e));
+    }
+  };
+
+  const openCollection = async (c: Collection) => {
+    if (!api) return;
+    try {
+      setAlbumPage(await api.collection(c.kind, c.id));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const openGenre = async (genre: Genre) => {
+    if (!api) return;
+    try {
+      setGenreName(genre.name);
+      setGenreTracks((await api.genreTracks(genre.id)).tracks);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const toggleFavorite = async (track: LibraryTrack) => {
+    if (!api) return;
+    const isFav = favorites.some((f) => f.id === track.id);
+    try {
+      setFavorites((await api.setFavorite(track, !isFav)).favorites);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const setSleep = async (minutes: number) => {
+    if (!api || !roomId) return;
+    try {
+      const out = await api.setSleep(roomId, minutes);
+      setSleepDeadline(out.sleep ? out.sleep.deadline_unix : null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  // Queue pending home picks when the new room's snapshot arrives,
+  // one action per revision (queue_add is revision-checked).
+  useEffect(() => {
+    if (!snapshot || pendingQueue.current.length === 0) return;
+    const [next, ...rest] = pendingQueue.current;
+    pendingQueue.current = rest;
+    void act("queue_add", { query: next });
+    // act is re-created per render; snapshot revision drives the loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot?.revision]);
+
+  // Recently-played: report each track that starts in this room.
+  useEffect(() => {
+    const track = snapshot?.playback.track;
+    if (!api || !track || snapshot?.playback.status !== "playing") return;
+    if (lastRecentId.current === track.id) return;
+    lastRecentId.current = track.id;
+    api
+      .addRecent({
+        id: track.id,
+        title: track.title,
+        artist: track.artist,
+        thumbnail: track.thumbnail,
+        source_url: track.source_url,
+        youtube_id: track.youtube_id,
+        duration: track.duration,
+        source: "room",
+        at: 0,
+      })
+      .then((o) => setRecent(o.recent))
+      .catch(() => {});
+  }, [api, snapshot?.playback.track?.id, snapshot?.playback.status]);
+
+  // Sleep timer state for the open room.
+  useEffect(() => {
+    if (!api || !roomId) return;
+    api
+      .sleep(roomId)
+      .then((o) => setSleepDeadline(o.sleep ? o.sleep.deadline_unix : null))
+      .catch(() => {});
+  }, [api, roomId]);
+
   // --- Home: rooms list (no room selected) ---
   if (!roomId) {
     return (
@@ -385,6 +518,138 @@ export default function App() {
             </button>
           </form>
         </section>
+        {albumPage ? (
+          <section className="glass card">
+            <div className="section-head">
+              <h2>{albumPage.collection.title}</h2>
+              <button className="ghost" onClick={() => setAlbumPage(null)}>Back</button>
+            </div>
+            <p className="muted small">
+              {albumPage.collection.artist || ""} · {albumPage.tracks.length} tracks · Deezer
+            </p>
+            <button
+              className="primary wide"
+              disabled={!auth || albumPage.tracks.length === 0}
+              onClick={() =>
+                playFromHome(albumPage.tracks.map((t) => queueQuery(t.artist, t.title)))
+              }
+            >
+              <Play size={17} /> Play all in a new room
+            </button>
+            <div className="stack">
+              {albumPage.tracks.map((t, i) => (
+                <button
+                  key={t.id}
+                  className="list-row"
+                  disabled={!auth}
+                  onClick={() => playFromHome([queueQuery(t.artist, t.title)])}
+                >
+                  <span className="muted small">{i + 1}</span>
+                  <span className="grow truncate">{t.title}</span>
+                  <span className="muted small">{t.artist || ""}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : (
+          <>
+            {favorites.length > 0 && (
+              <section className="glass card">
+                <h2>Favorites</h2>
+                <div className="chip-row">
+                  {favorites.map((t) => (
+                    <button key={t.id} className="chip" disabled={!auth}
+                      onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
+                      <Heart size={13} /> {t.title}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+            {recent.length > 0 && (
+              <section className="glass card">
+                <h2>Recently played</h2>
+                <div className="chip-row">
+                  {recent.map((t) => (
+                    <button key={t.id} className="chip" disabled={!auth}
+                      onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
+                      {t.title}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+            {discovery && (
+              <section className="glass card">
+                <h2>Trending</h2>
+                <div className="stack">
+                  {discovery.trending.slice(0, 8).map((t, i) => (
+                    <button key={t.id} className="list-row" disabled={!auth}
+                      onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
+                      <span className="muted small">{i + 1}</span>
+                      {t.thumbnail && <img src={t.thumbnail} alt="" className="avatar-img" />}
+                      <span className="grow truncate">{t.title}</span>
+                      <span className="muted small">{t.artist || ""}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="section-head"><h2>Latest albums</h2></div>
+                <div className="chip-row">
+                  {discovery.latest.map((c) => (
+                    <button key={c.id} className="chip" disabled={!auth} onClick={() => openCollection(c)}>
+                      {c.title}{c.artist ? ` — ${c.artist}` : ""}
+                    </button>
+                  ))}
+                </div>
+                <div className="section-head"><h2>Top albums</h2></div>
+                <div className="chip-row">
+                  {discovery.albums.map((c) => (
+                    <button key={c.id} className="chip" disabled={!auth} onClick={() => openCollection(c)}>
+                      {c.title}{c.artist ? ` — ${c.artist}` : ""}
+                    </button>
+                  ))}
+                </div>
+                <div className="section-head"><h2>Artists</h2></div>
+                <div className="chip-row">
+                  {discovery.artists.map((c) => (
+                    <button key={c.id} className="chip" disabled={!auth} onClick={() => openCollection(c)}>
+                      {c.title}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+            {genres.length > 0 && (
+              <section className="glass card">
+                <h2>Genres</h2>
+                <div className="chip-row">
+                  {genres.map((genre) => (
+                    <button key={genre.id}
+                      className={genreName === genre.name ? "chip chip-on" : "chip"}
+                      disabled={!auth} onClick={() => openGenre(genre)}>
+                      {genre.name}
+                    </button>
+                  ))}
+                </div>
+                {genreTracks.length > 0 && (
+                  <>
+                    <div className="section-head"><h2>{genreName}</h2></div>
+                    <div className="stack">
+                      {genreTracks.slice(0, 10).map((t, i) => (
+                        <button key={t.id} className="list-row" disabled={!auth}
+                          onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
+                          <span className="muted small">{i + 1}</span>
+                          <span className="grow truncate">{t.title}</span>
+                          <span className="muted small">{t.artist || ""}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </section>
+            )}
+          </>
+        )}
       </main>
     );
   }
@@ -572,6 +837,36 @@ export default function App() {
           </button>
           </>)}
         </div>
+        <div className="chip-row pad-x">
+          {snapshot.playback.track && (
+            <button
+              className={favorites.some((f) => f.id === snapshot.playback.track?.id) ? "chip chip-on" : "chip"}
+              onClick={() => {
+                const t = snapshot.playback.track;
+                if (t)
+                  toggleFavorite({
+                    id: t.id, title: t.title, artist: t.artist,
+                    thumbnail: t.thumbnail, source_url: t.source_url,
+                    youtube_id: t.youtube_id, duration: t.duration,
+                    source: "room", at: 0,
+                  });
+              }}
+            >
+              <Heart size={13} /> Favorite
+            </button>
+          )}
+          <span className="chip"><Moon size={13} /> Sleep</span>
+          {[15, 30, 60].map((m) => (
+            <button key={m} className="chip" disabled={disabled} onClick={() => setSleep(m)}>
+              {m}m
+            </button>
+          ))}
+          {sleepDeadline && (
+            <button className="chip chip-on" onClick={() => setSleep(0)}>
+              Pauses {new Date(sleepDeadline * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} — cancel
+            </button>
+          )}
+        </div>
         <p className="muted small pad-x">
           Local volume affects this device only. Mute it when you also hear the Telegram
           voice chat to avoid double audio.
@@ -585,6 +880,7 @@ export default function App() {
               ["queue", Search, "Queue"],
               ["people", Users, "People"],
               ["picks", Sparkles, "ML picks"],
+              ["library", Library, "Library"],
               ["settings", Settings, "Settings"],
             ] as const
           ).map(([key, Icon, label]) => (
@@ -609,6 +905,16 @@ export default function App() {
               search={search}
               disabled={disabled}
               act={act}
+            />
+          )}
+          {panel === "library" && (
+            <LibraryPanel
+              favorites={favorites}
+              recent={recent}
+              discovery={discovery}
+              disabled={disabled || !snapshot.permissions.queue}
+              queue={(q) => act("queue_add", { query: q })}
+              toggleFavorite={toggleFavorite}
             />
           )}
           {panel === "people" && (
@@ -1090,6 +1396,76 @@ function PicksPanel({
           Delete data
         </button>
       </div>
+    </div>
+  );
+}
+
+function LibraryPanel({
+  favorites,
+  recent,
+  discovery,
+  disabled,
+  queue,
+  toggleFavorite,
+}: {
+  favorites: LibraryTrack[];
+  recent: LibraryTrack[];
+  discovery: Discovery | null;
+  disabled: boolean;
+  queue(query: string): void;
+  toggleFavorite(track: LibraryTrack): void;
+}) {
+  const q = (artist: string | undefined, title: string) =>
+    artist ? `${artist} - ${title}` : title;
+  const row = (t: LibraryTrack, fav: boolean) => (
+    <div key={t.id} className="list-row">
+      <button className="grow truncate" disabled={disabled} onClick={() => queue(q(t.artist, t.title))}>
+        + {t.title}
+        {t.artist ? <span className="muted small"> — {t.artist}</span> : null}
+      </button>
+      <button
+        className={fav ? "icon-btn icon-btn-on" : "icon-btn"}
+        aria-label={fav ? "Remove favorite" : "Add favorite"}
+        onClick={() => toggleFavorite(t)}
+      >
+        <Heart size={16} />
+      </button>
+    </div>
+  );
+  return (
+    <div>
+      <h2>Favorites</h2>
+      <div className="stack">
+        {favorites.map((t) => row(t, true))}
+        {!favorites.length && <p className="muted center-text">No favorites yet. Tap Favorite on the playing track.</p>}
+      </div>
+      <div className="section-head"><h2>Recently played</h2></div>
+      <div className="stack">
+        {recent.map((t) => row(t, favorites.some((f) => f.id === t.id)))}
+        {!recent.length && <p className="muted center-text">Nothing played yet.</p>}
+      </div>
+      {discovery && discovery.trending.length > 0 && (
+        <>
+          <div className="section-head"><h2>Trending</h2></div>
+          <div className="stack">
+            {discovery.trending.slice(0, 10).map((t) =>
+              row(
+                {
+                  id: `deezer:${t.id}`,
+                  title: t.title,
+                  artist: t.artist,
+                  thumbnail: t.thumbnail,
+                  source_url: t.url,
+                  duration: t.duration_sec,
+                  source: "deezer",
+                  at: 0,
+                },
+                favorites.some((f) => f.id === `deezer:${t.id}`),
+              ),
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

@@ -4633,22 +4633,41 @@ int main() {
                       contains(rig.tg.replies[0], "<i>Page 1 of 3</i>"),
                   "R4: search page 1 carries the italic Page 1 of 3 "
                   "footer");
+            // paginate_purge_old defaults on (beetube): paging
+            // deletes the old page message and sends the new page
+            // fresh, footer intact.
+            rig.d.handleCallback(makeCq(
+                "pl:search:page:111:2:" +
+                    parlay::ui_texts::queryHash("q"),
+                -1001, 111, 1));
+            CHECK(rig.tg.replies.size() >= 2 &&
+                      contains(rig.tg.replies[1], "<i>Page 2 of 3</i>") &&
+                      rig.tg.deleted.size() == 1,
+                  "R4: search page 2 carries the italic Page 2 of 3 "
+                  "footer (purge: old page deleted)");
+            rig.d.handleCallback(makeCq(
+                "pl:search:page:111:3:" +
+                    parlay::ui_texts::queryHash("q"),
+                -1001, 111, 1));
+            CHECK(rig.tg.replies.size() >= 3 &&
+                      contains(rig.tg.replies[2], "<i>Page 3 of 3</i>"),
+                  "R4: last search page carries the italic Page 3 of "
+                  "3 footer");
+        }
+        {
+            // Purge off: paging edits the same message in place.
+            Rig rig;
+            rig.ipc.seedSetting(-1001, "paginate_purge_old", "false");
+            rig.ipc.search_response = searchJson(25);
+            rig.d.handleMessage(makeMsg(-1001, 111, "/search q"));
             rig.d.handleCallback(makeCq(
                 "pl:search:page:111:2:" +
                     parlay::ui_texts::queryHash("q"),
                 -1001, 111, 1));
             CHECK(!rig.tg.edits.empty() &&
-                      contains(rig.tg.edits[0].text, "<i>Page 2 of 3</i>"),
-                  "R4: search page 2 carries the italic Page 2 of 3 "
-                  "footer");
-            rig.d.handleCallback(makeCq(
-                "pl:search:page:111:3:" +
-                    parlay::ui_texts::queryHash("q"),
-                -1001, 111, 1));
-            CHECK(rig.tg.edits.size() >= 2 &&
-                      contains(rig.tg.edits[1].text, "<i>Page 3 of 3</i>"),
-                  "R4: last search page carries the italic Page 3 of "
-                  "3 footer");
+                      contains(rig.tg.edits[0].text, "<i>Page 2 of 3</i>") &&
+                      rig.tg.deleted.empty(),
+                  "R4: purge off edits search page 2 in place");
         }
         {
             Rig rig;
