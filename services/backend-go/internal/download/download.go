@@ -279,7 +279,29 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 // path, size and oversize flag.
 func (s *Service) finishFile(userID int64, res resolver.DownloadResult, rename bool) (string, int64, bool, error) {
 	path := res.FilePath
+	// Tag/repair the finished file (audit 2026-12-13 items
+	// 31/32): MP3s get ID3 title/artist/cover, OGGs get page
+	// serial/CRC repair. Best effort — a tagging failure never
+	// fails a download that already produced the file.
 	size := res.SizeBytes
+	if path != "" {
+		var before int64
+		if st, err := os.Stat(path); err == nil {
+			before = st.Size()
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".mp3":
+			_ = tagMP3File(context.Background(), path, res.Track)
+		case ".ogg":
+			_ = repairOGGFile(path)
+		}
+		// Apply only the tagging/repair byte delta: the
+		// reported SizeBytes stays authoritative for the
+		// oversize call.
+		if st, err := os.Stat(path); err == nil && size > 0 {
+			size += st.Size() - before
+		}
+	}
 	if size == 0 {
 		if st, err := os.Stat(path); err == nil {
 			size = st.Size()

@@ -42,7 +42,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/join` | — | admin | `vc.join` UDS; the backend drives the JoinRequest handshake and the core runs TDLib joinVideoChat on the assistant session |
 | `/live` | `[join \| stop \| status \| persona [1-30 \| voice] \| transport [auto\|token\|apikey]]` | admin_mode (status: everyone) | Gemini Live AI voice (step 3): `livevoice.join/leave/status/persona/transport` UDS; rich status card + styled buttons; music arbiter-pauses while AI holds output |
 | `/tem` | `[1-30 \| voice name]` | admin_mode | live-voice template pick (30 Gemini voices), persisted per chat |
-| `/loop` | `[n 0-10 \| off]` | admin | `vc.loop` |
+| `/loop` | `[n 0-10 \| queue \| off]` | admin | `vc.loop` (`queue` = loop-queue mode, whole queue repeats; `off` clears both) |
 | `/seek` | `<sec>` (min 10) | admin | `vc.seek` |
 | `/seekback` | `<sec>` | admin | `vc.seek` (back) |
 | `/jump` | `<mm:ss>` | admin | `vc.seek` |
@@ -263,10 +263,6 @@ a plain audio result, not cached audio — the Track carries no
 - Spotify Hide-alerts button: not rendered — `ignored_by` stays 0,
   no ignore store or endpoint exists. Needs a `spotify.ignore`
   action or a `spotify.dislike` extension.
-- Share feedback/report dedup: the buttons send feedback and block
-  on report with no dedup (no "already sent" / "already reported"
-  message) — no feedback/report store or endpoint exists. Dedup is
-  future work.
 - `vc.lyrics` method mismatch: closed by the UDS transport — there
   are no HTTP methods anymore; `vc.lyrics` is one UDS action
   (`internal/lyrics` in the backend).

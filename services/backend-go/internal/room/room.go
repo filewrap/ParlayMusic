@@ -28,7 +28,8 @@
 // feed). Nothing is active there; /play jumps a track to the front
 // and starts it, /skip activates the front track.
 //
-// Advance order (§4.3): loop replay → queue pop (shuffle-aware) →
+// Advance order (§4.3): loop replay → queue pop (loop-queue
+// re-queues the ended track at the end, item 25) →
 // autoplay pick → idle. Position is wall-clock derived (§4.4),
 // scaled by the room's playback speed; the Phase 5 DSP replaces
 // it with a sample-accurate clock.
@@ -320,6 +321,7 @@ func snapshotLocked(rs *roomState) model.NowPlaying {
 		Engine:          "backend-go",
 		Loop:            rs.st.Loop,
 		LoopCount:       rs.st.Loop,
+		LoopQueue:       rs.st.LoopQueue,
 		Paused:          rs.st.Paused,
 		IsPaused:        rs.st.Paused,
 		IsMuted:         rs.st.Muted,
@@ -376,6 +378,23 @@ func (m *Manager) PlayingSnapshots() []model.NowPlaying {
 	for _, rs := range m.rooms {
 		if rs.st.Playing {
 			out = append(out, snapshotLocked(rs))
+		}
+	}
+	return out
+}
+
+// HeldTracks returns every track in every room's list (playing
+// front + waiting queue). The idle disk cleanup (download
+// package) holds these tracks' files: a queued/playing file is
+// never swept, however old it is (TgMusicBot disk/cleanup.go
+// playing/pending holds, audit 2026-12-13 item 30).
+func (m *Manager) HeldTracks() []model.Track {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []model.Track
+	for _, rs := range m.rooms {
+		for _, item := range rs.st.Queue {
+			out = append(out, item.Track)
 		}
 	}
 	return out
@@ -729,6 +748,7 @@ func isDefaultLocked(rs *roomState) bool {
 	return len(st.Queue) == 0 &&
 		!st.Playing &&
 		st.Loop == 0 &&
+		!st.LoopQueue &&
 		!st.Shuffle &&
 		!st.AutoplaySet &&
 		len(st.AutoplayHistory) == 0 &&
@@ -796,8 +816,19 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 		return AdvanceOutcome{Kind: AdvanceReplayed, Track: &track, EndedTrack: &ended, RequestedBy: endedReqBy, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 	}
 
-	// 2. Pop the ended track; the new front starts.
+	// 2. Pop the ended track; the new front starts. Loop-queue
+	// mode (openradiobot /loop queue, item 25) re-queues the
+	// ended track at the end, so the whole queue repeats; a
+	// one-track queue replays itself and never drains to
+	// autoplay/idle. Skip reaches here too (Skip -> Advance),
+	// matching the source: a skipped track returns later in
+	// the rotation instead of leaving it.
+	endedItem := rs.st.Queue[0]
 	m.popFrontLocked(rs)
+	if rs.st.LoopQueue {
+		endedItem.Track.CardMessageID = 0
+		rs.st.Queue = append(rs.st.Queue, endedItem)
+	}
 	if len(rs.st.Queue) > 0 {
 		reqBy := rs.st.Queue[0].RequestedBy
 		m.activateFrontLocked(rs)
@@ -1153,6 +1184,24 @@ func (m *Manager) SetLoop(chatID int64, count int) (model.NowPlaying, error) {
 		return model.NowPlaying{}, ErrNothingPlaying
 	}
 	rs.st.Loop = count
+	if err := m.persistLocked(rs); err != nil {
+		return model.NowPlaying{}, err
+	}
+	return snapshotLocked(rs), nil
+}
+
+// SetLoopQueue enables/disables loop-queue mode (item 25).
+// Enabling does not reorder or restart anything; the mode takes
+// effect at the next advance. Idle (no list) is
+// ErrNothingPlaying, like SetLoop/SetShuffle.
+func (m *Manager) SetLoopQueue(chatID int64, enabled bool) (model.NowPlaying, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok || len(rs.st.Queue) == 0 {
+		return model.NowPlaying{}, ErrNothingPlaying
+	}
+	rs.st.LoopQueue = enabled
 	if err := m.persistLocked(rs); err != nil {
 		return model.NowPlaying{}, err
 	}

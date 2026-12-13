@@ -79,7 +79,8 @@ def test_cookies_instance_is_none_without_cookie_file():
 
     saved = {}
     for k in ("YTDLP_COOKIEFILE", "YTDLP_COOKIES", "YOUTUBE_COOKIEFILE",
-              "YOUTUBE_COOKIES", "COOKIE_FILE"):
+              "YOUTUBE_COOKIES", "COOKIE_FILE", "YTDLP_COOKIE_DIR",
+              "YTDLP_COOKIES_DIR", "YOUTUBE_COOKIE_DIR", "COOKIE_DIR"):
         saved[k] = os.environ.pop(k, None)
     old_home = os.environ.get("HOME")
     try:
@@ -101,6 +102,66 @@ def test_cookies_instance_is_none_without_cookie_file():
             os.environ["HOME"] = old_home
         w._YDL_COOKIES = None
 
+
+
+def _clear_cookie_env():
+    saved = {}
+    for k in w._COOKIE_ENV_KEYS + w._COOKIE_DIR_ENV_KEYS:
+        saved[k] = os.environ.pop(k, None)
+    return saved
+
+
+def _restore_env(saved):
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def test_cookie_pool_from_directory():
+    """Rotation pool (item 28): a cookie directory yields every
+    non-empty *.txt except example.txt, sorted."""
+    import tempfile
+
+    saved = _clear_cookie_env()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            for name, body in (("b.txt", "x"), ("a.txt", "x"),
+                               ("example.txt", "x"), ("empty.txt", ""),
+                               ("notes.md", "x")):
+                with open(os.path.join(td, name), "w") as f:
+                    f.write(body)
+            os.environ["YTDLP_COOKIE_DIR"] = td
+            pool = w._find_cookie_files()
+            assert [os.path.basename(p) for p in pool] == ["a.txt", "b.txt"], pool
+            # Rotation order is a permutation of the pool.
+            for _ in range(20):
+                assert sorted(w._rotated_cookie_files()) == pool
+    finally:
+        _restore_env(saved)
+
+
+def test_cookie_pool_siblings_of_explicit_file():
+    """An explicit cookies.txt pulls in sibling *.txt files so the
+    compose ./cookies mount rotates with no config change; the
+    explicit file stays pool head."""
+    import tempfile
+
+    saved = _clear_cookie_env()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            main = os.path.join(td, "cookies.txt")
+            for name in ("cookies.txt", "cookies2.txt"):
+                with open(os.path.join(td, name), "w") as f:
+                    f.write("x")
+            os.environ["YTDLP_COOKIEFILE"] = main
+            pool = w._find_cookie_files()
+            assert pool[0] == os.path.abspath(main), pool
+            assert len(pool) == 2, pool
+            assert w._find_cookie_file() == os.path.abspath(main)
+    finally:
+        _restore_env(saved)
 
 if __name__ == "__main__":
     # Minimal runner (no pytest dependency): run each test_* function.

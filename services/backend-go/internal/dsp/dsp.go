@@ -66,7 +66,8 @@ const EngineMinSpeed = 0.5
 
 // PresetRate is the playback-rate multiplier of an effect preset
 // (services/parlay-dsp/src/params.rs preset table): nightcore
-// 1.25, slow-reverb 0.8, everything else 1.0. For nightcore and
+// 1.2, slow-reverb 0.85, everything else 1.0 (source values,
+// audit 2026-12-13 item 27). For nightcore and
 // slow-reverb the fx.apply params map may override the rate with
 // a "rate" entry (a non-positive or non-finite rate falls back to
 // the preset default); other presets ignore it. The effective
@@ -76,9 +77,9 @@ func PresetRate(effect string, params map[string]float64) float64 {
 	def := 1.0
 	switch effect {
 	case EffectNightcore:
-		def = 1.25
+		def = 1.2
 	case EffectSlowReverb:
-		def = 0.8
+		def = 0.85
 	default:
 		return 1.0
 	}
@@ -91,11 +92,11 @@ func PresetRate(effect string, params map[string]float64) float64 {
 }
 
 // PresetBassDB is the bass shelf gain in dB a preset contributes
-// (params.rs preset table): bass-boost +10 dB @ 110 Hz, everything
+// (params.rs preset table): bass-boost +12 dB @ 110 Hz, everything
 // else 0. It ADDS to the room bass (see RoomBassDB).
 func PresetBassDB(effect string) float64 {
 	if effect == EffectBassBoost {
-		return 10.0
+		return 12.0
 	}
 	return 0.0
 }
@@ -136,7 +137,7 @@ func ValidEffect(effect string) bool {
 
 // Options is everything the DSP needs for one stream. Speed and
 // the preset rate combine inside the DSP (rate = speed × preset
-// rate: nightcore 1.25, slow-reverb 0.8); Go never pre-multiplies,
+// rate: nightcore 1.2, slow-reverb 0.85); Go never pre-multiplies,
 // so the room's speed survives a preset change and vice versa.
 // EffectParams are copied on the way in, never aliased.
 type Options struct {

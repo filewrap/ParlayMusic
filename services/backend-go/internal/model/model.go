@@ -77,11 +77,15 @@ type QueueItem struct {
 // is_muted, loop_count, speed, autoplay_enabled) are both present
 // because the core's now-playing card reads both sets.
 type NowPlaying struct {
-	ChatID          int64       `json:"chat_id"`
-	Track           *Track      `json:"track"`
-	Engine          string      `json:"engine"`
-	Loop            int         `json:"loop"`
-	LoopCount       int         `json:"loop_count"`
+	ChatID    int64  `json:"chat_id"`
+	Track     *Track `json:"track"`
+	Engine    string `json:"engine"`
+	Loop      int    `json:"loop"`
+	LoopCount int    `json:"loop_count"`
+	// LoopQueue is loop-queue mode (openradiobot /loop queue,
+	// audit 2026-12-13 item 25): the ended track re-queues at
+	// the end instead of leaving the list.
+	LoopQueue       bool        `json:"loop_queue"`
 	Paused          bool        `json:"paused"`
 	IsPaused        bool        `json:"is_paused"`
 	IsMuted         bool        `json:"is_muted"`
@@ -128,11 +132,14 @@ type RoomState struct {
 	// Queue is the full ordered list for the chat (see the type
 	// comment): index 0 is the playing track when Playing is
 	// true, else the next-up track.
-	Queue    []QueueItem `json:"queue"`
-	Playing  bool        `json:"playing"`
-	Loop     int         `json:"loop"`
-	Shuffle  bool        `json:"shuffle"`
-	Autoplay bool        `json:"autoplay"`
+	Queue   []QueueItem `json:"queue"`
+	Playing bool        `json:"playing"`
+	Loop    int         `json:"loop"`
+	// LoopQueue persists loop-queue mode (item 25); additive,
+	// old records read back false.
+	LoopQueue bool `json:"loop_queue,omitempty"`
+	Shuffle   bool `json:"shuffle"`
+	Autoplay  bool `json:"autoplay"`
 	// AutoplaySet records an explicit user choice. Autoplay is ON
 	// by default (user order 2026-12-12): a stored false with
 	// AutoplaySet=false is the old never-chosen default and reads

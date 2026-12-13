@@ -25,7 +25,8 @@
 // (see store.cpp for the same list with per-key notes):
 //   BOOT / EPHEMERAL (stay here — the core needs them with the
 //   backend down or before it is up): sudoers, chats, users,
-//   bl_users, bl_chats, auth:<user_id>, shareblocked, maintenance,
+//   bl_users, bl_chats, auth:<user_id>, shareblocked, shareblockpair,
+//   sharehist, maintenance,
 //   maint_reason, logger_on, call:<chat_id> (+ keys("call:") scans),
 //   card:<chat_id>, chat_title:<chat_id>, cleared:<...>,
 //   searchmsg:/searchcool:/search:/inlinesearch: (transient search

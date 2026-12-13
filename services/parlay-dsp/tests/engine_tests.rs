@@ -796,7 +796,7 @@ fn abi_validation() {
     }
     let st = d.stats();
     println!("preset nightcore: speed settled at {}", st.speed);
-    assert!((st.speed - 1.25).abs() < 1e-9);
+    assert!((st.speed - 1.2).abs() < 1e-9);
     // free_slot: slot 1 is free (slot 0 active), slot 0 is not.
     assert_eq!(unsafe { parlay_dsp_free_slot(d.handle) }, 1);
     // Resetting the active slot is an error.

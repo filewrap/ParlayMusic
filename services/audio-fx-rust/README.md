@@ -21,9 +21,9 @@ Input file in, processed file out.
 
 - `POST /v1/fx` — real `ffmpeg` subprocess (ffmpeg 8.1.2 verified).
   Filter chains (from the reference bot, re-implemented):
-  - `slow-reverb`: `atempo=0.8,aecho=0.8:0.88:60:0.4`
-  - `nightcore`: `asetrate=44100*1.25,atempo=1/1.25`
-  - `bass-boost`: `bass=g=10:f=110:w=0.6,volume=0.9`
+  - `slow-reverb`: `atempo=0.85,aecho=0.8:0.88:60:0.4`
+  - `nightcore`: `asetrate=44100*1.2,atempo=1/1.2`
+  - `bass-boost`: `bass=g=12:f=110:w=0.6,volume=0.9`
   - `8d`: `apulsator=mode=sine:hz=0.12,aecho=0.8:0.88:40:0.3`
   - `original`: stream copy (`-c:a copy`), no re-encode.
 - `GET /healthz` → `{ok:true, service, data:{service, status:"ok"}}`.

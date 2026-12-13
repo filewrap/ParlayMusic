@@ -9,8 +9,13 @@
 // NEVER deleted here (library.delete / cache.clear own those).
 // What this reclaims is the orphan set: partials from crashed
 // runs, files whose index entry was cleared, pre-index leftovers.
-// Live runs' files and anything younger than the threshold are
-// protected. The same sweep backs the sudo /cleanup command
+// Live runs' files, playing/queued tracks' files (the room
+// holds, TgMusicBot disk.SetPlaying/Hold shape), library-indexed
+// files, and anything younger than the threshold are protected.
+// The sweep is recursive (album/playlist subdirectories) and
+// refuses a downloads dir that contains the application working
+// directory (TgMusicBot sweep guard). The same sweep backs the
+// sudo /cleanup command
 // (download.cleanup IPC, Navidrome-bot /cleanup idea) with a
 // dry-run mode.
 package download
@@ -74,37 +79,86 @@ func (r *Registry) liveFilePaths() map[string]bool {
 	return out
 }
 
-// cleanupIdle sweeps dir once. protected(path) reports files that
-// must survive regardless of age (library-indexed, live runs).
+// normalizePath canonicalises a path for hold comparison:
+// absolute, symlinks resolved when the file exists (TgMusicBot
+// localPath). A URL or empty path normalises to "".
+func normalizePath(path string) string {
+	if path == "" || strings.Contains(path, "://") {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
+// cleanupIdle sweeps dir once, recursively. protected(path)
+// reports files that must survive regardless of age
+// (library-indexed, live runs, playing/queued holds); it
+// receives the normalised absolute path.
 func cleanupIdle(dir string, maxAge time.Duration, dryRun bool, protected func(string) bool, now time.Time) CleanupResult {
 	res := CleanupResult{DryRun: dryRun, IdleHours: int(maxAge / time.Hour)}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	root := normalizePath(dir)
+	if root == "" {
 		return res // missing dir = nothing to clean, not an error
 	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	_ = filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
+		if err != nil || e.IsDir() || !e.Type().IsRegular() {
+			return nil
 		}
 		info, err := e.Info()
 		if err != nil {
-			continue
+			return nil
 		}
-		path := filepath.Join(dir, e.Name())
 		if now.Sub(info.ModTime()) < maxAge || (protected != nil && protected(path)) {
 			res.Kept++
-			continue
+			return nil
 		}
 		if !dryRun {
 			if err := os.Remove(path); err != nil {
 				res.Kept++
-				continue
+				return nil
 			}
 		}
 		res.Removed++
 		res.Bytes += info.Size()
-	}
+		return nil
+	})
 	return res
+}
+
+// heldFilePaths returns the normalised file paths that must
+// survive a sweep: live download runs' files plus every
+// playing/queued track's file (its local stream path when it
+// has one, and its library-indexed download). This is the
+// TgMusicBot playing/pending hold set, derived from room state
+// instead of a parallel registry that can drift.
+func (s *Service) heldFilePaths() map[string]bool {
+	out := map[string]bool{}
+	for p := range s.registry.liveFilePaths() {
+		if n := normalizePath(p); n != "" {
+			out[n] = true
+		}
+	}
+	if s.deps == nil || s.deps.Room == nil {
+		return out
+	}
+	index := library.SharedIndex()
+	for _, track := range s.deps.Room.HeldTracks() {
+		if n := normalizePath(track.StreamURL); n != "" {
+			out[n] = true
+		}
+		if entry, ok := index.Get(track.ID); ok {
+			if n := normalizePath(entry.FilePath); n != "" {
+				out[n] = true
+			}
+		}
+	}
+	return out
 }
 
 // sweep runs one cleanup over the service download dir.
@@ -113,16 +167,29 @@ func (s *Service) sweep(dryRun bool) CleanupResult {
 	if hours <= 0 {
 		hours = DefaultIdleHours // manual /cleanup still works when periodic is off
 	}
-	live := s.registry.liveFilePaths()
+	dir := s.destDir()
+	// TgMusicBot guard: never sweep a downloads dir that
+	// contains the application working directory — a
+	// misconfigured data dir must not eat the app.
+	if root := normalizePath(dir); root != "" {
+		if wd, err := os.Getwd(); err == nil {
+			if rel, err := filepath.Rel(root, wd); err == nil &&
+				(rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+				log.Printf("download: idle cleanup refused: downloads dir %s contains the working directory", root)
+				return CleanupResult{DryRun: dryRun, IdleHours: hours}
+			}
+		}
+	}
+	held := s.heldFilePaths()
 	index := library.SharedIndex()
 	protected := func(path string) bool {
-		if live[path] {
+		if held[path] {
 			return true
 		}
 		_, ok := index.GetByPath(path)
 		return ok
 	}
-	return cleanupIdle(s.destDir(), time.Duration(hours)*time.Hour, dryRun, protected, time.Now())
+	return cleanupIdle(dir, time.Duration(hours)*time.Hour, dryRun, protected, time.Now())
 }
 
 var audioExts = map[string]bool{

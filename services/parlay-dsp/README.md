@@ -146,17 +146,17 @@ resample (speed) -> bass shelf -> echo -> 8D pan/Haas -> Freeverb
 | Preset | Parameters |
 | --- | --- |
 | `original` | everything off, speed 1.0 |
-| `nightcore` | speed 1.25 |
-| `bass-boost` | bass +10 dB @ 110 Hz, post-gain 0.9 |
-| `slow-reverb` | speed 0.8, echo 60 ms / decay 0.4, Freeverb wet 0.35 |
+| `nightcore` | speed 1.2 |
+| `bass-boost` | bass +12 dB @ 110 Hz, post-gain 0.9 |
+| `slow-reverb` | speed 0.85, echo 60 ms / decay 0.4, Freeverb wet 0.35 |
 | `8d` | echo 40 ms / decay 0.3, LFO pan 0.12 Hz + Haas |
 
 A preset never changes volume. **Documented deviation:** the reference
-ffmpeg chain for nightcore was `asetrate=44100*1.25,atempo=1/1.25`
+ffmpeg chain for nightcore was `asetrate=44100*1.2,atempo=1/1.2`
 (pitch up, tempo restored); parlay-dsp implements nightcore as a pure
 resample-ratio speed-up — pitch AND tempo up — per the locked doc's
-"dynamic resampler ratio" design. Same for slow-reverb (0.8x = slower
-and lower, vs ffmpeg `atempo=0.8` tempo-only).
+"dynamic resampler ratio" design. Same for slow-reverb (0.85x = slower
+and lower, vs ffmpeg `atempo=0.85` tempo-only).
 
 ### Zero-drop switching
 
