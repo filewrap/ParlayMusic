@@ -1388,7 +1388,13 @@ inline std::string queueText(const CardTrack& now,
     std::string out = "<h2>Current Queue</h2>\n\n";
     out += "<b>Now Playing</b>\n";
     out += trackLink(now) + "\n";
-    out += now.duration + "  •  " + now.requester + "\n";
+    auto nameOnly = [](std::string n) {
+        auto at = n.rfind(" (@");
+        if (at != std::string::npos && !n.empty() && n.back() == ')')
+            n = n.substr(0, at);
+        return n;
+    };
+    out += now.duration + "  •  " + nameOnly(now.requester) + "\n";
     out += "\n<b>Up Next • " + std::to_string(total_up_next) +
            " tracks</b>\n";
     if (up_next.empty()) {
@@ -1398,8 +1404,9 @@ inline std::string queueText(const CardTrack& now,
     int i = 0;
     out += "<blockquote expandable>\n";
     for (const auto& t : up_next) {
-        out += std::to_string(++i) + ". " + trackLink(t) + " — " +
-               t.duration + " — " + t.requester + "\n";
+        ++i;
+        out += "• " + trackLink(t) + " — " + t.duration + " — " +
+               nameOnly(t.requester) + "\n";
     }
     out += "</blockquote>";
     return out;

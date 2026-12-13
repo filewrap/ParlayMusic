@@ -1263,7 +1263,6 @@ func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track mod
         log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
         return track
     }
-    yt.RequestedBy = track.RequestedBy
     return yt
 }
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {

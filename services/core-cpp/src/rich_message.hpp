@@ -1852,7 +1852,7 @@ inline Json rtBadge(const std::string& label,
 inline std::string badgeHtml(const std::string& label) {
     return "<b>" + label + "</b>";  // no highlight (user order)
 }
-inline const char* kBadgeLive = "LIVE";
+inline const char* kBadgeLive = "Playing";
 inline const char* kBadgeNow = "Now";
 inline const char* kBadgeQueued = "QUEUED";
 inline const char* kBadgeMlPick = "ML PICK";

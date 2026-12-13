@@ -239,44 +239,42 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
                           const std::string& classic_html) {
     RichCard card;
     card.classic_html = classic_html;
-    // Classic inline markup buttons (user order 2026-12-12):
-    // nested rich buttons only for ordered badges/profile.
     card.keyboard = kb;
+    auto nameOnly = [](std::string n) {
+        auto at = n.rfind(" (@");
+        if (at != std::string::npos && !n.empty() && n.back() == ')')
+            n = n.substr(0, at);
+        return detail::raw(n);
+    };
     bool built = card.message.heading(
-        2,
-        rich::rtTexts({rich::rtPlain("Current Queue "),
-                       rich::rtBadge(rich::kBadgeQueued)}),
-        &card.error);
-    if (built)
-        built = card.message.paragraph(
-            rich::rtTexts({rich::rtBadge(rich::kBadgeLive),
-                           rich::rtPlain(" "),
-                           detail::trackRt(now),
-                           rich::rtPlain(" — " + now.duration + " — " +
-                                         detail::raw(now.requester))}),
+        2, rich::rtPlain("Current Queue"), &card.error);
+    if (built) {
+        Json playing_btn = rich::rtButton(
+            rich::RichButton::callback("Playing", "pl:noop",
+                                       ButtonStyle::Success),
             &card.error);
+        if (playing_btn.isNull()) built = false;
+        else built = card.message.paragraph(
+            rich::rtTexts({std::move(playing_btn), rich::rtPlain(" "),
+                           detail::trackRt(now),
+                           rich::rtPlain(" \u2014 " + now.duration +
+                                         " \u2014 " + nameOnly(now.requester))}),
+            &card.error);
+    }
     if (built && up_next.empty())
         built = card.message.paragraph(
             rich::rtItalic(rich::rtPlain("No more songs in queue.")),
             &card.error);
-    if (built && !up_next.empty()) {
-        std::vector<std::vector<RichMessage::TableCell>> rows;
-        rows.push_back({detail::cell("#", true),
-                        detail::cell("Track", true),
-                        detail::cell("Duration", true),
-                        detail::cell("By", true)});
-        int i = 0;
-        for (const auto& t : up_next) {
-            rows.push_back({detail::cell(std::to_string(++i)),
-                            detail::cellRt(detail::trackRt(t)),
-                            detail::cell(t.duration),
-                            detail::cell(detail::raw(t.requester))});
-        }
-        built = detail::addTable(
-            card,
-            "Up Next • " + std::to_string(total_up_next) + " tracks",
-            std::move(rows));
+    for (const auto& t : up_next) {
+        if (!built) break;
+        built = card.message.paragraph(
+            rich::rtTexts({rich::rtPlain("\u2022 "),
+                           detail::trackRt(t),
+                           rich::rtPlain(" \u2014 " + t.duration +
+                                         " \u2014 " + nameOnly(t.requester))}),
+            &card.error);
     }
+    (void)total_up_next;
     card.ok = built;
     return card;
 }
