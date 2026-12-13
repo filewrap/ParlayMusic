@@ -3083,7 +3083,12 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         // the backend is the source of truth for the track).
         Json np, track;
         if (!nowPlaying(chat_id, np, track)) return;
-        editNowPlayingCard(chat_id, np);
+        // Every new song: send new Now Playing, delete previous.
+        int64_t old_id = 0; bool old_photo = false;
+        bool had_old = cardInfo(chat_id, old_id, old_photo);
+        int64_t new_id = sendNowPlayingCard(chat_id, np, "");
+        if (had_old && new_id > 0 && old_id != new_id)
+            tg_.deleteMessage(chat_id, old_id);
         return;
     }
     if (event == "TrackEnded") {
@@ -10528,11 +10533,25 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
     if (const Json* pn = r.data.find("playing_now"))
         playing_now = pn->asBool();
     setCallActive(chat_id, true);
-    answerCb(cq, playing_now ? "Playing now"
+    std::string title = cur && cur->find("title")
+                            ? cur->find("title")->asString() : "";
+    answerCb(cq, playing_now ? "Playing " + title
                              : ui_texts::kToastPlayNext);
-    settleQueueCard(chat_id, token,
-                    playing_now ? "Now Playing" : "Up next");
-    if (np && cur && !cur->isNull()) editNowPlayingCard(chat_id, *np);
+    if (np && cur && !cur->isNull()) {
+        int64_t old_id = 0; bool old_photo = false;
+        bool had_old = cardInfo(chat_id, old_id, old_photo);
+        if (cq.has_message && cq.message_id > 0) {
+            // Queue message edits into full Now Playing card.
+            refreshCardText(chat_id, cq.message_id, false, *np);
+            recordCard(chat_id, cq.message_id, false);
+            if (had_old && old_id != cq.message_id)
+                tg_.deleteMessage(chat_id, old_id);
+        } else {
+            int64_t new_id = sendNowPlayingCard(chat_id, *np, "");
+            if (had_old && new_id > 0 && old_id != new_id)
+                tg_.deleteMessage(chat_id, old_id);
+        }
+    }
     return true;
 }
 
