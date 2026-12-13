@@ -73,11 +73,29 @@ func (c *LemonicClient) headers() map[string]string {
 	return nil
 }
 
+// ErrTrackNotAvailableYet is lemonic's TRACK_NOT_AVAILABLE state
+// (replyWithSongNotAvailable): the track exists upstream but the
+// raw file is still being processed. The wording is load-bearing —
+// the core's isNotAvailableYet matches "not available" / "still
+// being processed" to offer the Check Again retry button instead
+// of a dead-end failure card (port group C item 20).
+func errTrackNotAvailableYet(id string) error {
+	return fmt.Errorf("track %s is not available yet — it may still be processing; check again later", id)
+}
+
 // fetch performs one Lemonic GET, returning the decoded JSON body.
 func (c *LemonicClient) fetch(ctx context.Context, path string) (map[string]any, error) {
+	data, _, err := c.fetchStatus(ctx, path)
+	return data, err
+}
+
+// fetchStatus is fetch plus the HTTP status (0 on transport error),
+// so RawTrack can tell "still processing" (404/202/425) from a
+// real API failure.
+func (c *LemonicClient) fetchStatus(ctx context.Context, path string) (map[string]any, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for k, v := range c.headers() {
 		req.Header.Set(k, v)
@@ -85,21 +103,21 @@ func (c *LemonicClient) fetch(ctx context.Context, path string) (map[string]any,
 	req.Header.Set("User-Agent", "Parlay/1.0")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Lemonic API request failed (%s%s): %w", c.base, path, err)
+		return nil, 0, fmt.Errorf("Lemonic API request failed (%s%s): %w", c.base, path, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, fmt.Errorf("Lemonic API read failed: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("Lemonic API read failed: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Lemonic API returned HTTP %d for %s", resp.StatusCode, path)
+		return nil, resp.StatusCode, fmt.Errorf("Lemonic API returned HTTP %d for %s", resp.StatusCode, path)
 	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("Lemonic API %s: bad JSON: %w", path, err)
+		return nil, resp.StatusCode, fmt.Errorf("Lemonic API %s: bad JSON: %w", path, err)
 	}
-	return data, nil
+	return data, resp.StatusCode, nil
 }
 
 // lemonicTrack maps one raw Lemonic record to a model Track.
@@ -252,8 +270,12 @@ func (c *LemonicClient) RawTrack(ctx context.Context, id string) (model.Track, m
 	if bare == "" {
 		return model.Track{}, nil, fmt.Errorf("track id is required")
 	}
-	data, err := c.fetch(ctx, "/api/raw/track/"+url.PathEscape(bare))
+	data, status, err := c.fetchStatus(ctx, "/api/raw/track/"+url.PathEscape(bare))
 	if err != nil {
+		if status == http.StatusNotFound || status == http.StatusAccepted ||
+			status == http.StatusTooEarly {
+			return model.Track{}, nil, errTrackNotAvailableYet(bare)
+		}
 		return model.Track{}, nil, err
 	}
 	raw := data
@@ -261,7 +283,7 @@ func (c *LemonicClient) RawTrack(ctx context.Context, id string) (model.Track, m
 		raw = inner
 	}
 	if raw["id"] == nil && raw["title"] == nil {
-		return model.Track{}, nil, fmt.Errorf("Lemonic has no raw track for id %s", bare)
+		return model.Track{}, nil, errTrackNotAvailableYet(bare)
 	}
 	if _, ok := raw["id"]; !ok {
 		raw["id"] = bare
@@ -342,7 +364,7 @@ func (s *Service) handleLemonicDownload(ctx context.Context, req uds.Request) (a
 	run.SetTrack(track.Title, "downloading", 20, nil, nil)
 	streamURL, _ := firstString(raw, "stream_url", "download_url", "url")
 	if streamURL == "" {
-		msg := fmt.Sprintf("Lemonic returned track %s but no stream/download URL; cannot download", trackID)
+		msg := errTrackNotAvailableYet(trackID).Error()
 		run.Fail(runRegistry, msg)
 		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, msg)
 	}

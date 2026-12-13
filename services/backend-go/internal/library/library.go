@@ -347,7 +347,7 @@ func (idx *Index) Stats() (count int, bytes int64) {
 	return count, bytes
 }
 
-func (s *Service) handleStats(_ context.Context, req uds.Request) (any, error) {
+func (s *Service) handleStats(ctx context.Context, req uds.Request) (any, error) {
 	count, bytes := s.index.Stats()
 	// Real /status counts (item 12): file-id cache total and,
 	// when the core passes user/chat, its per-user/per-chat
@@ -360,10 +360,18 @@ func (s *Service) handleStats(_ context.Context, req uds.Request) (any, error) {
 		_ = json.Unmarshal(req.Payload, &body)
 	}
 	total, byUser, byChat := s.songCache().Counts(body.UserID, body.ChatID)
-	return map[string]any{
+	out := map[string]any{
 		"cached_songs": count, "cached_bytes": bytes,
 		"file_id_songs": total, "file_id_by_user": byUser,
 		"file_id_by_chat": byChat,
 		"cache_chat_id":   s.songCache().CacheChatID(),
-	}, nil
+	}
+	// Real provider health (port group C item 17, music-bot
+	// /status+/provider): credential presence, slskd live probe,
+	// ladder outcome history. Absent only when no registry is wired
+	// (tests) — the core then says providers unknown, never ok.
+	if s.deps != nil && s.deps.Registry != nil {
+		out["providers"] = s.deps.Registry.ProviderHealth(ctx)
+	}
+	return out, nil
 }

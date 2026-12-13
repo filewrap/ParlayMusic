@@ -82,6 +82,11 @@ var (
 	bucketSongCache   = []byte("songcache")
 	bucketUploads     = []byte("uploads")
 	bucketNetEaseAuth = []byte("netease_auth")
+	// Port group C (Mini App favorites/recent/sleep, ParvatiMusic
+	// webapp.rs): per-user favorites + recently-played lists and
+	// sleep-timer deadlines, keyed fav:<uid> / recent:<uid> /
+	// sleep:<uid>:<room>.
+	bucketMiniAppLibrary = []byte("miniapp_library")
 )
 
 var topBuckets = [][]byte{
@@ -94,6 +99,7 @@ var topBuckets = [][]byte{
 	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
 	bucketSongCache, bucketUploads, bucketNetEaseAuth,
+	bucketMiniAppLibrary,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -108,9 +114,10 @@ const (
 	BucketDMConsent         = "bot_dm_consent"
 	BucketMembershipCache   = "listenroom_membership"
 	// Port group B buckets (see bucketSongCache above).
-	BucketSongCache   = "songcache"
-	BucketUploads     = "uploads"
-	BucketNetEaseAuth = "netease_auth"
+	BucketSongCache      = "songcache"
+	BucketUploads        = "uploads"
+	BucketNetEaseAuth    = "netease_auth"
+	BucketMiniAppLibrary = "miniapp_library"
 )
 
 var kvBuckets = map[string][]byte{
@@ -124,6 +131,7 @@ var kvBuckets = map[string][]byte{
 	BucketSongCache:         bucketSongCache,
 	BucketUploads:           bucketUploads,
 	BucketNetEaseAuth:       bucketNetEaseAuth,
+	BucketMiniAppLibrary:    bucketMiniAppLibrary,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

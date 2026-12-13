@@ -227,6 +227,18 @@ struct TgCallbackQuery {
     std::string data;  // callback_data, "pl:..." namespace (§1)
 };
 
+// updateNewChosenInlineResult: the user sent one inline result.
+// inline_message_id is empty unless the result carried a keyboard
+// (Telegram only then allows editing the sent message) — the
+// chosen-result media upgrade (lemonic chosen_inline_result.ts)
+// needs it.
+struct TgChosenInlineResult {
+    TgUser from;
+    std::string query;
+    std::string result_id;
+    std::string inline_message_id;
+};
+
 struct TgInlineQuery {
     std::string id;
     TgUser from;

@@ -260,6 +260,8 @@ func run() error {
 		log.Printf("backend-go: listen-room gateway enabled (origins %v)", origins)
 	}
 	httpSrv.EnableMLPicks(mlGateway{server: server})
+	// Port group C: Mini App favorites/recent/sleep persistence.
+	httpSrv.EnableMiniAppLibrary(st)
 	if cfg.Backend.HTTPAddr != "" {
 		go func() {
 			if err := httpSrv.Start(cfg.Backend.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {

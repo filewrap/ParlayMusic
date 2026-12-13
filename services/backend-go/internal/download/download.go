@@ -111,6 +111,12 @@ type downloadRequest struct {
 	// item 5).
 	ClientRunID string `json:"client_run_id"`
 	ChatID      int64  `json:"chat_id"`
+	// Collection download-all (port group C item 19): kind+id
+	// (album|playlist|artist) or a Deezer collection URL in query;
+	// mode zip|files, same delivery shape as download.spotify_playlist.
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	Mode string `json:"mode"`
 }
 
 // decodeDownloadRequest decodes a download.* body.

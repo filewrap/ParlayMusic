@@ -184,7 +184,7 @@ a { color: var(--tg-link); }
 .pad-x { padding: 0 18px 16px; margin: 0; }
 
 .panels { padding: 0; overflow: hidden; }
-.panel-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--glass-border); }
+.panel-tabs { display: grid; grid-template-columns: repeat(5, 1fr); border-bottom: 1px solid var(--glass-border); }
 .tab {
   display: grid; place-items: center; gap: 3px; padding: 13px 4px;
   color: var(--tg-hint); font-size: 11px;

@@ -18,10 +18,13 @@ package download
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"parlay/backend-go/internal/library"
@@ -38,6 +41,13 @@ type CleanupResult struct {
 	Kept      int   `json:"kept"`
 	DryRun    bool  `json:"dry_run"`
 	IdleHours int   `json:"idle_hours"`
+	// Audioless mode (port group C item 17, music-bot /cleanup):
+	// release folders left with only sidecars after their audio was
+	// deleted/moved. DirsRemoved counts folders, Removed/Bytes the
+	// sidecar files inside them.
+	Mode        string   `json:"mode,omitempty"`
+	DirsRemoved int      `json:"dirs_removed,omitempty"`
+	Dirs        []string `json:"dirs,omitempty"`
 }
 
 // idleHours reads PARLAY_DOWNLOAD_IDLE_HOURS (default 2; 0 or
@@ -115,16 +125,147 @@ func (s *Service) sweep(dryRun bool) CleanupResult {
 	return cleanupIdle(s.destDir(), time.Duration(hours)*time.Hour, dryRun, protected, time.Now())
 }
 
-// handleCleanup implements download.cleanup: {dry_run?} ->
-// CleanupResult. Sudo gating is the core's (/cleanup is sudo-only).
+var audioExts = map[string]bool{
+	".flac": true, ".mp3": true, ".m4a": true, ".ogg": true,
+	".opus": true, ".wav": true, ".aiff": true, ".alac": true,
+	".ape": true, ".wv": true, ".aac": true, ".wma": true,
+}
+
+// cleanupAudioless removes release folders under root that contain
+// no audio file anywhere beneath them (sidecars only: cover art,
+// .nfo/.cue/.log/.lrc/.txt). The root itself is never removed; a
+// folder holding a live run's file is protected; empty parent
+// (artist) folders left behind are removed too. Deepest-first so a
+// nested audioless tree collapses in one pass. Dry-run reports the
+// same numbers without touching disk.
+func cleanupAudioless(root string, dryRun bool, protected func(string) bool) CleanupResult {
+	res := CleanupResult{DryRun: dryRun, Mode: "audioless", Dirs: []string{}}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return res
+	}
+	// Collect every directory (except root) with its file stats.
+	type dirInfo struct {
+		files int
+		bytes int64
+		audio bool
+	}
+	dirs := map[string]*dirInfo{}
+	var order []string
+	_ = filepath.WalkDir(rootAbs, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != rootAbs {
+				dirs[path] = &dirInfo{}
+				order = append(order, path)
+			}
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		isAudio := audioExts[strings.ToLower(filepath.Ext(path))]
+		// Credit every ancestor below root.
+		for dir := filepath.Dir(path); dir != rootAbs && strings.HasPrefix(dir, rootAbs); dir = filepath.Dir(dir) {
+			di := dirs[dir]
+			if di == nil {
+				break
+			}
+			di.files++
+			di.bytes += info.Size()
+			if isAudio {
+				di.audio = true
+			}
+		}
+		return nil
+	})
+	// Deepest first.
+	sort.Slice(order, func(i, j int) bool {
+		return strings.Count(order[i], string(os.PathSeparator)) >
+			strings.Count(order[j], string(os.PathSeparator))
+	})
+	removed := map[string]bool{}
+	for _, dir := range order {
+		di := dirs[dir]
+		if di.audio {
+			res.Kept++
+			continue
+		}
+		if protected != nil && protected(dir) {
+			res.Kept++
+			continue
+		}
+		// A parent whose only content was an already-removed child
+		// counts as a removed dir with no extra files.
+		rel, rerr := filepath.Rel(rootAbs, dir)
+		if rerr != nil {
+			rel = dir
+		}
+		if !dryRun {
+			if err := os.RemoveAll(dir); err != nil {
+				res.Kept++
+				continue
+			}
+		}
+		removed[dir] = true
+		res.DirsRemoved++
+		res.Dirs = append(res.Dirs, rel)
+		// Files were credited to ancestors too; count each file
+		// once by only adding the deepest removed dir's own total
+		// when no removed descendant already accounted for it.
+		hasRemovedChild := false
+		for other := range removed {
+			if other != dir && strings.HasPrefix(other, dir+string(os.PathSeparator)) {
+				hasRemovedChild = true
+				break
+			}
+		}
+		if !hasRemovedChild {
+			res.Removed += di.files
+			res.Bytes += di.bytes
+		}
+	}
+	sort.Strings(res.Dirs)
+	return res
+}
+
+// sweepAudioless runs the audioless pass over the download dir,
+// protecting folders a live run is writing into.
+func (s *Service) sweepAudioless(dryRun bool) CleanupResult {
+	live := s.registry.liveFilePaths()
+	protected := func(dir string) bool {
+		for p := range live {
+			if p == dir || strings.HasPrefix(p, dir+string(os.PathSeparator)) {
+				return true
+			}
+		}
+		return false
+	}
+	return cleanupAudioless(s.destDir(), dryRun, protected)
+}
+
+// handleCleanup implements download.cleanup: {dry_run?, mode?} ->
+// CleanupResult. mode=audioless selects the release-folder pass;
+// anything else is the idle-orphan sweep. Sudo gating is the
+// core's (/cleanup is sudo-only).
 func (s *Service) handleCleanup(_ context.Context, req uds.Request) (any, error) {
 	var body struct {
-		DryRun bool `json:"dry_run"`
+		DryRun bool   `json:"dry_run"`
+		Mode   string `json:"mode"`
 	}
 	if len(req.Payload) > 0 {
 		if err := json.Unmarshal(req.Payload, &body); err != nil {
 			return nil, uds.NewHandlerError(uds.ErrBadRequest, "bad download.cleanup request: "+err.Error())
 		}
+	}
+	if body.Mode == "audioless" {
+		return s.sweepAudioless(body.DryRun), nil
+	}
+	if body.Mode != "" && body.Mode != "idle" {
+		return nil, uds.NewHandlerError(uds.ErrBadRequest, "unknown cleanup mode "+body.Mode+" (want idle|audioless)")
 	}
 	return s.sweep(body.DryRun), nil
 }
