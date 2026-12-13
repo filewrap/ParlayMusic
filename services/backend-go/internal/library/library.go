@@ -16,6 +16,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,6 +254,26 @@ func fileExists(path string) bool {
 type Service struct {
 	deps  *app.Deps
 	index *Index
+	// maintain/retag previews (browse.go, item 14): scoped,
+	// expiring, fingerprint-checked before apply.
+	previewMu sync.Mutex
+	previews  map[string]*tagPreview
+}
+
+// libraryDir is the imported-library root (items 14/16):
+// [backend] library_dir, else <data_dir>/library.
+func (s *Service) libraryDir() string {
+	if s.deps != nil && s.deps.Config != nil &&
+		strings.TrimSpace(s.deps.Config.Backend.LibraryDir) != "" {
+		return s.deps.Config.Backend.LibraryDir
+	}
+	return filepath.Join(s.dataDir(), "library")
+}
+
+// LibraryDirFor is libraryDir for other packages (upload intake
+// files into the same root).
+func LibraryDirFor(d *app.Deps) string {
+	return (&Service{deps: d}).libraryDir()
 }
 
 // NewService builds a Service over deps with the process-wide index.
@@ -274,6 +295,21 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("library.sharescan", svc.handleShareScan)
 	s.Register("cache.clear", svc.handleCacheClear)
 	s.Register("library.stats", svc.handleStats)
+	// Port group B: file-id song cache + cache chat (item 12),
+	// library browse/tags/maintain/retag (item 14).
+	s.Register("cache.song.put", svc.handleCacheSongPut)
+	s.Register("cache.song.get", svc.handleCacheSongGet)
+	s.Register("cache.song.delete", svc.handleCacheSongDelete)
+	s.Register("cache.song.counts", svc.handleCacheSongCounts)
+	s.Register("cache.chat.set", svc.handleCacheChatSet)
+	s.Register("cache.chat.get", svc.handleCacheChatGet)
+	s.Register("library.browse", svc.handleBrowse)
+	s.Register("library.tags", svc.handleTags)
+	s.Register("library.maintain.preview", svc.handleMaintainPreview)
+	s.Register("library.maintain.apply", svc.handleMaintainApply)
+	s.Register("library.retag.preview", svc.handleRetagPreview)
+	s.Register("library.retag.apply", svc.handleRetagApply)
+	s.Register("library.retag.stop", svc.handleRetagStop)
 }
 
 // dataDir returns the Parlay data directory for path validation.
@@ -311,7 +347,23 @@ func (idx *Index) Stats() (count int, bytes int64) {
 	return count, bytes
 }
 
-func (s *Service) handleStats(_ context.Context, _ uds.Request) (any, error) {
+func (s *Service) handleStats(_ context.Context, req uds.Request) (any, error) {
 	count, bytes := s.index.Stats()
-	return map[string]any{"cached_songs": count, "cached_bytes": bytes}, nil
+	// Real /status counts (item 12): file-id cache total and,
+	// when the core passes user/chat, its per-user/per-chat
+	// counts (Music163 store.Counts) instead of hardcoded zeros.
+	var body struct {
+		UserID int64 `json:"user_id"`
+		ChatID int64 `json:"chat_id"`
+	}
+	if len(req.Payload) > 0 {
+		_ = json.Unmarshal(req.Payload, &body)
+	}
+	total, byUser, byChat := s.songCache().Counts(body.UserID, body.ChatID)
+	return map[string]any{
+		"cached_songs": count, "cached_bytes": bytes,
+		"file_id_songs": total, "file_id_by_user": byUser,
+		"file_id_by_chat": byChat,
+		"cache_chat_id":   s.songCache().CacheChatID(),
+	}, nil
 }

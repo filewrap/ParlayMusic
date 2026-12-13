@@ -193,8 +193,10 @@ func NewRegistry() *Registry {
 	r.netease = ne
 	sc := NewSoundCloudResolver(r.ytdlp)
 	ap := NewAppleResolver(r.ytdlp)
+	td := NewTidalResolver()
+	sh := NewShazamResolver(ap)
 	m3 := NewM3U8Resolver()
-	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd, pub, sc, ap, m3} {
+	for _, res := range []Resolver{yt, js, dz, ne, sp, tt, nv, sl, rd, pub, sc, ap, td, sh, m3} {
 		r.resolvers[res.Source()] = res
 	}
 	for src, dl := range map[Source]Downloader{
@@ -209,6 +211,8 @@ func NewRegistry() *Registry {
 		SourcePublic:    pub,
 		SourceSoundCloud: sc,
 		SourceApple:      ap,
+		SourceTidal:      td,
+		SourceShazam:     sh,
 		SourceM3U8:       m3,
 	} {
 		r.downloaders[src] = dl
@@ -379,9 +383,10 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	}
 	track, err := res.Resolve(ctx, query)
 	if err == nil && track.StreamURL == "" && track.Title != "" &&
-		(src == SourceApple || src == SourceSpotify) {
-		// Metadata-only source (Apple DRM / Spotify): play the
-		// same song through the ladder.
+		(src == SourceApple || src == SourceSpotify ||
+			src == SourceTidal || src == SourceShazam) {
+		// Metadata-only source (Apple/Tidal DRM, Spotify, Shazam
+		// via Apple): play the same song through the ladder.
 		q := strings.TrimSpace(track.Artist + " " + track.Title)
 		log.Printf("resolve: %s metadata %q, laddering", src, q)
 		return r.ladderResolve(ctx, q, start)
@@ -663,6 +668,12 @@ func ClassifyQuery(query string) Source {
 	}
 	if appleURLRe.FindString(q) != "" {
 		return SourceApple
+	}
+	if tidalURLRe.FindString(q) != "" || strings.HasPrefix(lower, "tidal:") {
+		return SourceTidal
+	}
+	if shazamURLRe.FindString(q) != "" {
+		return SourceShazam
 	}
 	if strings.Contains(lower, ".m3u8") {
 		return SourceM3U8

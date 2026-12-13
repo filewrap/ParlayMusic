@@ -85,6 +85,17 @@ class RichMessage;
 //   * downloadFile resolves a TDLib remote file id (getRemoteFile +
 //     synchronous downloadFile) and returns the local path in
 //     saved_path_out. No 20 MB Bot API cap: TDLib downloads any size.
+// One profile audio (TDLib getUserProfileAudios, port group B
+// item 9 — TgMusicBot profile_audio.go).
+struct ProfileAudio {
+    std::string file_id;   // remote file id
+    std::string title;
+    std::string performer;
+    std::string file_name;
+    int64_t duration_sec = 0;
+    int64_t size_bytes = 0;
+};
+
 class TelegramSender {
 public:
     virtual ~TelegramSender() = default;
@@ -278,6 +289,25 @@ public:
     }
     virtual bool unbanChatMember(int64_t chat_id, int64_t user_id) { return false; }
     virtual bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) { return false; }
+    // getUserProfileAudios(user_id, limit): the user's profile
+    // audios (item 9). Default: unsupported (test doubles opt in).
+    virtual bool getUserProfileAudios(int64_t user_id, int limit,
+                                      std::vector<ProfileAudio>& out,
+                                      std::string& error_out) {
+        (void)user_id; (void)limit; (void)out;
+        error_out = "unsupported";
+        return false;
+    }
+    // getMessage -> audio remote file id + size/duration (item 12
+    // file-id capture after a send). Default: unsupported.
+    virtual bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                                       std::string& file_id_out,
+                                       int64_t& size_out,
+                                       int64_t& duration_out) {
+        (void)chat_id; (void)message_id;
+        file_id_out.clear(); size_out = 0; duration_out = 0;
+        return false;
+    }
 };
 
 // TelegramSender over the TDLib bot session (TdLibClient::call).
@@ -377,6 +407,12 @@ public:
                                      std::string* error_out = nullptr) override;
     bool unbanChatMember(int64_t chat_id, int64_t user_id) override;
     bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) override;
+    bool getUserProfileAudios(int64_t user_id, int limit,
+                              std::vector<ProfileAudio>& out,
+                              std::string& error_out) override;
+    bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                               std::string& file_id_out, int64_t& size_out,
+                               int64_t& duration_out) override;
 
     // TDLib replyMarkup JSON for an inline keyboard (Json(nullptr)
     // when empty = "pass null if none"). Public so the serialisation
@@ -1333,6 +1369,41 @@ private:
     void onCleanup(const CommandContext& ctx);
     void cbCleanup(const TgCallbackQuery& cq,
                    const std::vector<std::string>& parts);
+    // Port group B (items 9-16): profile-audio bare /play, NetEase
+    // QR login, file-id cache + cache chat, library browse /
+    // maintain / retag, cross-service /resolve, upload/import.
+    bool playProfileAudios(const CommandContext& ctx, bool force);
+    void onNelogin(const CommandContext& ctx);
+    void onSetCacheChat(const CommandContext& ctx);
+    void onLibrary(const CommandContext& ctx);
+    void onMaintain(const CommandContext& ctx);
+    void onRetag(const CommandContext& ctx);
+    void onResolve(const CommandContext& ctx);
+    void onUpload(const CommandContext& ctx);
+    void onImport(const CommandContext& ctx);
+    void cbLib(const TgCallbackQuery& cq,
+               const std::vector<std::string>& parts);
+    void cbUpload(const TgCallbackQuery& cq,
+                  const std::vector<std::string>& parts);
+    void cbNelogin(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    std::vector<int64_t> sudoIds();
+    void dmSudoers(const std::string& text, const InlineKeyboard& kb);
+    // Report a just-sent audio message's file_id to the backend
+    // song cache (cache.song.put). Best-effort, never blocks UX.
+    void captureFileId(int64_t chat_id, int64_t message_id,
+                       const Json& track, int64_t user_id,
+                       const std::string& file_path);
+    // Inline audio: known cached_file_id, else pre-upload the
+    // local file (cache chat, else requester DM + delete) and
+    // cache the file_id (music-bot _ensure_cached). "" on failure.
+    std::string ensureCachedFileId(const Json& track, int64_t user_id);
+    Json inlineCachedAudioResult(const Json& track, const std::string& id,
+                                 const std::string& file_id,
+                                 const InlineKeyboard& kb);
+    // Short callback token -> track id (inline del buttons; raw
+    // ids can exceed the 64-byte callback limit).
+    std::string mintTrackToken(const std::string& track_id);
     // Post download.prefs to the backend (step 7 wiring: the
     // /download-settings UI previously kept prefs only in the
     // core store, so downloads never saw them). False = backend
@@ -1478,6 +1549,31 @@ private:
     // (getUserMention is a TDLib round-trip; speaking toggles
     // must not pay it every time).
     std::map<int64_t, std::string> live_user_names_;
+    // Profile-audio cache (item 9, TgMusicBot profile_audio.go):
+    // user -> (tracks, expiry); 30 min with tracks, 5 min empty,
+    // flood-wait backoff in profile_retry_at_. Main thread only.
+    struct ProfileCacheEntry {
+        std::vector<ProfileAudio> tracks;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::map<int64_t, ProfileCacheEntry> profile_cache_;
+    std::chrono::steady_clock::time_point profile_retry_at_{};
+    // NetEase QR login session (item 11): one at a time; the poll
+    // worker only does IPC and enqueues caption edits.
+    struct NeloginSession {
+        std::string unikey;
+        int64_t chat_id = 0;
+        int64_t message_id = 0;
+        int64_t user_id = 0;
+        std::string nickname;
+        std::atomic<bool> cancel{false};
+    };
+    std::shared_ptr<NeloginSession> nelogin_;
+    // Inline cache-on-tap guards (music-bot _ensure_cached):
+    // in-flight track ids + failure TTL. Main thread only.
+    std::set<std::string> inline_cache_inflight_;
+    std::map<std::string, std::chrono::steady_clock::time_point>
+        inline_cache_failures_;
     std::atomic<bool> bg_stop_{false};
     std::thread bg_thread_;
 };

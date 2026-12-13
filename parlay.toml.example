@@ -182,6 +182,10 @@ spotify_redirect_uri = "http://127.0.0.1:8080/callback"  # must match the Spotif
 # http_addr = "127.0.0.1:8081"  # Mini App + gateway HTTP listen address; loopback only by default. The /api/* gateway validates Telegram initData; legacy /api/v1 is unauthenticated but loopback-peer-only, so a non-loopback address must sit behind a trusted reverse proxy that explicitly blocks /api/v1 (a same-host proxy forwards from loopback). Empty disables the HTTP server. Env: PARLAY_HTTP_ADDR
 # miniapp_dir = ""  # built Mini App bundle dir; empty = auto-search services/miniapp/dist. Env: PARLAY_MINIAPP_DIR
 # mini_app_url = ""  # public HTTPS Mini App URL; its origin is the default gateway allowlist. Env: PARLAY_MINI_APP_URL
+# library_dir = ""  # imported-library root, Artist/Album layout; default <data_dir>/library. Env: PARLAY_LIBRARY_DIR
+# upload_dir = ""  # watched upload/import drop folder; default <data_dir>/uploads. Env: PARLAY_UPLOAD_DIR
+# upload_token = ""  # bearer token for POST /upload web intake; unset = loopback callers only. Env: PARLAY_UPLOAD_TOKEN
+# upload_max_bytes = 2147483648  # per-entry cap after extraction (2 GiB). Env: PARLAY_UPLOAD_MAX_BYTES
 # allowed_origins = []  # exact HTTPS origins allowed on /api/*; empty = Mini App URL origin / same-origin. Env: PARLAY_ALLOWED_ORIGINS (comma-separated)
 # bot_username = ""  # t.me/<name>?startapp=<room> room links. Env: PARLAY_BOT_USERNAME
 

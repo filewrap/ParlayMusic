@@ -134,7 +134,7 @@ uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
 in-flight responses. See §6.
 
-## §4. Action table — all 119 contract actions
+## §4. Action table — all 143 contract actions
 
 Payload/response shapes are exactly `contracts/ipc.json`
 `actions/<name>` (request / response objects, `Track` /
@@ -274,7 +274,31 @@ keep working.
 | 116 | `ml.journal` | `user_id` | `days` | 30 s |
 | 117 | `ml.resolve` | `token` | `track`, `session_id`, `why_text` | 30 s |
 | 118 | `download.cleanup` | `dry_run?` | `removed`, `bytes`, `kept`, `dry_run`, `idle_hours` | 30 s |
-| 119 | `library.stats` | — | `cached_songs`, `cached_bytes` | 10 s |
+| 119 | `library.stats` | `user_id?`, `chat_id?` | `cached_songs`, `cached_bytes`, `file_id_songs`, `file_id_by_user`, `file_id_by_chat`, `cache_chat_id` | 10 s |
+| 120 | `netease.login.qr` | — | `unikey`, `qr_url`, `qr_png_base64`, `expires_in_sec` | 30 s |
+| 121 | `netease.login.poll` | `unikey` | `status` (800/801/802/803), `nickname`, `logged_in?`, `note?` | 15 s |
+| 122 | `netease.login.status` | — | `auth`, `cookie_ok`, `valid`, `nickname?`, `error?` | 15 s |
+| 123 | `cache.song.put` | `id`, `file_id`, `title?`, `artist?`, `album?`, `source?`, `file_ext?`, `size_bytes?`, `duration_sec?`, `from_user_id?`, `from_chat_id?` | `stored`, `id` | 10 s |
+| 124 | `cache.song.get` | `id` | `found`, `entry?` | 10 s |
+| 125 | `cache.song.delete` | `id` | `deleted`, `title` | 10 s |
+| 126 | `cache.song.counts` | `user_id?`, `chat_id?` | `total`, `by_user`, `by_chat`, `cache_chat_id` | 10 s |
+| 127 | `cache.chat.set` | `chat_id` (0 clears) | `cache_chat_id` | 10 s |
+| 128 | `cache.chat.get` | — | `cache_chat_id` | 10 s |
+| 129 | `library.browse` | `query?`, `limit?` | `albums`, `tracks`, `library_dir` | 15 s |
+| 130 | `library.tags` | `id` or `path` | `track`, `tags`, `writable`, `proposed` | 15 s |
+| 131 | `library.maintain.preview` | `query?`, `fields?`, `replace?`, `scope?` | `preview_id`, `kind`, `files`, `count`, `unsupported`, `expires_at` | 30 s |
+| 132 | `library.maintain.apply` | `preview_id`, `scope?` | `applied`, `skipped_unsupported`, `failures` | 60 s |
+| 133 | `library.retag.preview` | `query?`, `fields?`, `scope?` | `preview_id`, `kind`, `files`, `count`, `unsupported`, `expires_at` | 30 s |
+| 134 | `library.retag.apply` | `preview_id`, `scope?` | `applied`, `skipped_unsupported`, `failures` | 60 s |
+| 135 | `library.retag.stop` | `preview_id`, `scope?` | `stopped` | 15 s |
+| 136 | `upload.pending` | — | `pending`, `upload_dir` | 15 s |
+| 137 | `upload.keep` | `id` | `imported`, `artist`, `album`, `files` | 120 s |
+| 138 | `upload.identify` | `id` | `imported`, `artist`, `album`, `deezer_id`, `files` | 120 s |
+| 139 | `upload.import` | `id`, `url` (streaming URL or Deezer album id) | `imported`, `artist`, `album`, `deezer_id`, `files` | 120 s |
+| 140 | `upload.reject` | `id` | `rejected`, `id` | 15 s |
+| 141 | `upload.status` | — | `upload_dir`, `library_dir`, `pending`, `max_bytes`, `web_upload` | 15 s |
+| 142 | `link.resolve` | `url` | `kind`, `deezer_id`, `deezer_url`, `title`, `artist`, `source`, `url` | 30 s |
+| 143 | `vc.quality_live` | `chat_id` | `now_playing` (registered earlier, missing from this table until port group B) | 30 s |
 
 \* `listenroom.action` group playback confirms against the VC
 runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
@@ -285,7 +309,7 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 119): `ping`, empty payload,
+Protocol-level action (NOT one of the 143): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
 
 Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
@@ -296,8 +320,11 @@ merge; 30 s = the core `vcCall` budget); rows 93–106 are step 4
 listenroom.* (listen-room authority); rows 107–117 are step 6
 ml.* (Parlay-ML companion, §4.4); rows 118–119 are step 7
 source-recheck actions (idle-download cleanup, library stats).
-70 + 6 + 16 + 14 + 11 + 2 = 119 contract actions, 120 registered
-incl. ping.
+70 + 6 + 16 + 14 + 11 + 2 = 119, plus rows 120-142 (port group B
+items 11-16) and row 143 (`vc.quality_live`, previously unlisted)
+= 143 contract actions, 144 registered incl. ping. Backend events
+`NetEaseCookie`, `UploadPending`, `UploadRejected` (no chat_id) DM
+the sudoers from the core.
 
 Live status (rows 71–73, 75; unification step 3, Gemini Live
 voice): `chat_id`, `running`, `state`

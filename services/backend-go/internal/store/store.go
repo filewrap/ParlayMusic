@@ -74,6 +74,14 @@ var (
 	bucketMlOutbox = []byte("ml_outbox")
 	bucketMlRecs   = []byte("ml_rec_items")
 	bucketMlMeta   = []byte("ml_meta")
+	// Port group B (2026-12-13): file-id song cache (item 12,
+	// Music163 store.go song_infos shape), pending upload/import
+	// intake records (item 16), and the QR-login MUSIC_U +
+	// cache-chat id (items 11/12). The db file is 0600; the
+	// MUSIC_U value is never logged or returned over UDS.
+	bucketSongCache   = []byte("songcache")
+	bucketUploads     = []byte("uploads")
+	bucketNetEaseAuth = []byte("netease_auth")
 )
 
 var topBuckets = [][]byte{
@@ -85,6 +93,7 @@ var topBuckets = [][]byte{
 	bucketListenRooms, bucketListenRoomActions, bucketMiniAppSessions,
 	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
+	bucketSongCache, bucketUploads, bucketNetEaseAuth,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -98,6 +107,10 @@ const (
 	BucketListenCallbacks   = "listenroom_callbacks"
 	BucketDMConsent         = "bot_dm_consent"
 	BucketMembershipCache   = "listenroom_membership"
+	// Port group B buckets (see bucketSongCache above).
+	BucketSongCache   = "songcache"
+	BucketUploads     = "uploads"
+	BucketNetEaseAuth = "netease_auth"
 )
 
 var kvBuckets = map[string][]byte{
@@ -108,6 +121,9 @@ var kvBuckets = map[string][]byte{
 	BucketListenCallbacks:   bucketListenCallbacks,
 	BucketDMConsent:         bucketDMConsent,
 	BucketMembershipCache:   bucketMembershipCache,
+	BucketSongCache:         bucketSongCache,
+	BucketUploads:           bucketUploads,
+	BucketNetEaseAuth:       bucketNetEaseAuth,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

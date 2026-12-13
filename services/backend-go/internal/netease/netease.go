@@ -30,6 +30,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/lyrics"
@@ -48,9 +50,15 @@ type lyricsFetcher interface {
 
 // Service owns the netease.* handlers.
 type Service struct {
+	deps     *app.Deps
 	registry *resolver.Registry
 	lyrics   lyricsFetcher
 	netease  *resolver.NetEaseResolver
+	// cookie watcher state (login.go, item 11).
+	cookieOK   atomic.Bool
+	warnCancel context.CancelFunc
+	warnMu     sync.Mutex
+	loginMu    sync.Mutex
 }
 
 // Register registers netease.search / download / lyrics on s.
@@ -58,7 +66,8 @@ func Register(s *uds.Server, d *app.Deps) {
 	if d == nil || d.Store == nil {
 		panic("netease: Register called with nil deps")
 	}
-	svc := &Service{registry: d.Registry}
+	svc := &Service{deps: d, registry: d.Registry}
+	svc.cookieOK.Store(true)
 	// Guard the assignment: a nil *lyrics.Fetcher stored in the
 	// interface would be a non-nil interface and defeat the
 	// s.lyrics == nil check in handleLyrics.
@@ -75,6 +84,12 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("netease.search", svc.handleSearch)
 	s.Register("netease.download", svc.handleDownload)
 	s.Register("netease.lyrics", svc.handleLyrics)
+	// QR re-login + cookie watcher (item 11, login.go).
+	s.Register("netease.login.qr", svc.handleLoginQR)
+	s.Register("netease.login.poll", svc.handleLoginPoll)
+	s.Register("netease.login.status", svc.handleLoginStatus)
+	svc.restoreMusicU()
+	go svc.watchCookie(context.Background())
 }
 
 // parseTrackID accepts a track id as a JSON string ("123",
@@ -172,6 +187,7 @@ func (s *Service) handleDownload(ctx context.Context, req uds.Request) (any, err
 		"file_path": result.FilePath, "track": result.Track,
 		"run_id": result.RunID, "size_bytes": result.SizeBytes,
 		"oversize": false, "auth": auth,
+		"cookie_ok": s.cookieOK.Load(),
 	}, nil
 }
 

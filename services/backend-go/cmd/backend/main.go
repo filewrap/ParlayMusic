@@ -64,6 +64,7 @@ import (
 	"parlay/backend-go/internal/spotify"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
+	"parlay/backend-go/internal/upload"
 	"parlay/backend-go/internal/voice"
 	"parlay/backend-go/internal/vote"
 )
@@ -238,6 +239,9 @@ func run() error {
 	// disables it; a bind failure is logged loudly but does not
 	// take the voice path down with it.
 	httpSrv := httpapi.New(server, rooms, library.SharedIndex(), cfg.ResolveMiniAppDir())
+	// Web upload front (item 16): token-gated when
+	// PARLAY_UPLOAD_TOKEN is set, loopback-only otherwise.
+	upload.NewService(deps).Mount(httpSrv.Mux())
 	// Step 4 gateway: initData-authenticated /api/* (rooms, search,
 	// WS presence, Compass via the step-5 broker; /api/ml/picks
 	// wired at step 6 to ml.recommend via the ml broker). Origins: explicit
@@ -309,6 +313,7 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	radio.Register(server, deps)
 	netease.Register(server, deps)
 	quality.Register(server, deps)
+	upload.Register(server, deps)
 	if deps.ML != nil {
 		ml.Register(server, deps.ML)
 	}

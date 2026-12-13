@@ -15,10 +15,10 @@
 //     — exactly what Lemonic's /api/raw/track/<spotify-id> expects).
 //
 // E10 enrichment: every Track this package emits carries size_bytes
-// from the library index when the track is cached on disk
-// (enrichWithLibrary). cached_file_id stays empty — the backend never
-// learns real Telegram file_ids (no core→backend reporting action
-// exists); inventing one would break the core if passed to sendAudio.
+// from the library index when the track is cached on disk, and
+// cached_file_id when the file-id cache knows one
+// (enrichWithLibrary; the core reports real file_ids back via
+// cache.song.put, port group B item 12 — never invented here).
 package search
 
 import (
@@ -65,15 +65,24 @@ func Register(s *uds.Server, d *app.Deps) {
 }
 
 // enrichWithLibrary fills size_bytes on tracks that are cached on
-// disk (library index), per §9-E10. It never invents a cached
-// file_id.
+// disk (library index) and cached_file_id from the file-id cache,
+// per §9-E10. It never invents either value.
 func (s *Service) enrichWithLibrary(tracks []model.Track) []model.Track {
 	if s.index == nil {
 		return tracks
 	}
+	var cache *library.SongCache
+	if s.deps != nil && s.deps.Store != nil {
+		cache = library.NewSongCache(s.deps.Store)
+	}
 	for i := range tracks {
 		if e, ok := s.index.Get(tracks[i].ID); ok {
 			tracks[i].SizeBytes = e.SizeBytes
+		}
+		if cache != nil {
+			if c, ok := cache.Get(tracks[i].ID); ok {
+				tracks[i].CachedFileID = c.FileID
+			}
 		}
 	}
 	return tracks

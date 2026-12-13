@@ -18,7 +18,7 @@ import (
 	"parlay/backend-go/internal/voice"
 )
 
-// allContractActions is the full 119-action surface: the 56 IPC
+// allContractActions is the full 143-action surface: the 56 IPC
 // actions of FINAL-ARCHITECTURE.md §10.1 plus the 9 OD-3 actions
 // of phase3/actions-inventory.md §9 (E1–E7, E9, E12) plus
 // quality.get (the Opus quality surface: effective-config read
@@ -30,7 +30,8 @@ import (
 // (rows 77–92) plus the 14 step-4 listenroom.* actions (rows
 // 93–106) plus the 11 step-6 ml.* actions (rows 107–117,
 // Parlay-ML) plus the 2 step-7 actions (rows 118–119:
-// download.cleanup, library.stats). It mirrors
+// download.cleanup, library.stats) plus the 23 port-group-B
+// actions (rows 120–143). It mirrors
 // contracts/uds-protocol.md §4 exactly; if
 // the protocol table grows, this list must grow with it.
 var allContractActions = []string{
@@ -86,6 +87,21 @@ var allContractActions = []string{
 	"ml.journal", "ml.resolve",
 	// Rows 118–119 (step 7 source re-check).
 	"download.cleanup", "library.stats",
+	// Rows 120–142 (port group B, 2026-12-13: NetEase QR login,
+	// file-id song cache + cache chat, library browse/maintain/
+	// retag, upload/import intake, cross-service link resolver).
+	"netease.login.qr", "netease.login.poll", "netease.login.status",
+	"cache.song.put", "cache.song.get", "cache.song.delete",
+	"cache.song.counts", "cache.chat.set", "cache.chat.get",
+	"library.browse", "library.tags",
+	"library.maintain.preview", "library.maintain.apply",
+	"library.retag.preview", "library.retag.apply", "library.retag.stop",
+	"upload.pending", "upload.keep", "upload.identify",
+	"upload.import", "upload.reject", "upload.status",
+	"link.resolve",
+	// Row 143: vc.quality_live was registered but missing from
+	// this list on the base branch (count test already red).
+	"vc.quality_live",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -97,8 +113,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 119 {
-		t.Fatalf("allContractActions has %d entries, want 119 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 143 {
+		t.Fatalf("allContractActions has %d entries, want 143 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -136,10 +152,10 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 
 	registerAll(server, deps)
 
-	// Exactly 119 contract actions + the protocol-level ping (120 registered).
+	// Exactly 143 contract actions + the protocol-level ping (144 registered).
 	actions := server.Actions()
-	if len(actions) != 120 {
-		t.Fatalf("registered %d actions, want 120 (119 contract + ping): %v", len(actions), actions)
+	if len(actions) != 144 {
+		t.Fatalf("registered %d actions, want 144 (143 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {
@@ -156,7 +172,7 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 	}
 	for _, a := range actions {
 		if !want[a] {
-			t.Errorf("unexpected registered action %q (not in the 119-action contract list)", a)
+			t.Errorf("unexpected registered action %q (not in the 143-action contract list)", a)
 		}
 	}
 }

@@ -35,6 +35,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -90,7 +91,10 @@ type Client struct {
 	// a 35 MB FLAC takes longer than the 10s API timeout to stream.
 	dl *http.Client
 	// musicU is the MUSIC_U login cookie from $NETEASE_MUSIC_U (empty =
-	// anonymous). It is only ever sent to NetEase hosts.
+	// anonymous). It is only ever sent to NetEase hosts. Guarded by
+	// mu: QR re-login (qrlogin.go) swaps it live while requests are
+	// in flight (Music163bot-Go SetMUSICU shape).
+	mu     sync.RWMutex
 	musicU string
 	// base is the API base URL (https://music.163.com). Tests override it
 	// to point at a local httptest server.
@@ -139,7 +143,24 @@ func (c *Client) AuthMode() string {
 }
 
 // musicUConfigured reports whether a login cookie is set.
-func (c *Client) musicUConfigured() bool { return c.musicU != "" }
+func (c *Client) musicUConfigured() bool { return c.MusicU() != "" }
+
+// MusicU returns the current MUSIC_U login cookie ("" = anonymous).
+// Callers must never log the value.
+func (c *Client) MusicU() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.musicU
+}
+
+// SetMusicU swaps the login cookie live (QR re-login success,
+// Music163bot-Go qrlogin.go SetMUSICU). In-flight requests keep
+// the cookie they started with; new requests use the new one.
+func (c *Client) SetMusicU(u string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.musicU = strings.TrimSpace(u)
+}
 
 // isNetEaseHost reports whether req targets a NetEase host. The login
 // cookie is only ever sent to these hosts — never to third parties
@@ -157,9 +178,19 @@ func isNetEaseHost(host string) bool {
 func (c *Client) setAuthHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Referer", "https://music.163.com/")
-	if c.musicUConfigured() && isNetEaseHost(req.URL.Hostname()) {
-		req.Header.Set("Cookie", "MUSIC_U="+c.musicU)
+	if u := c.MusicU(); u != "" && (isNetEaseHost(req.URL.Hostname()) || req.URL.Host == c.baseHost()) {
+		req.Header.Set("Cookie", "MUSIC_U="+u)
 	}
+}
+
+// baseHost is the configured API base's host (music.163.com in
+// production; a test server in tests). The cookie may go there
+// and to NetEase hosts — never anywhere else.
+func (c *Client) baseHost() string {
+	if u, err := url.Parse(c.base); err == nil {
+		return u.Host
+	}
+	return ""
 }
 
 func (c *Client) do(req *http.Request) ([]byte, error) {

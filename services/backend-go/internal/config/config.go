@@ -285,6 +285,23 @@ type BackendConfig struct {
 	// BotUsername (PARLAY_BOT_USERNAME, no @) builds
 	// https://t.me/<bot>?startapp=<room> room links.
 	BotUsername string `toml:"bot_username"`
+	// LibraryDir is the imported-library root (port group B
+	// items 14/16): uploads are filed Artist/Album under it and
+	// /library browses it. Empty = <data_dir>/library.
+	// Env override PARLAY_LIBRARY_DIR.
+	LibraryDir string `toml:"library_dir"`
+	// UploadDir is the watched intake folder (item 16,
+	// music-bot UPLOAD_DIR). Empty = <data_dir>/uploads.
+	// Env override PARLAY_UPLOAD_DIR.
+	UploadDir string `toml:"upload_dir"`
+	// UploadToken gates the web upload endpoint (item 16):
+	// Bearer token required when set; when empty the endpoint
+	// answers loopback callers only. Env PARLAY_UPLOAD_TOKEN.
+	UploadToken string `toml:"upload_token"`
+	// UploadMaxBytes caps one intake entry after extraction
+	// (music-bot UPLOAD_MAX_TOTAL_BYTES, default 10 GiB there;
+	// Parlay default 2 GiB). Env PARLAY_UPLOAD_MAX_BYTES.
+	UploadMaxBytes int64 `toml:"upload_max_bytes"`
 }
 
 // IPCConfig is the core-owned [ipc] table (Q6, Phase 4): the UDS
@@ -762,6 +779,14 @@ func applyEnv(c *Config) {
 	setStr("BOT_TOKEN", &c.Backend.BotToken)
 	setStr("PARLAY_MINI_APP_URL", &c.Backend.MiniAppURL)
 	setStr("PARLAY_BOT_USERNAME", &c.Backend.BotUsername)
+	setStr("PARLAY_LIBRARY_DIR", &c.Backend.LibraryDir)
+	setStr("PARLAY_UPLOAD_DIR", &c.Backend.UploadDir)
+	setStr("PARLAY_UPLOAD_TOKEN", &c.Backend.UploadToken)
+	if v, ok := os.LookupEnv("PARLAY_UPLOAD_MAX_BYTES"); ok && strings.TrimSpace(v) != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+			c.Backend.UploadMaxBytes = n
+		}
+	}
 	if v, ok := os.LookupEnv("PARLAY_ALLOWED_ORIGINS"); ok && strings.TrimSpace(v) != "" {
 		c.Backend.AllowedOrigins = nil
 		for _, o := range strings.Split(v, ",") {

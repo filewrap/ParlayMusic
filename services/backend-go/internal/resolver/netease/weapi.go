@@ -127,33 +127,49 @@ func weapiEncryptParams(param string) (string, string, error) {
 // weapiPost POSTs the encrypted envelope to the /weapi/... URL and decodes
 // the first JSON value of the plaintext response into v.
 func (c *Client) weapiPost(path, jsonBody string, v any) error {
+	body, _, err := c.weapiPostRaw(path, jsonBody, false)
+	if err != nil {
+		return err
+	}
+	return decodeFirst(body, v)
+}
+
+// weapiPostRaw is weapiPost returning the raw body + response
+// headers. anonymous=true withholds the MUSIC_U cookie (QR login
+// key/check are anonymous calls in Music163bot-Go qrlogin.go —
+// the fresh MUSIC_U arrives in Set-Cookie, which is why headers
+// come back).
+func (c *Client) weapiPostRaw(path, jsonBody string, anonymous bool) ([]byte, http.Header, error) {
 	params, encSecKey, err := weapiEncryptParams(jsonBody)
 	if err != nil {
-		return fmt.Errorf("netease weapi encrypt: %w", err)
+		return nil, nil, fmt.Errorf("netease weapi encrypt: %w", err)
 	}
 	form := url.Values{}
 	form.Set("params", params)
 	form.Set("encSecKey", encSecKey)
 	req, err := http.NewRequest(http.MethodPost, c.base+"/weapi"+path, strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	c.setAuthHeaders(req)
+	if anonymous {
+		req.Header.Del("Cookie")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("netease weapi request failed: %w", err)
+		return nil, nil, fmt.Errorf("netease weapi request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return fmt.Errorf("netease weapi read failed: %w", err)
+		return nil, nil, fmt.Errorf("netease weapi read failed: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("netease weapi HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, nil, fmt.Errorf("netease weapi HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if len(body) == 0 {
-		return fmt.Errorf("netease weapi returned an empty response (HTTP %d)", resp.StatusCode)
+		return nil, nil, fmt.Errorf("netease weapi returned an empty response (HTTP %d)", resp.StatusCode)
 	}
-	return decodeFirst(body, v)
+	return body, resp.Header, nil
 }
