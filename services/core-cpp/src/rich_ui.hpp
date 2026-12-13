@@ -129,23 +129,38 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
     if (built && !state_line.empty())
         built = card.message.paragraph(
             rich::rtPlain(rich::stripRichHtml(state_line)), &card.error);
-    if (built)
-        built = card.message.heading(
-            2, rich::rtPlain(paused ? "Playing — Paused" : "Playing"),
-            &card.error);
     if (built) {
-        // Badge row: Now + Through + source, nested inline
-        // buttons only (user order 2026-12-13).
-        std::vector<rich::RichButton> badges;
-        badges.push_back(rich::RichButton::callback(
-            rich::kBadgeNow, "pl:noop", ButtonStyle::Primary));
-        badges.push_back(rich::RichButton::callback(
-            "Through", "pl:noop", ButtonStyle::Default));
-        if (!ui_texts::sourceLabel(track.source).empty())
-            badges.push_back(rich::RichButton::callback(
-                ui_texts::sourceLabel(track.source), "pl:noop",
-                ButtonStyle::Success));
-        built = card.message.buttonRow(badges, "left", &card.error);
+        // One line, true nested inline buttons (richTextButton in
+        // paragraph text flow, td_api.tl:5104; user order
+        // 2026-12-13): Playing [Now] Through [JioSaavn].
+        // "Through" is plain text, NOT a button.
+        std::vector<Json> parts;
+        parts.push_back(rich::rtBold(rich::rtPlain(
+            paused ? "Playing \u2014 Paused " : "Playing ")));
+        Json now_btn = rich::rtButton(
+            rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
+                                       ButtonStyle::Primary),
+            &card.error);
+        if (now_btn.isNull()) {
+            built = false;
+        } else {
+            parts.push_back(std::move(now_btn));
+            if (!ui_texts::sourceLabel(track.source).empty()) {
+                parts.push_back(rich::rtPlain(" Through "));
+                Json src_btn = rich::rtButton(
+                    rich::RichButton::callback(
+                        ui_texts::sourceLabel(track.source), "pl:noop",
+                        ButtonStyle::Success),
+                    &card.error);
+                if (src_btn.isNull())
+                    built = false;
+                else
+                    parts.push_back(std::move(src_btn));
+            }
+            if (built)
+                built = card.message.paragraph(
+                    rich::rtTexts(std::move(parts)), &card.error);
+        }
     }
     if (built)
         built = card.message.paragraph(
@@ -168,12 +183,17 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         if (at != std::string::npos && !profile.empty() &&
             profile.back() == ')')
             profile = profile.substr(0, at);
-        built = card.message.buttonRow(
-            {rich::RichButton::link(
+        Json profile_btn = rich::rtButton(
+            rich::RichButton::link(
                 "\u25C9 " + profile,
                 "tg://user?id=" + std::to_string(track.requester_id),
-                ButtonStyle::Default)},
-            "left", &card.error);
+                ButtonStyle::Default),
+            &card.error);
+        if (profile_btn.isNull())
+            built = false;
+        else
+            built = card.message.paragraph(std::move(profile_btn),
+                                           &card.error);
     } else if (built && !track.from_autoplay && !track.requester.empty())
         built = card.message.paragraph(
             rich::rtPlain(detail::raw(track.requester)), &card.error);

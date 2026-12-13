@@ -46,6 +46,7 @@ ui_texts::CardTrack track(const std::string& title) {
     t.url = "https://example.invalid/t";
     t.duration = "3:24";
     t.requester = "Asha";
+    t.source = "jiosaavn";
     t.token = "tok1";
     return t;
 }
@@ -141,10 +142,11 @@ int main() {
               "now-playing: Blocks source");
         CHECK(contains(j, "inputPageBlockPhoto"),
               "now-playing: media block");
-        CHECK(contains(j, "inputPageBlockButtonRow") &&
+        CHECK(contains(j, "richTextButton") &&
                   contains(j, "\"Now\"") && contains(j, "Playing") &&
+                  contains(j, "Through") &&
                   !contains(j, "richTextMarked"),
-              "now-playing: Playing + Now nested-button badge, no highlight");
+              "now-playing: Playing [Now] Through [source] richTextButton nested, no highlight");
         CHECK(!contains(j, "inputPageBlockTable") &&
                   contains(j, "inputPageBlockDivider") &&
                   contains(j, "Clean sound") &&

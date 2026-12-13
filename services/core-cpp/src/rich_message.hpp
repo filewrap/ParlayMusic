@@ -616,6 +616,22 @@ inline Json buttonRowJson(const std::vector<RichButton>& buttons,
     });
 }
 
+// True nested inline button inside paragraph text flow:
+// richTextButton{button:inlineButton} (td_api.tl:5104). Schema
+// params read 2026-12-13: inputPageBlockButtonRow has only
+// buttons+align (null align = full-width; left/center/right =
+// compact row); inlineButton has only text+style+type — NO size
+// param anywhere. Small/nested = richTextButton in a paragraph,
+// not a button row.
+inline Json rtButton(const RichButton& b, std::string* error_out) {
+    Json btn = inlineButtonJson(b, error_out);
+    if (btn.isNull()) return Json();
+    return Json::objectOf({
+        {"@type", Json("richTextButton")},
+        {"button", std::move(btn)},
+    });
+}
+
 // --- Files / media -------------------------------------------------------
 // A local path (starts with '/' and exists on disk) becomes
 // inputFileLocal; anything else that is not an http(s) URL becomes

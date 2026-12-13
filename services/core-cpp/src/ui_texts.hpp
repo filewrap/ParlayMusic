@@ -1158,25 +1158,23 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
     (void)include_progress;
     (void)pos_sec;
     (void)dur_sec;
-    // Inline controls only (user order 2026-12-13): Pause/Skip/
-    // Stop, seek 15s both ways, red close. Save/Download/Loop/
-    // Auto buttons removed; nothing converted to nested.
+    // Inline controls only (user order 2026-12-13): Pause/Skip,
+    // seek 15s both ways, red close. NO icons except the close
+    // cross; Stop/Save/Download/Loop/Auto removed; nothing
+    // converted to nested.
     (void)autoplay_on;
     (void)loop_count;
     (void)token;
     kb.push_back({
-        B::callback(paused ? "\u25B8 Play" : "\u275A\u275A Pause",
+        B::callback(paused ? "Play" : "Pause",
                     cbPlayer(paused ? "resume" : "pause", chat_id),
                     ButtonStyle::Primary),
-        B::callback("\u25B8\u25B8\u2759 Skip",
-                    cbPlayer("skip", chat_id),
+        B::callback("Skip", cbPlayer("skip", chat_id),
                     ButtonStyle::Primary),
-        B::callback("\u25A0 Stop", cbPlayer("stop", chat_id),
-                    ButtonStyle::Danger),
     });
     kb.push_back({
-        B::callback("\u25C2\u25C2 15s", cbPlayer("seekback15", chat_id)),
-        B::callback("15s \u25B8\u25B8", cbPlayer("seek15", chat_id)),
+        B::callback("-15s", cbPlayer("seekback15", chat_id)),
+        B::callback("15s+", cbPlayer("seek15", chat_id)),
         B::callback("\u2715\uFE0E", kCbClose, ButtonStyle::Danger),
     });
     return kb;
