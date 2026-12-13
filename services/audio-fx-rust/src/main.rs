@@ -42,12 +42,12 @@ fn sanitize_path(p: &str) -> Result<std::path::PathBuf, String> {
 }
 
 /// FFmpeg -af filter per effect. Values follow the reference bot's chains
-/// (see module docs); task spec pins nightcore at 1.25x and bass g=10.
+/// (see module docs); source values: slow 0.85, nightcore 1.2x, bass g=12 (audit 2026-12-13 item 27).
 fn filter_for(effect: &str) -> Option<&'static str> {
     match effect {
-        "slow-reverb" => Some("atempo=0.8,aecho=0.8:0.88:60:0.4"),
-        "nightcore" => Some("asetrate=44100*1.25,atempo=1/1.25"),
-        "bass-boost" => Some("bass=g=10:f=110:w=0.6,volume=0.9"),
+        "slow-reverb" => Some("atempo=0.85,aecho=0.8:0.88:60:0.4"),
+        "nightcore" => Some("asetrate=44100*1.2,atempo=1/1.2"),
+        "bass-boost" => Some("bass=g=12:f=110:w=0.6,volume=0.9"),
         "8d" => Some("apulsator=mode=sine:hz=0.12,aecho=0.8:0.88:40:0.3"),
         "original" => Some(""),
         _ => None,
@@ -216,6 +216,13 @@ mod tests {
         for effect in ["slow-reverb", "nightcore", "bass-boost", "8d", "original"] {
             assert!(filter_for(effect).is_some(), "{effect} has a filter");
         }
+        // Source values (audit 2026-12-13 item 27).
+        assert_eq!(filter_for("slow-reverb"),
+                   Some("atempo=0.85,aecho=0.8:0.88:60:0.4"));
+        assert_eq!(filter_for("nightcore"),
+                   Some("asetrate=44100*1.2,atempo=1/1.2"));
+        assert_eq!(filter_for("bass-boost"),
+                   Some("bass=g=12:f=110:w=0.6,volume=0.9"));
         assert!(filter_for("chipmunk").is_none());
         assert!(filter_for("").is_none());
     }

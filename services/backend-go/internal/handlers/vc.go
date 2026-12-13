@@ -556,11 +556,15 @@ func (h *Handlers) vcPlayNext(ctx context.Context, req uds.Request) (any, error)
 
 // --- vc.loop / vc.shuffle / vc.autoplay / vc.autoplay_skip / vc.volume ---
 
-// vcLoop sets the remaining replays of the current track (0-10).
+// vcLoop sets the remaining replays of the current track (0-10),
+// or loop-queue mode when loop_queue is present (item 25:
+// {loop_queue:true|false}; count 0 also clears loop-queue, so
+// /loop off turns every loop form off).
 func (h *Handlers) vcLoop(ctx context.Context, req uds.Request) (any, error) {
 	var p struct {
-		ChatID int64 `json:"chat_id"`
-		Count  *int  `json:"count"`
+		ChatID    int64 `json:"chat_id"`
+		Count     *int  `json:"count"`
+		LoopQueue *bool `json:"loop_queue"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -568,6 +572,13 @@ func (h *Handlers) vcLoop(ctx context.Context, req uds.Request) (any, error) {
 	chatID, err := chatIDOf(req, p.ChatID)
 	if err != nil {
 		return nil, err
+	}
+	if p.LoopQueue != nil {
+		snap, err := h.rooms.SetLoopQueue(chatID, *p.LoopQueue)
+		if err != nil {
+			return nil, mapRoomErr(err)
+		}
+		return nowPlayingResp(snap), nil
 	}
 	if p.Count == nil {
 		return nil, errBadRequest("count is required")
@@ -578,6 +589,11 @@ func (h *Handlers) vcLoop(ctx context.Context, req uds.Request) (any, error) {
 	snap, err := h.rooms.SetLoop(chatID, *p.Count)
 	if err != nil {
 		return nil, mapRoomErr(err)
+	}
+	if *p.Count == 0 && snap.LoopQueue {
+		if snap, err = h.rooms.SetLoopQueue(chatID, false); err != nil {
+			return nil, mapRoomErr(err)
+		}
 	}
 	return nowPlayingResp(snap), nil
 }
@@ -880,7 +896,8 @@ func panelState(snap model.NowPlaying) map[string]any {
 		"position_sec": snap.PositionSec,
 		"duration_sec": duration,
 		"volume":       snap.Volume,
-		"loop":         snap.Loop > 0,
+		"loop":         snap.Loop > 0 || snap.LoopQueue,
+		"loop_queue":   snap.LoopQueue,
 		"queue_count":  len(snap.Queue),
 		"buttons":      panelButtons,
 	}
@@ -1022,6 +1039,11 @@ func (h *Handlers) panelAction(ctx context.Context, chatID int64, action string)
 		var err error
 		if snap, err = h.rooms.SetLoop(chatID, target); err != nil {
 			return nil, mapRoomErr(err)
+		}
+		if target == 0 && snap.LoopQueue {
+			if snap, err = h.rooms.SetLoopQueue(chatID, false); err != nil {
+				return nil, mapRoomErr(err)
+			}
 		}
 		if target == 0 {
 			message = "Loop off."

@@ -84,11 +84,11 @@ func TestValidEffect(t *testing.T) {
 }
 
 func TestPresetRate(t *testing.T) {
-	if got := PresetRate("nightcore", nil); got != 1.25 {
-		t.Errorf("nightcore rate = %v, want 1.25", got)
+	if got := PresetRate("nightcore", nil); got != 1.2 {
+		t.Errorf("nightcore rate = %v, want 1.2", got)
 	}
-	if got := PresetRate("slow-reverb", nil); got != 0.8 {
-		t.Errorf("slow-reverb rate = %v, want 0.8", got)
+	if got := PresetRate("slow-reverb", nil); got != 0.85 {
+		t.Errorf("slow-reverb rate = %v, want 0.85", got)
 	}
 	if got := PresetRate("bass-boost", nil); got != 1.0 {
 		t.Errorf("bass-boost rate = %v, want 1.0", got)
@@ -101,8 +101,8 @@ func TestPresetRate(t *testing.T) {
 	if got := PresetRate("nightcore", map[string]float64{"rate": 1.5}); got != 1.5 {
 		t.Errorf("nightcore rate override = %v, want 1.5", got)
 	}
-	if got := PresetRate("nightcore", map[string]float64{"rate": 0}); got != 1.25 {
-		t.Errorf("nightcore rate 0 = %v, want preset 1.25", got)
+	if got := PresetRate("nightcore", map[string]float64{"rate": 0}); got != 1.2 {
+		t.Errorf("nightcore rate 0 = %v, want preset 1.2", got)
 	}
 	if got := PresetRate("bass-boost", map[string]float64{"rate": 1.5}); got != 1.0 {
 		t.Errorf("bass-boost rate override = %v, want 1.0", got)
@@ -110,8 +110,8 @@ func TestPresetRate(t *testing.T) {
 }
 
 func TestPresetBassDB(t *testing.T) {
-	if got := PresetBassDB("bass-boost"); got != 10.0 {
-		t.Errorf("bass-boost bass = %v dB, want 10", got)
+	if got := PresetBassDB("bass-boost"); got != 12.0 {
+		t.Errorf("bass-boost bass = %v dB, want 12", got)
 	}
 	if got := PresetBassDB("nightcore"); got != 0.0 {
 		t.Errorf("nightcore bass = %v dB, want 0", got)

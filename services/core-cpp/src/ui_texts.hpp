@@ -1294,6 +1294,7 @@ inline const char* kCtlAlreadyJoined =
 inline const char* kCtlNotMuted = "<b>Not muted.</b>";
 inline const char* kCtlLoopOn = "<b>Turned loop on.</b>";
 inline const char* kCtlLoopOff = "<b>Turned loop off.</b>";
+inline const char* kCtlLoopQueueOn = "<b>Loop queue on.</b> The whole queue repeats.";
 
 // Control panel /menu (remix §2.3, §4). Admin-only; only the user who
 // sent the replied-to command may press (others silently ignored).

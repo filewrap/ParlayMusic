@@ -282,8 +282,10 @@ func TestFinishFileRenameAndLibraryRecord(t *testing.T) {
 	if oversize {
 		t.Fatal("11-byte file must not be oversize")
 	}
-	if size != 11 {
-		t.Fatalf("size = %d, want 11", size)
+	// ID3 tagging (item 32) grows the file; the reported size
+	// is the tagged size on disk.
+	if st, err := os.Stat(path); err != nil || size != st.Size() || size <= 11 {
+		t.Fatalf("size = %d, want tagged on-disk size > 11 (stat %v)", size, err)
 	}
 	if filepath.Base(path) != "Rick Astley - Never Gonna Give You Up.mp3" {
 		t.Fatalf("renamed path = %q (path_template not applied)", path)
@@ -296,7 +298,7 @@ func TestFinishFileRenameAndLibraryRecord(t *testing.T) {
 	if !ok {
 		t.Fatal("finished download was not recorded in the library index")
 	}
-	if entry.SizeBytes != 11 || entry.FilePath != path {
+	if entry.SizeBytes != size || entry.FilePath != path {
 		t.Fatalf("library entry = %+v", entry)
 	}
 	// Collision: a second file with the same template name is

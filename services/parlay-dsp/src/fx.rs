@@ -2,7 +2,7 @@
 //! frames, in f32 throughout — **no 16-bit intermediate anywhere**.
 //!
 //! Chain order (per frame):
-//! 1. bass — RBJ low-shelf biquad (port of ffmpeg `bass=g=10:f=110:w=0.6`),
+//! 1. bass — RBJ low-shelf biquad (port of ffmpeg `bass=g=12:f=110:w=0.6`),
 //!    coefficients interpolated per-sample when the gain moves.
 //! 2. echo — ffmpeg `aecho` semantics (in_gain / out_gain / delay / decay),
 //!    wet level ramped per-sample.

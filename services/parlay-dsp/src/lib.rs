@@ -272,7 +272,7 @@ pub unsafe extern "C" fn parlay_dsp_set_preset(handle: u64, preset: *const c_cha
     })
 }
 
-/// Playback speed ratio, 0.5–2.0 (clamped). 1.25 = nightcore, 0.8 = slow.
+/// Playback speed ratio, 0.5–2.0 (clamped). 1.2 = nightcore, 0.85 = slow.
 #[no_mangle]
 pub unsafe extern "C" fn parlay_dsp_set_speed(handle: u64, speed: c_double) -> c_int {
     catch(|| match lookup(handle) {

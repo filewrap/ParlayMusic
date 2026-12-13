@@ -5,15 +5,15 @@
 //!
 //! Preset mapping (ffmpeg chain -> parlay-dsp parameters):
 //! * `original`    — everything off, speed 1.0.
-//! * `nightcore`   — speed 1.25. (Deviation, documented in README.md: the
-//!   ffmpeg chain was `asetrate=44100*1.25,atempo=1/1.25`, i.e. pitch up
+//! * `nightcore`   — speed 1.2. (Deviation, documented in README.md: the
+//!   ffmpeg chain was `asetrate=44100*1.2,atempo=1/1.2`, i.e. pitch up
 //!   with tempo restored; parlay-dsp implements nightcore as a pure
 //!   resample-ratio speed-up — pitch AND tempo up, vinyl-style — per the
 //!   locked doc's "dynamic resampler ratio" design.)
-//! * `bass-boost`  — bass +10 dB @ 110 Hz, shelf slope 0.6, post-gain 0.9
-//!   (ffmpeg `bass=g=10:f=110:w=0.6,volume=0.9`).
-//! * `slow-reverb` — speed 0.8 + echo (60 ms, decay 0.4) + Freeverb
-//!   (ffmpeg `atempo=0.8,aecho=0.8:0.88:60:0.4`; the locked doc upgrades
+//! * `bass-boost`  — bass +12 dB @ 110 Hz, shelf slope 0.6, post-gain 0.9
+//!   (ffmpeg `bass=g=12:f=110:w=0.6,volume=0.9`).
+//! * `slow-reverb` — speed 0.85 + echo (60 ms, decay 0.4) + Freeverb
+//!   (ffmpeg `atempo=0.85,aecho=0.8:0.88:60:0.4`; the locked doc upgrades
 //!   the tail to a stereo Freeverb/FDN reverb — the aecho is kept as the
 //!   early echo and the Freeverb supplies the tail).
 //! * `8d`          — echo (40 ms, decay 0.3) + LFO pan 0.12 Hz + Haas
@@ -34,7 +34,7 @@ pub const BASS_MAX_DB: f64 = 24.0;
 pub const VOLUME_MIN: f64 = 0.0;
 pub const VOLUME_MAX: f64 = 200.0;
 
-/// Bass shelf constants from the port (ffmpeg `bass=g=10:f=110:w=0.6`).
+/// Bass shelf constants from the port (ffmpeg `bass=g=12:f=110:w=0.6`).
 pub const BASS_FREQ_HZ: f32 = 110.0;
 pub const BASS_SLOPE: f32 = 0.6;
 /// Post-bass compensation from the port (`volume=0.9` in the bass chain).
@@ -76,15 +76,15 @@ pub fn preset(name: &str) -> Option<FxTargets> {
     match name {
         "original" => Some(t),
         "nightcore" => {
-            t.speed = 1.25;
+            t.speed = 1.2;
             Some(t)
         }
         "bass-boost" => {
-            t.bass_db = 10.0;
+            t.bass_db = 12.0;
             Some(t)
         }
         "slow-reverb" => {
-            t.speed = 0.8;
+            t.speed = 0.85;
             t.echo_on = true;
             t.echo_delay_ms = 60.0;
             t.echo_decay = 0.4;
@@ -154,7 +154,7 @@ impl FxCurrents {
         let coeffs = BiquadCoeffs::low_shelf(self.bass_db as f32, BASS_FREQ_HZ, BASS_SLOPE, 48_000.0);
         // Post-gain 0.9 only while bass is boosted (ramps with the gain).
         let post = if self.bass_db > 0.0 {
-            1.0 - (1.0 - BASS_POST_GAIN) * (self.bass_db as f32 / 10.0).clamp(0.0, 1.0)
+            1.0 - (1.0 - BASS_POST_GAIN) * (self.bass_db as f32 / 12.0).clamp(0.0, 1.0)
         } else {
             1.0
         };

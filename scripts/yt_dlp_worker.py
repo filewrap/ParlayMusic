@@ -57,8 +57,10 @@ The Go client locates that python itself; this script only requires
 that `import yt_dlp` works in whatever interpreter runs it.
 """
 
+import glob
 import json
 import os
+import random
 import sys
 
 try:
@@ -70,24 +72,104 @@ except ImportError as exc:  # pragma: no cover - startup failure
 
 _YDL = None
 _YDL_COOKIES = None
+_YDL_COOKIES_FILE = None
 
 
-def _find_cookie_file():
-    """Locate YouTube/yt-dlp cookies file if available."""
-    for env_k in ("YTDLP_COOKIEFILE", "YTDLP_COOKIES", "YOUTUBE_COOKIEFILE", "YOUTUBE_COOKIES", "COOKIE_FILE"):
+_COOKIE_ENV_KEYS = ("YTDLP_COOKIEFILE", "YTDLP_COOKIES",
+                    "YOUTUBE_COOKIEFILE", "YOUTUBE_COOKIES", "COOKIE_FILE")
+_COOKIE_DIR_ENV_KEYS = ("YTDLP_COOKIE_DIR", "YTDLP_COOKIES_DIR",
+                        "YOUTUBE_COOKIE_DIR", "COOKIE_DIR")
+
+
+def _cookie_pool_in(directory):
+    """Non-empty *.txt cookie files in a directory, sorted.
+
+    example.txt is skipped (YukkiMusic cookies loader rule).
+    """
+    out = []
+    for path in sorted(glob.glob(os.path.join(directory, "*.txt"))):
+        if os.path.basename(path) == "example.txt":
+            continue
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                out.append(os.path.abspath(path))
+        except OSError:
+            continue
+    return out
+
+
+def _find_cookie_files():
+    """Locate the YouTube/yt-dlp cookie pool (rotation, item 28).
+
+    YukkiMusic keeps config/cookies/*.txt and picks a random file
+    per yt-dlp call (cookies.GetRandomCookieFile). Parlay shape:
+    an explicit cookie DIRECTORY env (YTDLP_COOKIE_DIR etc.) is
+    the pool; an explicit cookie FILE env is the pool head plus
+    any sibling *.txt files next to it, so dropping cookies2.txt
+    beside the configured cookies.txt (the compose ./cookies
+    mount) enables rotation with no config change; otherwise
+    the known locations are checked as directories first
+    (/cookies, <repo>/cookies), then as single files.
+    """
+    for env_k in _COOKIE_DIR_ENV_KEYS:
         val = os.environ.get(env_k)
-        if val and os.path.isfile(val):
-            return val
+        if val and os.path.isdir(val):
+            pool = _cookie_pool_in(val)
+            if pool:
+                return pool
+    for env_k in _COOKIE_ENV_KEYS:
+        val = os.environ.get(env_k)
+        if not val:
+            continue
+        if os.path.isdir(val):
+            pool = _cookie_pool_in(val)
+            if pool:
+                return pool
+        elif os.path.isfile(val):
+            head = os.path.abspath(val)
+            pool = [head]
+            for path in _cookie_pool_in(os.path.dirname(head)):
+                if path != head:
+                    pool.append(path)
+            return pool
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for directory in ("/cookies", os.path.join(root, "cookies"),
+                      os.path.join(root, "data", "cookies")):
+        if os.path.isdir(directory):
+            pool = _cookie_pool_in(directory)
+            if pool:
+                return pool
     candidates = [
         "/root/cookies.txt",
         os.path.expanduser("~/cookies.txt"),
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "cookies.txt"),
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt"),
+        os.path.join(root, "data", "cookies.txt"),
+        os.path.join(root, "cookies.txt"),
     ]
     for c in candidates:
         if os.path.isfile(c):
-            return os.path.abspath(c)
-    return None
+            return [os.path.abspath(c)]
+    return []
+
+
+def _find_cookie_file():
+    """First cookie file of the pool, or None (compat helper)."""
+    pool = _find_cookie_files()
+    return pool[0] if pool else None
+
+
+def _rotated_cookie_files():
+    """Pool in rotation order: random head, then the rest.
+
+    The random pick is YukkiMusic's GetRandomCookieFile; the
+    remaining files follow in pool order so a dead/expired
+    cookie file fails over to the next one instead of failing
+    the whole auth retry.
+    """
+    pool = _find_cookie_files()
+    if len(pool) <= 1:
+        return pool
+    head = random.choice(pool)
+    return [head] + [p for p in pool if p != head]
 
 
 def _base_opts():
@@ -175,18 +257,22 @@ def _needs_auth(msg):
     return any(marker in m for marker in _AUTH_MARKERS)
 
 
-def _ydl_cookies():
-    """Warm YoutubeDL instance WITH the cookie file, or None.
+def _ydl_cookies(cookie_file=None):
+    """YoutubeDL instance WITH one cookie file, or None.
 
-    Built lazily on first auth-gated retry only. Returns None when
-    no cookie file exists, so the caller can report honestly instead
-    of retrying into the void.
+    With no argument the rotation head is used and the instance
+    is cached per file (a different rotated file rebuilds it).
+    Returns None when no cookie file exists, so the caller can
+    report honestly instead of retrying into the void.
     """
-    global _YDL_COOKIES
-    if _YDL_COOKIES is None:
-        cf = _find_cookie_file()
-        if not cf:
+    global _YDL_COOKIES, _YDL_COOKIES_FILE
+    cf = cookie_file
+    if cf is None:
+        pool = _rotated_cookie_files()
+        if not pool:
             return None
+        cf = pool[0]
+    if _YDL_COOKIES is None or _YDL_COOKIES_FILE != cf:
         opts = _base_opts()
         opts["cookiefile"] = cf
         # Resolve audio-only media. The default yt-dlp selection can
@@ -195,6 +281,7 @@ def _ydl_cookies():
         # client has exposed only adaptive formats.
         opts["format"] = "251/bestaudio/best"
         _YDL_COOKIES = yt_dlp.YoutubeDL(opts)
+        _YDL_COOKIES_FILE = cf
     return _YDL_COOKIES
 
 
@@ -219,19 +306,27 @@ def _extract(params):
                 pass
         if not _needs_auth(str(exc)):
             raise
-        ydl_c = _ydl_cookies()
-        if ydl_c is None:
+        pool = _rotated_cookie_files()
+        if not pool:
             raise
         sys.stderr.write(
-            "yt-dlp: cookieless extract failed (%s), retrying with cookies\n"
-            % str(exc)[:160])
+            "yt-dlp: cookieless extract failed (%s), retrying with "
+            "cookies (%d file(s) in rotation)\n"
+            % (str(exc)[:160], len(pool)))
         sys.stderr.flush()
-        try:
-            return ydl_c.extract_info(url, download=False)
-        except Exception as exc2:  # noqa: BLE001 - report both attempts
-            raise RuntimeError(
-                "extract failed cookieless (%s) and with cookies (%s)"
-                % (exc, exc2))
+        last = None
+        for cf in pool:
+            try:
+                return _ydl_cookies(cf).extract_info(url, download=False)
+            except Exception as exc2:  # noqa: BLE001 - try next cookie file
+                last = exc2
+                sys.stderr.write(
+                    "yt-dlp: cookie file %s failed (%s), rotating\n"
+                    % (os.path.basename(cf), str(exc2)[:160]))
+                sys.stderr.flush()
+        raise RuntimeError(
+            "extract failed cookieless (%s) and with cookies (%s)"
+            % (exc, last))
 
 
 def _download(params):
@@ -276,23 +371,34 @@ def _download(params):
     except Exception as exc:  # noqa: BLE001 - retry path below
         if not _needs_auth(str(exc)):
             raise
-        cf = _find_cookie_file()
-        if not cf:
+        pool = _rotated_cookie_files()
+        if not pool:
             raise
         sys.stderr.write(
-            "yt-dlp: cookieless download failed (%s), retrying with cookies\n"
-            % str(exc)[:160])
+            "yt-dlp: cookieless download failed (%s), retrying with "
+            "cookies (%d file(s) in rotation)\n"
+            % (str(exc)[:160], len(pool)))
         sys.stderr.flush()
-        opts["cookiefile"] = cf
         # Anonymously minted token + authenticated cookies can fail
         # validation server-side: the cookie retry runs tokenless.
         opts.pop("extractor_args", None)
-        try:
-            yt_dlp.YoutubeDL(opts).download([url])
-        except Exception as exc2:  # noqa: BLE001 - report both attempts
+        last = None
+        for cf in pool:
+            opts["cookiefile"] = cf
+            try:
+                yt_dlp.YoutubeDL(opts).download([url])
+                last = None
+                break
+            except Exception as exc2:  # noqa: BLE001 - try next cookie file
+                last = exc2
+                sys.stderr.write(
+                    "yt-dlp: cookie file %s failed (%s), rotating\n"
+                    % (os.path.basename(cf), str(exc2)[:160]))
+                sys.stderr.flush()
+        if last is not None:
             raise RuntimeError(
                 "download failed cookieless (%s) and with cookies (%s)"
-                % (exc, exc2))
+                % (exc, last))
     after = sorted(
         (os.path.join(outdir, f) for f in os.listdir(outdir)
          if f not in before and os.path.isfile(os.path.join(outdir, f))),

@@ -18,7 +18,9 @@ namespace parlay {
 //   sudoers, chats, users, bl_users, bl_chats (sets seeded from env
 //     + learned at runtime; the dispatcher gates on them per command)
 //   auth:<user_id> (sets: per-chat authorized users)
-//   shareblocked (set: reported share senders)
+//   shareblocked (set: reported share senders, legacy global),
+//   shareblockpair (set: "<reporter>:<reported>" pair blocks),
+//   sharehist (set: share log/feedback/report dedup history)
 //   maintenance, maint_reason (kv: owner maintenance mode + reason)
 //   logger_on (kv: log-channel mirroring toggle)
 //   call:<chat_id> (kv: active-call markers; keys("call:") counts

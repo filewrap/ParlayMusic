@@ -1319,11 +1319,12 @@
       "service": "backend-go:handlers"
     },
     "vc.loop": {
-      "from": "ParvatiMusic bot/src/modules/vc.rs handle_loop, bot/src/room.rs loop_n",
+      "from": "ParvatiMusic bot/src/modules/vc.rs handle_loop, bot/src/room.rs loop_n; loop_queue from openradiobot /loop queue (audit 2026-12-13 item 25)",
       "method": "UDS vc.loop",
       "request": {
         "chat_id": "ChatId",
-        "count": "integer 0..=10"
+        "count": "integer 0..=10 (optional when loop_queue is present; 0 also clears loop_queue)",
+        "loop_queue": "boolean (optional; ended track re-queues at the end)"
       },
       "response": {
         "now_playing": "NowPlaying"
@@ -1961,6 +1962,10 @@
         "loop_count": {
           "type": "integer",
           "description": "IPC-1: canonical UI field; remaining replays of the current track, 0 = off (engines may also report loop)"
+        },
+        "loop_queue": {
+          "type": "boolean",
+          "description": "loop-queue mode: the ended track re-queues at the end, whole queue repeats (item 25)"
         },
         "speed": {
           "type": "number",

@@ -659,7 +659,14 @@ bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
     CommandContext ctx;
     ctx.message = msg;
     ctx.command = "share";
-    if (store_.sismember("shareblocked", std::to_string(msg.from.id))) {
+    // Block store (feel-me blacklist, audit 2026-12-13 item 26):
+    // a report blocks the (reporter, reported) pair; the legacy
+    // global shareblocked set is still honoured for blocks
+    // recorded before the pair store existed.
+    if (store_.sismember("shareblocked", std::to_string(msg.from.id)) ||
+        store_.sismember("shareblockpair",
+                         std::to_string(target_id) + ":" +
+                             std::to_string(msg.from.id))) {
         replyHtml(ctx, ui_texts::fmt(
                            ui_texts::kShareBlocked,
                            {{"name", ui_texts::htmlEscape(
@@ -684,6 +691,12 @@ bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
         ok = tg_.forwardMessage(target_id, msg.chat.id, msg.message_id);
     }
     if (ok) {
+        // feel-me LOG history row (item 26).
+        store_.sadd("sharehist",
+                    "log:" + std::to_string(msg.from.id) + ":" +
+                        std::to_string(target_id) + ":" +
+                        std::to_string(msg.message_id) + ":" +
+                        msg.media_file_unique_id);
         store_.del("sharetarget:" + std::to_string(msg.from.id));
         replyHtml(ctx, ui_texts::kShareSent);
     } else {
@@ -905,10 +918,23 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 replyHtml(ctx, ui_texts::kShareFeedbackSent);
                 return;
             }
-            // No dedup (ruling 8): no feedback store/endpoint exists,
-            // so feedback is sent every time — never "already sent".
-            // Dedup is future work; kShareFeedbackAlready is kept in
-            // ui_texts.hpp for it.
+            // Dedup + block (feel-me history/blacklist, item 26):
+            // one feedback per (recipient, sender, message, file);
+            // a sender who reported/blocked this recipient gets
+            // no feedback from them.
+            std::string hist = "feedback:" + std::to_string(user) +
+                               ":" + sender + ":" + msg_id + ":" + fuid;
+            if (store_.sismember("sharehist", hist)) {
+                replyHtml(ctx, ui_texts::kShareFeedbackAlready);
+                return;
+            }
+            if (store_.sismember("shareblocked",
+                                 std::to_string(user)) ||
+                store_.sismember("shareblockpair",
+                                 sender + ":" + std::to_string(user))) {
+                replyHtml(ctx, ui_texts::kShareFeedbackBlocked);
+                return;
+            }
             std::string err;
             std::string fwd = "Feedback from " +
                               ui_texts::htmlEscape(
@@ -919,6 +945,10 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 reply(ctx, "Could not send the feedback: " + err);
                 return;
             }
+            // Record only after a successful send, so a failed
+            // delivery can be retried (feel-me set_history after
+            // the relay).
+            store_.sadd("sharehist", hist);
             replyHtml(ctx, ui_texts::kShareFeedbackSent);
             return;
         }
@@ -4633,11 +4663,29 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
     int64_t chat = vcTarget(ctx);
     if (args.empty()) {
         int n = chatRtIntField(chat, "loop", 0);
-        replyHtml(ctx, n > 0 ? ui_texts::kCtlLoopOn
-                             : "Usage: /loop <1-10|off>");
+        bool lq = chatRtIntField(chat, "loop_queue", 0) != 0;
+        replyHtml(ctx, lq ? ui_texts::kCtlLoopQueueOn
+                    : n > 0 ? ui_texts::kCtlLoopOn
+                            : "Usage: /loop <1-10|queue|off>");
         return;
     }
     std::string a = lowerStr(args[0]);
+    if (a == "queue") {
+        // Loop-queue mode (openradiobot /loop queue, audit
+        // 2026-12-13 item 25): ended track re-queues at the end.
+        Json body = Json::objectOf({
+            {"chat_id", Json(chat)},
+            {"loop_queue", Json(true)},
+        });
+        IpcResult r = vcCall(ctx, "loop", body);
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        setChatRtField(chat, "loop_queue", "1");
+        replyHtml(ctx, ui_texts::kCtlLoopQueueOn);
+        return;
+    }
     int64_t count = -1;
     if (a == "off" || a == "disable") {
         count = 0;
@@ -4647,7 +4695,7 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
         if (n > 10) n = 10;
         count = n;
     } else {
-        reply(ctx, "Usage: /loop <1-10|off>");
+        reply(ctx, "Usage: /loop <1-10|queue|off>");
         return;
     }
     // Native vc.loop (§1.8, §10-D3): the backend replays the current
@@ -4664,6 +4712,7 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
         return;
     }
     setChatRtField(chat, "loop", std::to_string(count));
+    if (count == 0) setChatRtField(chat, "loop_queue", "0");
     replyHtml(ctx, count > 0 ? ui_texts::kCtlLoopOn
                              : ui_texts::kCtlLoopOff);
 }
@@ -11629,10 +11678,26 @@ void Dispatcher::cbShare(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
         }
-        // No dedup (ruling 8): a blocked user cannot send feedback,
-        // but there is no "already sent" gate — every tap opens the
-        // prompt and every text is forwarded.
-        if (store_.sismember("shareblocked", std::to_string(cq.from.id))) {
+        // Dedup + block gate (feel-me, item 26): already-sent
+        // feedback answers "sent before" instead of re-opening
+        // the prompt; a blocked pair cannot send feedback.
+        if (parts[3] == std::to_string(cq.from.id)) {
+            answerCb(cq, ui_texts::kShareSelf, true);
+            return;
+        }
+        if (store_.sismember("sharehist",
+                             "feedback:" +
+                                 std::to_string(cq.from.id) + ":" +
+                                 parts[3] + ":" + parts[4] + ":" +
+                                 parts[5])) {
+            answerCb(cq, ui_texts::kShareFeedbackAlready, true);
+            return;
+        }
+        if (store_.sismember("shareblocked",
+                             std::to_string(cq.from.id)) ||
+            store_.sismember("shareblockpair",
+                             parts[3] + ":" +
+                                 std::to_string(cq.from.id))) {
             answerCb(cq, ui_texts::kShareFeedbackBlocked, true);
             return;
         }
@@ -11647,10 +11712,21 @@ void Dispatcher::cbShare(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
         }
-        // No dedup (ruling 8): reporting twice just re-blocks (the
-        // sadd is idempotent) and answers the same confirmation —
-        // never "already reported". kShareReportAlready is kept in
-        // ui_texts.hpp for the future dedup work.
+        // Report dedup + pair block (feel-me set_to_blacklist
+        // unique-violation -> "already reported", item 26). The
+        // legacy global shareblocked sadd stays, preserving the
+        // existing product behaviour for older blocks.
+        if (parts[3] == std::to_string(cq.from.id)) {
+            answerCb(cq, ui_texts::kShareSelf, true);
+            return;
+        }
+        std::string pair = std::to_string(cq.from.id) + ":" + parts[3];
+        if (store_.sismember("shareblockpair", pair)) {
+            answerCb(cq, ui_texts::kShareReportAlready, true);
+            return;
+        }
+        store_.sadd("shareblockpair", pair);
+        store_.sadd("sharehist", "report:" + pair + ":" + parts[4]);
         store_.sadd("shareblocked", parts[3]);
         answerCb(cq, ui_texts::kShareReported);
         return;
