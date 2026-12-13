@@ -752,6 +752,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 				return out, snap, nil
 			}
 			binds++
+			*out.Track = h.convertTransport(ctx, chatID, *out.Track)
 			if berr := h.bindAfterAdvance(ctx, chatID, *out.Track); berr != nil {
 				// Classified end-of-the-line first: a
 				// Fatal bind error (GROUPCALL_INVALID,
@@ -1249,6 +1250,21 @@ func (h *Handlers) transportFor(chatID int64) string {
         if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" { return "youtube" }
     }
     return "parallel"
+}
+// convertTransport: autoplay/queue picks respect Transport setting.
+// YouTube transport re-resolves title+artist via Yuki and the track
+// itself carries source YouTube (card/events), not just the stream.
+func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track model.Track) model.Track {
+    if h.transportFor(chatID) != "youtube" || track.Source == "youtube" { return track }
+    q := track.Title
+    if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
+    yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
+    if err != nil {
+        log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
+        return track
+    }
+    yt.RequestedBy = track.RequestedBy
+    return yt
 }
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
     if h.transportFor(chatID) == "youtube" {
