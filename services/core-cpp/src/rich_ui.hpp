@@ -135,8 +135,7 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         // 2026-12-13): Playing [Now] Through [JioSaavn].
         // "Through" is plain text, NOT a button.
         std::vector<Json> parts;
-        parts.push_back(rich::rtBold(rich::rtPlain(
-            paused ? "Playing \u2014 Paused " : "Playing ")));
+        built = card.message.heading(2, rich::rtPlain(paused ? "Playing \u2014 Paused" : "Playing"), &card.error); if (!built) {} else parts.push_back(rich::rtPlain(""));
         Json now_btn = rich::rtButton(
             rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
                                        ButtonStyle::Primary),
@@ -210,6 +209,7 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
                 {rich::rtBold(rich::rtPlain("Up next: ")),
                  rich::rtPlain(detail::raw(track.next_title))}),
             &card.error);
+    if (built) built = card.message.paragraph(rich::rtPlain(" "), &card.error);
     if (built) built = card.message.divider(&card.error);
     if (built)
         built = card.message.pullQuote(

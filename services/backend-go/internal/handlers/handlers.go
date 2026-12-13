@@ -534,7 +534,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 			// Do not call this a successful bind until the DSP has sent
 			// at least one real PCM frame to ntgcalls. A connected call or
 			// a running decoder goroutine alone can still produce silence.
-			frameCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			frameCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)
 			cancel()
 			if frameErr != nil {
@@ -568,7 +568,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		if rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL && !resolver.IsPreviewURL(fresh.StreamURL) {
 			log.Printf("handlers: bind chat %d track %s failed (%v); falling back to %s stream", chatID, track.ID, lastErr, fresh.Source)
 			if err := h.tryBindOnceAt(ctx, chatID, fresh, opts, startSec); err == nil {
-				frameCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				frameCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 				frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)
 				cancel()
 				if frameErr == nil {
@@ -691,7 +691,7 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 // track whose bind just failed, marked stuck for the watchdog
 // (item 14), which advances past it on its next tick — the queue
 // drains one broken track per watchdog tick instead of wedging.
-const maxBindAttempts = 8
+const maxBindAttempts = 16
 
 // advancePlayback runs one room Advance and drives voice + events
 // from the outcome. It is the single advance path for vc.skip,

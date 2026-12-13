@@ -2189,8 +2189,6 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
             ct.next_title = ui_texts::htmlEscape(
                 rich::htmlUnescape(qt->find("title")->asString()));
     }
-    if (ct.next_title.empty() && autoplay)
-        ct.next_title = "Autoplay picks a similar song";
     std::string text = ui_texts::nowPlayingText(ct);
     if (!state_line.empty()) text = state_line + "\n\n" + text;
     InlineKeyboard kb = ui_texts::playerKeyboard(
@@ -2918,6 +2916,7 @@ Json Dispatcher::onJoinRequest(const Json& request) {
 
 // MAIN THREAD ONLY: run queued outbound work, then pending joins.
 void Dispatcher::tickProgressCards() {
+    return;  // no progress bar: no pointless edits while playing
     auto now = std::chrono::steady_clock::now();
     if (now - last_progress_tick_ < std::chrono::seconds(15)) return;
     last_progress_tick_ = now;
@@ -3052,6 +3051,17 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         if (!nowPlaying(chat_id, np, track)) return;
         editNowPlayingCard(chat_id, np);
         return;
+    }
+    if (event == "TrackEnded") {
+        Json npq, tq;
+        if (nowPlaying(chat_id, npq, tq)) {
+            const Json* q = npq.find("queue");
+            if (q && q->size() > 0) {
+                int64_t cid=0; bool ph=false;
+                if (cardInfo(chat_id,cid,ph)) { std::string e; InlineKeyboard empty; editCard(chat_id,cid,ph,"<b>Preparing next song\u2026</b>",empty,&e); }
+                return;
+            }
+        }
     }
     if (event == "TrackEnded" || event == "QueueEmpty") {
         settleAllQueueCards(chat_id, "Removed from queue");
