@@ -672,6 +672,18 @@ func (m *Manager) RestorePlaying(chatID int64, track model.Track, requestedBy in
 	return m.persistLocked(rs)
 }
 
+// ClearAutoplayHistory resets the autoplay exclude history so a
+// skip retry can pick again (user report 2026-12-13: skip found
+// no next track and current kept playing).
+func (m *Manager) ClearAutoplayHistory(chatID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rs, ok := m.rooms[chatID]; ok {
+		rs.st.AutoplayHistory = nil
+		_ = m.persistLocked(rs)
+	}
+}
+
 // popFrontLocked removes the front track and returns it.
 func (m *Manager) popFrontLocked(rs *roomState) (model.Track, bool) {
 	if len(rs.st.Queue) == 0 {

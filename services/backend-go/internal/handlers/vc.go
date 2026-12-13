@@ -31,6 +31,7 @@ import (
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
+	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/thumbs"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
@@ -257,10 +258,19 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 		}
 		if rerr := h.rooms.RestorePlaying(chatID, *before.Track, reqBy, before.PositionSec); rerr == nil {
 			h.setFeeding(chatID, before.Track.ID)
-			if restored, ok := h.rooms.Snapshot(chatID); ok {
-				log.Printf("handlers: skip chat %d found no next track; current track %s keeps playing", chatID, before.Track.ID)
-				return nowPlayingResp(restored), nil
+			// Skip must skip (user report 2026-12-13): retry
+			// advance once with autoplay history cleared; if
+			// still no next track, end session and leave
+			// instead of silently keeping current playing.
+			h.rooms.ClearAutoplayHistory(chatID)
+			_, snap2, err2 := h.advancePlayback(ctx, chatID, "", true)
+			if err2 == nil && snap2.Track != nil {
+				return nowPlayingResp(snap2), nil
 			}
+			log.Printf("handlers: skip chat %d no next track after retry; ending session", chatID)
+			h.endSession(chatID, room.AdvanceOutcome{EndedTrack: before.Track})
+			idle, _ := h.rooms.Snapshot(chatID)
+			return nowPlayingResp(idle), nil
 		}
 	}
 	if err != nil {

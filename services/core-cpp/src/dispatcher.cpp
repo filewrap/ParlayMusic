@@ -2860,25 +2860,36 @@ Json Dispatcher::onJoinRequest(const Json& request) {
         int64_t chat_id = chat ? chat->asInt() : 0;
         int32_t gcid = gcid_j ? static_cast<int32_t>(gcid_j->asInt(0)) : 0;
         std::string err;
-        if (gcid == 0 && chat_id != 0) gcid = groupCallId(chat_id, err);
+        // Always resolve the CURRENT group call id from the chat:
+        // the backend-cached id can be stale (2026-12-13:
+        // leaveGroupCall on stale id returned GROUPCALL_JOIN_MISSING
+        // while assistant was still joined in the live call).
+        int32_t fresh = chat_id != 0 ? groupCallId(chat_id, err) : 0;
         bool left = false;
-        if (gcid != 0 && assistant_.available()) {
-            Json req = Json::objectOf({
-                {"@type", Json("leaveGroupCall")},
-                {"group_call_id", Json(static_cast<int64_t>(gcid))},
-            });
-            Json resp = assistant_.call(req, 15.0);
-            const Json* type = resp.find("@type");
-            if (!resp.isNull() && !(type && type->asString() == "error")) {
-                left = true;
-            } else {
-                const Json* msg = resp.find("message");
-                err = msg ? msg->asString() : "leaveGroupCall timed out";
-                // Not joined anymore is the desired end state.
-                if (err.find("GROUPCALL") != std::string::npos ||
-                    err.find("not joined") != std::string::npos)
+        if (assistant_.available()) {
+            // Try fresh id first, then the passed id if different.
+            int32_t ids[2] = {fresh, gcid};
+            for (int i = 0; i < 2 && !left; ++i) {
+                int32_t id = ids[i];
+                if (id <= 0 || (i == 1 && id == fresh)) continue;
+                Json req = Json::objectOf({
+                    {"@type", Json("leaveGroupCall")},
+                    {"group_call_id", Json(static_cast<int64_t>(id))},
+                });
+                Json resp = assistant_.call(req, 15.0);
+                const Json* type = resp.find("@type");
+                if (!resp.isNull() &&
+                    !(type && type->asString() == "error")) {
                     left = true;
+                    gcid = id;
+                } else {
+                    const Json* msg = resp.find("message");
+                    err = msg ? msg->asString()
+                              : "leaveGroupCall timed out";
+                }
             }
+            // No live group call on the chat = already left.
+            if (!left && fresh == 0) left = true;
         }
         if (chat_id != 0) {
             setCallActive(chat_id, false);
