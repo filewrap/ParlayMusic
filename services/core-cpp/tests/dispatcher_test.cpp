@@ -115,6 +115,8 @@ public:
     };
     std::vector<InlineCall> inlines;
     std::string member_status_for_other = "member";
+    std::vector<parlay::ProfileAudio> profile_audios;
+    std::string message_file_id;  // getMessageAudioFileId answer
     int64_t next_id = 1000;
 
     static std::string serialiseKb(const parlay::InlineKeyboard& kb) {
@@ -313,6 +315,22 @@ public:
         } catch (...) {
             return 0;
         }
+    }
+    bool getUserProfileAudios(int64_t user_id, int limit,
+                              std::vector<parlay::ProfileAudio>& out,
+                              std::string& error_out) override {
+        (void)user_id; (void)limit; (void)error_out;
+        out = profile_audios;
+        return true;
+    }
+    bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                               std::string& file_id_out, int64_t& size_out,
+                               int64_t& duration_out) override {
+        (void)chat_id; (void)message_id;
+        file_id_out = message_file_id;
+        size_out = 12345;
+        duration_out = 200;
+        return !file_id_out.empty();
     }
     bool downloadFile(const std::string& file_id,
                       const std::string& dest_dir,
@@ -2931,17 +2949,50 @@ int main() {
               "inline search: no matches -> No results found article");
     }
     {
-        // lib/del: no library backend -> empty results (ruling 1).
+        // lib/audio/del real (port group B item 13): lib article,
+        // audio cached-audio result, del confirm article.
         Rig rig;
-        rig.ipc.inline_response = R"({"results":[]})";
-        rig.d.handleInlineQuery(makeIq("lib foo"));
-        CHECK(rig.tg.inlines.size() == 1 &&
-                  rig.tg.inlines[0].results_json == "[]",
-              "inline lib: empty results, not rendered functional");
-        rig.d.handleInlineQuery(makeIq("del foo"));
-        CHECK(rig.tg.inlines.size() == 2 &&
-                  rig.tg.inlines[1].results_json == "[]",
-              "inline del: empty results, not rendered functional");
+        rig.ipc.inline_response =
+            R"({"results":[{"id":"yt:abc","title":"Gerua","artist":"Arijit Singh","album":"Dilwale","duration_sec":285,"cached_file_id":"FID123","file_path":"/tmp/gerua.mp3","cached":true,"source":"youtube"}]})";
+        rig.d.handleInlineQuery(makeIq("lib gerua"));
+        parlay::Json res = inlineResults(rig);
+        CHECK(res.size() == 1 && resField(res, 0, "type") == "article" &&
+                  resField(res, 0, "title") == "Gerua",
+              "inline lib: library article rendered");
+        rig.d.handleInlineQuery(makeIq("audio gerua"));
+        res = inlineResults(rig);
+        CHECK(res.size() == 1 &&
+                  resField(res, 0, "type") == "audio_cached" &&
+                  resField(res, 0, "audio_file_id") == "FID123",
+              "inline audio: cached-audio result with file_id");
+        rig.d.handleInlineQuery(makeIq("del gerua"));
+        res = inlineResults(rig);
+        CHECK(res.size() == 1 &&
+                  contains(rig.tg.inlines.back().results_json,
+                           "pl:del:yes:"),
+              "inline del: delete-confirm article with token button");
+    }
+    {
+        // Bare /play profile audios (item 9): admin + idle queues
+        // profile tracks; non-admin falls through to usage.
+        Rig rig;
+        rig.ipc.play_file_response = play_file_np;
+        parlay::ProfileAudio pa;
+        pa.file_id = "PROF1"; pa.title = "One"; pa.performer = "A";
+        pa.duration_sec = 200; pa.size_bytes = 1000;
+        parlay::ProfileAudio pb = pa;
+        pb.file_id = "PROF2"; pb.title = "Two";
+        rig.tg.profile_audios = {pa, pb};
+        rig.d.handleMessage(makeMsg(-1006, 111, "/play"));
+        int play_files = 0;
+        for (const auto& post : rig.ipc.posts)
+            if (post.find("|vc.play_file") != std::string::npos)
+                play_files++;
+        CHECK(play_files == 2,
+              "bare play: both profile audios queued via vc.play_file");
+        CHECK(contains(rig.tg.replies.back(), "Queued") &&
+                  contains(rig.tg.replies.back(), "profile songs"),
+              "bare play: queued summary reply");
     }
     {
         // Deep link: inline search stores the track; /start

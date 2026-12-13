@@ -145,7 +145,15 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/id` | — | E | this chat's id |
 | `/keyboard` | `[on\|off]` | E | persistent reply keyboard |
 | `/about` | — | E | about card |
-| `/status` | — | E | cached-song status (core keeps no song cache — counts are 0); in a group, also the assistant VC activity card (call/membership/transport) |
+| `/status` | — | E | real file-id cache counts (total / this chat / this user, `library.stats`) + NetEase auth/cookie health; in a group, also the assistant VC activity card (call/membership/transport) |
+| `/library` | `[query]` | E | browse library albums/tracks (`library.browse`) with per-track tag-preview buttons (`library.tags`, `pl:lib:tags:`) |
+| `/maintain` | `[query]` | sudo | fill-missing tag preview + apply/stop buttons (`library.maintain.*`, mp3/flac native tags; preview 2 h, changed files refuse apply) |
+| `/retag` | `[query]` | sudo | canonical retag preview + apply/stop buttons (`library.retag.*`) |
+| `/resolve` | `<url>` | E | cross-service resolve (Apple/Spotify/Tidal/Shazam/YouTube/Deezer → canonical Deezer, `link.resolve`) |
+| `/nelogin` | `[status]` | sudo | NetEase QR login: QR photo + 1 s poll caption edits (waiting/scanned/expired/success), cancel button; cookie persisted backend-side, watcher DMs sudoers on death |
+| `/setcachechat` | `[chat-id\|@user\|off]` | sudo | cache chat for inline audio pre-uploads (bare in a group = this chat; unset = requester DM, deleted after capture) |
+| `/upload` | — | sudo | upload/import intake status + pending list with keep/identify/reject buttons (`upload.*`); drop folder + token/loopback web `POST /upload` |
+| `/import` | `<pending-id> <url\|deezer-album-id>` | sudo | manual-match a pending upload and file it Artist/Album into the library |
 | `/compass` | `on\|off\|reset\|delete\|count [1-10]\|suggestions` | E | Compass recommendations (step 5): opt-in hourly picks DM'd as a rich card with styled -/+ feedback; `on` needs DM + prior `/start`; inline query `compass` lists picks |
 | `/mood`, `/recs` | — | E | ML companion picks now (`ml.recommend` via backend broker; ml down = honest unavailable) |
 | `/never` | `[artist]` | E | ML never-play preference (`ml.prefs`) |
@@ -172,7 +180,8 @@ Every inline button the core sends uses `pl:<domain>:<verb>[:<arg>…]`
 (UI_INVENTORY.md §1, 64-byte limit, colon-separated). Domains:
 `help`, `start`, `close`, `player`, `queue`, `set`, `lang`, `dl`,
 `bcast`, `auth`, `search`, `vote`, `share`, `del`, `lossy`,
-`restart`, `dlset`, `spotify`. Unknown or over-long callbacks get a
+`restart`, `dlset`, `spotify`, `compass`, `live`, `ml`,
+`cleanup`, `lib`, `up`, `ne`, `noop`. Unknown or over-long callbacks get a
 polite alert, never a crash. Card presses are admin-or-requester
 gated (sudo / chat admin / auth user / `admin_mode` 2); `/menu`
 panel presses are requester-only and silently ignored for others.
@@ -183,17 +192,23 @@ The core answers `inline_query` updates itself (`answerInlineQuery`,
 via the TDLib poll loop — `getUpdates` is gone). Modes mirror the
 backend's `search.inline` (`internal/search/inline.go`): `np` / `s` /
 `l` / `help` match the whole
-query; `lib` / `del` / `search` take an argument after a space; empty
-or <3-char queries get the hint button (`np  s  l  lib  del — or type
-to search`, `start_parameter=help`). `search.inline` request carries
+query; `lib` / `del` / `audio` / `search` take an argument after a
+space (bare `lib`/`del`/`audio` also work); empty or <3-char queries
+get the hint button (`np  s  l  lib  del — or type to search`,
+`start_parameter=help`). `search.inline` request carries
 optional `chat_id` (contract v0.3.1) — the core passes it for `np` /
 `s` / `l` only, taken from `last_chat:<user>` (the user's most recent
 group chat, recorded on group text/commands and callback presses; an
 inline query carries no chat id). `l` fetches the lyrics text via
 the `vc.lyrics` UDS action with the same `chat_id` and renders the article
 (`Lyrics: {title}`, first 100 chars in the description, plain lyrics
-truncated to 4000 chars + `\n...`). `lib` / `del` return empty results
-(no library backend). `help` → two articles sending `Parlay v0.3.1`;
+truncated to 4000 chars + `\n...`). `lib` renders library browse
+articles, `audio` renders real cached-audio results (known file_id,
+else pre-upload to the cache chat / requester DM and cache it;
+honest not-cached article on failure), `del` renders delete-confirm
+articles (`pl:del:yes/no:<token>`, also drops the file-id cache
+entry); `np` uses cached audio when a file_id is known. `help` →
+two articles listing the inline modes;
 bare `search` → `Please enter a keyword`; no matches → `No results
 found`. Search tracks render as audio results when a `stream_url` is
 known, otherwise as articles — both with the `[Open in Parlay Bot]`
@@ -232,11 +247,6 @@ a plain audio result, not cached audio — the Track carries no
   (fetching → outcome) and the final snapshot is fetched after the
   call returns. The remaining step is wiring `cbDl` to
   `download.cancel` (Q4), not a backend change.
-- Inline `lib` / `del` modes return empty results (no library
-  backend behind them yet — the code only reaches the search-results
-  path `if a future library backend returns tracks`). The library
-  actions exist (`library.scan` / `library.delete` UDS), but the
-  inline path does not call them.
 - Spotify Hide-alerts button: not rendered — `ignored_by` stays 0,
   no ignore store or endpoint exists. Needs a `spotify.ignore`
   action or a `spotify.dislike` extension.
@@ -251,18 +261,11 @@ a plain audio result, not cached audio — the Track carries no
   deprecated audio-features endpoint 403s — the core DOES render the
   details card (`cbSpotify` → `spotifyDetailsText`, backend-go:spotify
   data) and hides the nulls itself.
-- Inline `Song not cached` article: not rendered — the cache-on-tap
-  flow (button → `/start` with a music ID) does not exist in the
-  core; empty searches render `No results found` instead.
 - Granular download progress is yt-dlp / Soulseek only; other
   providers report phase transitions. The core renders what the
   IPC-4 payload gives and never estimates a percentage (it renders
   no live percentage today — the progress message is edited to the
   outcome only).
-- Library delete execution (`pl:del:yes`): the confirm card is real,
-  and the `library.delete` UDS action exists (OD-3) — but the core
-  does not call it yet, so taps answer "feature unavailable"
-  honestly (Q4: wire it or keep answering unavailable).
 - Spotify companion surfaces (`/details`, `/analyze`): owned by the
   backend's `internal/spotify` (`spotify.details` /
   `spotify.analyze` UDS actions); the core routes all three verbs
@@ -274,7 +277,6 @@ a plain audio result, not cached audio — the Track carries no
   yet (same gap as the `/download-settings` row above).
 - Private-bot notice: the string exists but no private-mode config
   exists in core-cpp, so `/start` shows the normal card.
-- `/status` counts are 0: the core keeps no song cache.
 - `/play` from replied-to media: implemented — core takes the `file_id` from `reply_to_message` (audio/document/voice/video_note) and plays it through the `vc.play_file` UDS action.
 - `/speed` / `/bass` audio filter: stored per room only, applied by
   nothing yet — the Phase 5 DSP applies them (see

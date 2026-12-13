@@ -248,7 +248,7 @@ inline const char* kStartPm =
     "<h1>Parlay</h1>\n"
     "\n"
     "<b>Hey {user}.</b> Music for your voice chats — YouTube, "
-    "JioSaavn, Spotify, SoundCloud and more.\n"
+    "JioSaavn, Spotify, Apple Music, SoundCloud, Tidal and more.\n"
     "\n"
     "<b>Queue. Loop. Seek. Rooms. Mini App.</b> All in the call.";
 
@@ -967,6 +967,22 @@ inline const CmdHelp kCmdHelpTable[] = {
      "Enable the persistent reply keyboard."},
     {"about", "/about", "everyone", "Show build and version info."},
     {"status", "/status", "everyone", "Show cached-song statistics."},
+    {"library", "/library [query]", "everyone",
+     "Browse the library (albums + tracks) with tag previews."},
+    {"maintain", "/maintain [query]", "sudo",
+     "Preview + apply fill-missing tag maintenance (mp3/flac)."},
+    {"retag", "/retag [query]", "sudo",
+     "Preview + apply canonical retagging (mp3/flac)."},
+    {"resolve", "/resolve <url>", "everyone",
+     "Resolve an Apple/Spotify/Tidal/Shazam/YouTube/Deezer link to its canonical Deezer match."},
+    {"nelogin", "/nelogin [status]", "sudo",
+     "NetEase QR login (scan with the NetEase app) or login status."},
+    {"setcachechat", "/setcachechat [chat-id|off]", "sudo",
+     "Set the chat inline audio pre-uploads go to (bare in a group = this chat)."},
+    {"upload", "/upload", "sudo",
+     "Upload/import intake status and pending uploads."},
+    {"import", "/import <pending-id> <url|deezer-album-id>", "sudo",
+     "Manually match a pending upload and file it into the library."},
     {"compass", "/compass on|off|reset|delete|count [1-10]|suggestions",
      "everyone",
      "Opt-in Compass recommendations: hourly picks in your DM, +/- feedback."},
@@ -2657,7 +2673,10 @@ inline const char* kInlineHelpTitle1 =
     "1. Paste a music share URL or enter a Music ID";
 inline const char* kInlineHelpTitle2 =
     "2. Enter search + keyword to search songs";
-inline const char* kInlineHelpMessage = "Parlay v0.3.1";
+inline const char* kInlineHelpMessage =
+    "Parlay inline: np now playing, s share, l lyrics, "
+    "lib <q> library, audio <q> cached audio, del <q> delete, "
+    "search <q> or just type to search.";
 // Bare "search" with no keyword (Music163bot §6.8).
 inline const char* kInlineNeedKeyword = "Please enter a keyword";
 // A keyword search with no matches (Music163bot §6.8).
