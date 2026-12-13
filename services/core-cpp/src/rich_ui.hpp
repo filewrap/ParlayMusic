@@ -162,19 +162,14 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
                     2, rich::rtTexts(std::move(parts)), &card.error);
         }
     }
-    // Connected feel (user order 2026-12-13): L-connector into the
-    // track line, bullet into the artist line below it. Integrated
-    // into existing paragraphs, no extra block/gap added.
     if (built)
         built = card.message.paragraph(
-            rich::rtTexts(
-                {rich::rtPlain("\u2570\u2500 "),
-                 rich::rtBold(rich::rtTexts(
-                     {detail::trackRt(track),
-                      rich::rtPlain(" : " + track.duration +
-                                    (track.from_autoplay
-                                         ? " \u00B7 Autoplaying"
-                                         : ""))}))}),
+            rich::rtBold(rich::rtTexts(
+                {detail::trackRt(track),
+                 rich::rtPlain(" : " + track.duration +
+                               (track.from_autoplay
+                                    ? " \u00B7 Autoplaying"
+                                    : ""))})),
             &card.error);
     if (built && !track.artist.empty())
         built = card.message.paragraph(
@@ -200,8 +195,12 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         if (profile_btn.isNull())
             built = false;
         else
-            built = card.message.paragraph(std::move(profile_btn),
-                                           &card.error);
+            // L-connector before requester profile line (user
+            // order 2026-12-13), not before song title.
+            built = card.message.paragraph(
+                rich::rtTexts({rich::rtPlain("\u2570\u2500 "),
+                               std::move(profile_btn)}),
+                &card.error);
     } else if (built && !track.from_autoplay && !track.requester.empty())
         built = card.message.paragraph(
             rich::rtPlain(detail::raw(track.requester)), &card.error);
