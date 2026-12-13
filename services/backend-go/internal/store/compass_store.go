@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"go.etcd.io/bbolt"
 )
@@ -52,6 +53,38 @@ func (s *Store) CompassConsent(userID int64) (bool, error) {
 		return nil
 	})
 	return eligible, err
+}
+
+// RecordLastPlay stores when/where user last played (hourly-picks
+// recent-play gate + group fallback target, user order 2026-12-13).
+func (s *Store) RecordLastPlay(userID, chatID, unix int64) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		v := strconv.FormatInt(unix, 10) + ":" + strconv.FormatInt(chatID, 10)
+		return tx.Bucket(bucketCompassConsent).Put(
+			append(userKey(userID), []byte(":lastplay")...), []byte(v))
+	})
+}
+
+// LastPlay returns (unix, chatID, found).
+func (s *Store) LastPlay(userID int64) (int64, int64, bool, error) {
+	var unix, chatID int64
+	found := false
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		raw := tx.Bucket(bucketCompassConsent).Get(
+			append(userKey(userID), []byte(":lastplay")...))
+		if raw == nil {
+			return nil
+		}
+		parts := strings.SplitN(string(raw), ":", 2)
+		if len(parts) != 2 {
+			return nil
+		}
+		unix, _ = strconv.ParseInt(parts[0], 10, 64)
+		chatID, _ = strconv.ParseInt(parts[1], 10, 64)
+		found = unix > 0
+		return nil
+	})
+	return unix, chatID, found, err
 }
 
 // DeleteCompassConsent drops a user's consent row (/compass delete).

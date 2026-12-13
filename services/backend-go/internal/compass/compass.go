@@ -217,6 +217,8 @@ func mintToken() string {
 type Item struct {
 	ID           string  `json:"id"`
 	Title        string  `json:"title"`
+	Artist       string  `json:"artist,omitempty"`
+	Duration     string  `json:"duration,omitempty"`
 	SourceURL    string  `json:"source_url"`
 	Score        float64 `json:"score"`
 	Reason       string  `json:"reason"`
@@ -621,6 +623,9 @@ func (b *Broker) RecordPlayAsync(userID, chatID int64, track model.Track) {
 	if userID == 0 || track.ID == "" {
 		return
 	}
+	if err := b.store.RecordLastPlay(userID, chatID, time.Now().Unix()); err != nil {
+		log.Printf("compass: record last play for %d failed: %v", userID, err)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -673,15 +678,27 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 		log.Printf("compass: CompassDelivery with bad user_id %q", delivery.UserID)
 		return
 	}
-	eligible, err := b.store.CompassConsent(userID)
+	// Delivery rules (user order 2026-12-13): hourly picks only
+	// if the user actually played recently (7 days), and only
+	// while the Hourly Picks setting is on for their last-play
+	// chat. DM is primary in core; no DM consent no longer
+	// hard-blocks here, core falls back to tagging in the group.
+	lastUnix, lastChat, played, err := b.store.LastPlay(userID)
 	if err != nil {
-		log.Printf("compass: consent read failed for %d: %v", userID, err)
+		log.Printf("compass: last-play read failed for %d: %v", userID, err)
 		return
 	}
-	if !eligible {
-		// Parlay bot.deliver returning False: ML disables the user.
-		b.forwardDeliveryResult(delivery.DeliveryID, false, true)
+	if !played || time.Since(time.Unix(lastUnix, 0)) > 7*24*time.Hour {
+		log.Printf("compass: hourly picks for %d skipped, no recent play", userID)
+		b.forwardDeliveryResult(delivery.DeliveryID, true, false)
 		return
+	}
+	if lastChat != 0 {
+		if st, found, err := b.store.GetSettings(lastChat); err == nil && found && !st.HourlyPicksOn() {
+			log.Printf("compass: hourly picks off for chat %d", lastChat)
+			b.forwardDeliveryResult(delivery.DeliveryID, true, false)
+			return
+		}
 	}
 	if !b.gate.TryPush(userID, "compass") {
 		// ML already pushed inside the shared cooldown (step 7).
@@ -709,11 +726,14 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 	})
 }
 
-// deliveryChatID routes hourly picks to the GROUP (user order
-// 2026-12-12), not DM: the group room where playback is active,
-// else the most recently updated group room, else the user's DM
-// only when no group room is known.
+// deliveryChatID is the group fallback target when DM cannot be
+// sent (user order 2026-12-13): last-play group first.
 func (b *Broker) deliveryChatID(userID int64) int64 {
+	// Fallback target only (DM is primary): group where user
+	// last played, else active/most-recent group room.
+	if _, lastChat, played, err := b.store.LastPlay(userID); err == nil && played && lastChat < 0 {
+		return lastChat
+	}
 	ids, err := b.store.ListRoomIDs()
 	if err != nil {
 		return userID

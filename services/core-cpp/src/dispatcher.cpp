@@ -1300,6 +1300,8 @@ ui_texts::ChatSettings parseSettingsJson(const Json& settings) {
         s.chat_music_download = v->asBool(s.chat_music_download);
     if ((v = settings.find("transport")) != nullptr && v->isString())
         s.transport = v->asString();
+    if ((v = settings.find("hourly_picks")) != nullptr)
+        s.hourly_picks = v->asBool(s.hourly_picks);
     return s;
 }
 
@@ -1322,6 +1324,7 @@ void applySettingKey(ui_texts::ChatSettings& s, const std::string& key,
     else if (key == "paginate_purge_old") s.paginate_purge_old = value.asBool(s.paginate_purge_old);
     else if (key == "chat_music_download") s.chat_music_download = value.asBool(s.chat_music_download);
     else if (key == "transport" && value.isString()) s.transport = value.asString();
+    else if (key == "hourly_picks") s.hourly_picks = value.asBool(s.hourly_picks);
     // clean_mode has no field: it is derived from clean_delay_min > 0.
 }
 
@@ -2049,6 +2052,7 @@ bool Dispatcher::saveChatSettings(int64_t chat_id,
     postIfChanged("chat_music_download", Json(s.chat_music_download),
                   s.chat_music_download != cur.chat_music_download);
     postIfChanged("transport", Json(s.transport), s.transport != cur.transport);
+    postIfChanged("hourly_picks", Json(s.hourly_picks), s.hourly_picks != cur.hourly_picks);
     return ok;
 }
 
@@ -8985,6 +8989,7 @@ rich_ui::RichCard Dispatcher::compassCardFromItems(const std::string& title,
             rich_ui::CompassItem ci;
             if (const Json* v = item.find("title")) ci.title = v->asString();
             if (const Json* v = item.find("artist")) ci.artist = v->asString();
+            if (const Json* v = item.find("duration")) ci.duration = v->asString();
             if (const Json* v = item.find("reason")) ci.reason = v->asString();
             if (const Json* v = item.find("source_url"))
                 ci.source_url = v->asString();
@@ -9123,12 +9128,10 @@ void Dispatcher::cbCompass(const TgCallbackQuery& cq,
 }
 
 void Dispatcher::onCompassDelivery(const Json& data) {
-    // Hourly picks from ml-python via the broker (the one push
-    // surface): send the rich card to the GROUP (user order
-    // 2026-12-12), not DM — broker passes the active group room
-    // as chat_id; else the user's last group chat; DM only when
-    // no group is known. Report the verdict so a blocked user
-    // is disabled (Parlay bot.deliver False path).
+    // Hourly picks delivery (user order 2026-12-13): DM is the
+    // correct primary. If DM cannot be sent (user never started
+    // the bot), tag the user in the group where they last played
+    // (broker passes it as chat_id) with the small reason.
     const Json* uid = data.find("user_id");
     const Json* cid = data.find("chat_id");
     const Json* did = data.find("delivery_id");
@@ -9137,32 +9140,30 @@ void Dispatcher::onCompassDelivery(const Json& data) {
     int64_t chat_id = cid ? cid->asInt() : 0;
     std::string delivery_id = did ? did->asString() : "";
     if (user_id == 0 || delivery_id.empty() || !items) return;
-    int64_t target = chat_id < 0 ? chat_id : inlineChatId(user_id);
-    if (target >= 0) target = user_id;
     std::string title = "Your hourly Compass picks";
     if (const Json* t = data.find("title"))
         if (!t->asString().empty()) title = t->asString();
     rich_ui::RichCard card = compassCardFromItems(title, *items);
-    auto sendTo = [&](int64_t to, std::string* e) -> int64_t {
-        if (card.ok)
-            return tg_.sendRichMessage(to, card.message, card.keyboard, 0,
-                                       e, card.classic_html);
-        return tg_.sendMessageHtml(to, card.classic_html, card.keyboard,
-                                   0, e);
-    };
     std::string err;
-    int64_t sent = sendTo(target, &err);
-    if (sent <= 0 && target != user_id) {
-        // Group send failed: fall back to DM before calling the
-        // user blocked.
-        std::cerr << "[compass] delivery to group " << target
-                  << " failed: " << err << "; falling back to DM\n";
-        sent = sendTo(user_id, &err);
-    }
+    int64_t sent = card.ok
+        ? tg_.sendRichMessage(user_id, card.message, card.keyboard, 0,
+                              &err, card.classic_html)
+        : tg_.sendMessageHtml(user_id, card.classic_html,
+                              card.keyboard, 0, &err);
     bool ok = sent > 0;
-    if (!ok)
-        std::cerr << "[compass] delivery to " << user_id
+    if (!ok) {
+        std::cerr << "[compass] DM delivery to " << user_id
                   << " failed: " << err << "\n";
+        int64_t group = chat_id < 0 ? chat_id : inlineChatId(user_id);
+        if (group < 0) {
+            std::string tag =
+                "<a href=\"tg://user?id=" + std::to_string(user_id) +
+                "\">Hey</a>, start the bot in DM so hourly picks "
+                "by your taste can reach you.";
+            std::string terr;
+            tg_.sendMessageHtml(group, tag, {}, 0, &terr);
+        }
+    }
     CommandContext fake;
     vcCall(fake, "compass.delivery_result",
            Json::objectOf({{"delivery_id", Json(delivery_id)},
@@ -10837,6 +10838,8 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         s.silent = !s.silent;
     } else if (key == "transport") {
         s.transport = s.transport == "youtube" ? "parallel" : "youtube";
+    } else if (key == "hourlypicks") {
+        s.hourly_picks = !s.hourly_picks;
     } else if (key == "autodelete") {
         s.auto_delete = !s.auto_delete;
     } else {

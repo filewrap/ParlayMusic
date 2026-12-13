@@ -82,7 +82,7 @@ var knownKeys = []string{
 	"admin_mode", "play_mode", "cmd_delete", "clean_mode", "clean_delay_min",
 	"thumbnails", "autoplay", "autoplay_lang", "autoplay_mood", "silent_mode",
 	"auto_delete", "auto_delete_min", "language", "paginate_purge_old",
-	"chat_music_download", "transport",
+	"chat_music_download", "transport", "hourly_picks",
 	"quality_bitrate_bps", "quality_frame_ms", "quality_complexity",
 	"quality_vbr", "quality_fec", "quality_dtx",
 	"quality_dsp_enabled",
@@ -151,6 +151,7 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"paginate_purge_old":  st.PaginatePurgeOld,
 		"chat_music_download": st.ChatMusicDownload,
 		"transport":           transportOrDefault(st.Transport),
+		"hourly_picks":        st.HourlyPicksOn(),
 		"quality_bitrate_bps": ptrInt(st.QualityBitrateBps),
 		"quality_frame_ms":    ptrInt(st.QualityFrameMs),
 		"quality_complexity":  ptrInt(st.QualityComplexity),
@@ -385,6 +386,11 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return err
 		}
 		st.QualityDSPEnabled = &b
+	case "hourly_picks":
+		b, err := parseBool(raw)
+		if err != nil { return err }
+		st.HourlyPicks = b
+		st.HourlyPicksSet = true
 	case "transport":
 		v, err := parseString(raw)
 		if err != nil { return err }

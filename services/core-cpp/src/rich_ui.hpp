@@ -807,6 +807,7 @@ inline RichCard htmlPhotoCard(const std::string& html,
 struct CompassItem {
     std::string title;       // raw
     std::string artist;      // raw, may be empty
+    std::string duration;    // "3:34", may be empty
     std::string reason;      // raw
     std::string source_url;  // may be empty
     std::string plus_callback;
@@ -815,23 +816,25 @@ struct CompassItem {
 inline RichCard compassCard(const std::string& title,
                             const std::vector<CompassItem>& items,
                             const std::string& classic_html) {
-    // Minimal bold (user order 2026-12-12): heading + nested badge,
-    // numbered track lines only, no Why table/column, small nested
-    // +/- feedback per pick, no big red/green reply rows.
+    // Redesign (user order 2026-12-13): no big ML PICK pill, no
+    // huge bottom -/+ markup rows. Small ML PICK chip nested in
+    // the heading line; per song: name + duration, directly below
+    // an L-connector bullet line with two small nested buttons
+    // + (green) and - (red). Same pattern every pick.
     RichCard card;
     card.classic_html = classic_html;
     card.keyboard = {};
-    bool built = card.message.heading(2, rich::rtPlain(title),
-                                      &card.error);
-    // Feedback buttons: plain - / + on classic inline markup,
-    // one row per pick in list order. Nested rich-button
-    // callbacks were not delivering (user report 2026-12-12);
-    // markup callbacks are the proven path.
+    Json ml_chip = rich::rtButton(
+        rich::RichButton::callback(rich::kBadgeMlPick, "pl:noop",
+                                   ButtonStyle::Primary),
+        &card.error);
+    bool built = !ml_chip.isNull();
     if (built)
-        built = card.message.buttonRow(
-            {rich::RichButton::callback(rich::kBadgeMlPick, "pl:noop",
-                                        ButtonStyle::Primary)},
-            "left", &card.error);
+        built = card.message.heading(
+            2,
+            rich::rtTexts({rich::rtPlain(title + " "),
+                           std::move(ml_chip)}),
+            &card.error);
     if (built && items.empty())
         built = card.message.paragraph(
             rich::rtItalic(rich::rtPlain("No suggestions right now.")),
@@ -847,6 +850,9 @@ inline RichCard compassCard(const std::string& title,
         std::vector<Json> parts = {
             rich::rtPlain(std::to_string(n) + ". "),
             rich::rtBold(title_rt)};
+        if (!item.duration.empty())
+            parts.push_back(
+                rich::rtPlain(" : " + item.duration));
         if (!item.artist.empty())
             parts.push_back(rich::rtItalic(rich::rtPlain(
                 " — " + detail::raw(ui_texts::htmlEscape(
@@ -854,14 +860,30 @@ inline RichCard compassCard(const std::string& title,
         built = card.message.paragraph(rich::rtTexts(parts),
                                        &card.error);
         if (!built) break;
-        std::vector<InlineButton> fb;
-        if (!item.minus_callback.empty())
-            fb.push_back(InlineButton::callback(
-                "-", item.minus_callback, ButtonStyle::Danger));
-        if (!item.plus_callback.empty())
-            fb.push_back(InlineButton::callback(
-                "+", item.plus_callback, ButtonStyle::Success));
-        if (!fb.empty()) card.keyboard.push_back(std::move(fb));
+        // Connected bullet line directly below the song with the
+        // two small fixed nested buttons.
+        std::vector<Json> fb = {
+            rich::rtPlain("   \u2570\u2500 \u2022 ")};
+        if (!item.plus_callback.empty()) {
+            Json plus = rich::rtButton(
+                rich::RichButton::callback("+", item.plus_callback,
+                                           ButtonStyle::Success),
+                &card.error);
+            if (plus.isNull()) { built = false; break; }
+            fb.push_back(std::move(plus));
+            fb.push_back(rich::rtPlain(" "));
+        }
+        if (!item.minus_callback.empty()) {
+            Json minus = rich::rtButton(
+                rich::RichButton::callback("-", item.minus_callback,
+                                           ButtonStyle::Danger),
+                &card.error);
+            if (minus.isNull()) { built = false; break; }
+            fb.push_back(std::move(minus));
+        }
+        if (fb.size() > 1)
+            built = card.message.paragraph(rich::rtTexts(fb),
+                                           &card.error);
     }
     if (built)
         built = card.message.footer(

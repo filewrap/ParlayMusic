@@ -969,7 +969,7 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"status", "/status", "everyone", "Show cached-song statistics."},
     {"compass", "/compass on|off|reset|delete|count [1-10]|suggestions",
      "everyone",
-     "Opt-in Compass recommendations: hourly picks in the group, +/- feedback."},
+     "Opt-in Compass recommendations: hourly picks in your DM, +/- feedback."},
 };
 
 inline const CmdHelp* findCmdHelp(const std::string& cmd) {
@@ -1786,6 +1786,7 @@ struct ChatSettings {
     bool paginate_purge_old = true;
     bool chat_music_download = true;
     std::string transport = "parallel";
+    bool hourly_picks = true;
 };
 
 inline const char* kSettingsText =
@@ -1873,6 +1874,10 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
          "Parallel: all sources race, fastest full track wins. "
          "YouTube: our search finds the video, Yuki streams it. "
          "Tap the value to cycle.", s.transport == "youtube"},
+        {"Hourly Picks", on_off(s.hourly_picks), cbSet("hourlypicks"),
+         "hourlypicks",
+         "Hourly ML picks by your taste, sent to your DM. Only "
+         "after you have played songs recently.", s.hourly_picks},
         {"Audio Quality", "Open", cbSet("quality"), "quality",
          "Bitrate, frame size, DSP and encoder settings. Opens the "
          "quality screen.", false},
@@ -1884,7 +1889,7 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
     return e;
 }
 inline int settingsPageCount() {
-    return (15 + kSettingsPerPage - 1) / kSettingsPerPage;
+    return (16 + kSettingsPerPage - 1) / kSettingsPerPage;
 }
 inline int clampSettingsPage(int page) {
     if (page < 0) return 0;
@@ -1985,6 +1990,10 @@ inline std::string settingInfoText(const std::string& key) {
                "to ease chat scrolling.";
     if (key == "transport")
         return "Transport: Parallel races all sources; YouTube searches YouTube and streams via Yuki.";
+    if (key == "hourlypicks")
+        return "Hourly Picks: ML picks by your taste in your DM, "
+               "only after recent plays. Start the bot in DM to "
+               "receive them.";
     if (key == "quality")
         return "Audio Quality: bitrate, frame size, DSP and encoder "
                "settings for this chat.";

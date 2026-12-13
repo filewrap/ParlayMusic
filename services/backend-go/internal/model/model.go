@@ -260,6 +260,8 @@ type ChatSettings struct {
 	PaginatePurgeOld  bool   `json:"paginate_purge_old"`
 	ChatMusicDownload bool   `json:"chat_music_download"`
 	Transport         string `json:"transport"`
+	HourlyPicks       bool   `json:"hourly_picks"`
+	HourlyPicksSet    bool   `json:"hourly_picks_set,omitempty"`
 	// QualityBitrateBps is the per-chat Opus bitrate override
 	// in bits per second (nil = unset). Validated 6000-510000
 	// on write (voice.OpusMinBitrateBps/OpusMaxBitrateBps).
@@ -310,6 +312,9 @@ func DefaultChatSettings() ChatSettings {
 // AutoplayOn is the effective autoplay flag for settings: on
 // unless explicitly turned off.
 func (st ChatSettings) AutoplayOn() bool { return st.Autoplay || !st.AutoplaySet }
+
+// HourlyPicksOn: hourly ML picks on unless explicitly turned off.
+func (st ChatSettings) HourlyPicksOn() bool { return st.HourlyPicks || !st.HourlyPicksSet }
 
 // RadioState is the persisted radio state for one chat (bucket
 // "radio", ported from radio-js). Reachable is a pointer because the
