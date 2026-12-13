@@ -856,6 +856,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			m.mu.Unlock()
 			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "autoplay_failed", EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 		}
+		pick.FromAutoplay = true
 		m.prependAndActivateLocked(rs, pick)
 		track := rs.st.Queue[0].Track
 		if err := m.persistLocked(rs); err != nil {
@@ -971,6 +972,7 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 		return model.Track{}, model.Track{}, ErrNoPick
 	}
 	rs.st.Loop = 0
+	pick.FromAutoplay = true
 	m.setFrontLocked(rs, pick)
 	if err := m.persistLocked(rs); err != nil {
 		return model.Track{}, model.Track{}, err

@@ -1013,6 +1013,7 @@ struct CardTrack {
     std::string next_title;  // escaped up-next title / autoplay note
     int64_t requester_id = 0;  // for the nested profile button
     std::string quality_line;  // e.g. "320k \u00B7 40ms \u00B7 DSP on"
+    bool from_autoplay = false;  // autoplay pick: badge, no profile
 };
 
 // Pretty source label for cards.
@@ -1157,42 +1158,26 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
     (void)include_progress;
     (void)pos_sec;
     (void)dur_sec;
-    std::vector<B> row1;
-    row1.push_back(B::callback(
-        paused ? "\u25B8 Play" : "\u275A\u275A Pause",
-        cbPlayer(paused ? "resume" : "pause", chat_id),
-        ButtonStyle::Primary));
-    row1.push_back(B::callback("\u25B8\u25B8\u2759 Skip",
-                               cbPlayer("skip", chat_id),
-                               ButtonStyle::Primary));
-    if (!token.empty())
-        row1.push_back(B::callback(
-            "Save", cbPlayerToken("addlist", token),
-            ButtonStyle::Success));
-    kb.push_back(std::move(row1));
-    std::vector<B> row2;
-    if (!token.empty())
-        row2.push_back(B::callback(
-            "Download", cbPlayerToken("download", token),
-            ButtonStyle::Primary));
-    row2.push_back(B::callback("\u25A0 Stop",
-                               cbPlayer("stop", chat_id),
-                               ButtonStyle::Danger));
-    kb.push_back(std::move(row2));
-    std::string replay = loop_count > 0
-                             ? "\u21BB\uFE0E \u00D7" +
-                                   std::to_string(loop_count)
-                             : "\u21BB\uFE0E";
+    // Inline controls only (user order 2026-12-13): Pause/Skip/
+    // Stop, seek 15s both ways, red close. Save/Download/Loop/
+    // Auto buttons removed; nothing converted to nested.
+    (void)autoplay_on;
+    (void)loop_count;
+    (void)token;
+    kb.push_back({
+        B::callback(paused ? "\u25B8 Play" : "\u275A\u275A Pause",
+                    cbPlayer(paused ? "resume" : "pause", chat_id),
+                    ButtonStyle::Primary),
+        B::callback("\u25B8\u25B8\u2759 Skip",
+                    cbPlayer("skip", chat_id),
+                    ButtonStyle::Primary),
+        B::callback("\u25A0 Stop", cbPlayer("stop", chat_id),
+                    ButtonStyle::Danger),
+    });
     kb.push_back({
         B::callback("\u25C2\u25C2 15s", cbPlayer("seekback15", chat_id)),
-        B::callback(replay, cbPlayer("replay", chat_id)),
         B::callback("15s \u25B8\u25B8", cbPlayer("seek15", chat_id)),
-        B::callback(std::string("Auto: ") +
-                        (autoplay_on ? "On" : "Off"),
-                    cbPlayer("autoplay", chat_id),
-                    autoplay_on ? ButtonStyle::Success
-                                : ButtonStyle::Default),
-        B::callback("\u2715\uFE0E", kCbClose),
+        B::callback("\u2715\uFE0E", kCbClose, ButtonStyle::Danger),
     });
     return kb;
 }

@@ -38,6 +38,9 @@ type Track struct {
 	Uploader      *string `json:"uploader,omitempty"`
 	UploadTime    *string `json:"upload_time,omitempty"`
 	IsLive        bool    `json:"is_live,omitempty"`
+	// FromAutoplay marks a track the autoplay picker chose, so
+	// the card shows an Autoplay badge instead of a requester.
+	FromAutoplay bool `json:"from_autoplay,omitempty"`
 	// CachedFileID is the Telegram file_id of the backend's cached
 	// copy of this track, when one is known (actions-inventory §9-E10).
 	// The backend never invents one: it stays empty until the core

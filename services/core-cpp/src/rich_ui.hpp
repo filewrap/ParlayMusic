@@ -134,10 +134,13 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
             2, rich::rtPlain(paused ? "Playing — Paused" : "Playing"),
             &card.error);
     if (built) {
-        // Badge row: Now + source, both nested inline buttons.
+        // Badge row: Now + Through + source, nested inline
+        // buttons only (user order 2026-12-13).
         std::vector<rich::RichButton> badges;
         badges.push_back(rich::RichButton::callback(
             rich::kBadgeNow, "pl:noop", ButtonStyle::Primary));
+        badges.push_back(rich::RichButton::callback(
+            "Through", "pl:noop", ButtonStyle::Default));
         if (!ui_texts::sourceLabel(track.source).empty())
             badges.push_back(rich::RichButton::callback(
                 ui_texts::sourceLabel(track.source), "pl:noop",
@@ -148,20 +151,30 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         built = card.message.paragraph(
             rich::rtBold(rich::rtTexts(
                 {detail::trackRt(track),
-                 rich::rtPlain(" : " + track.duration)})),
+                 rich::rtPlain(" : " + track.duration +
+                               (track.from_autoplay
+                                    ? " \u00B7 Autoplaying"
+                                    : ""))})),
             &card.error);
     if (built && !track.artist.empty())
         built = card.message.paragraph(
             rich::rtItalic(rich::rtPlain(detail::raw(track.artist))),
             &card.error);
-    if (built && track.requester_id != 0)
+    if (built && !track.from_autoplay && track.requester_id != 0) {
+        // Profile button small: name + icon only, username
+        // stripped (user order 2026-12-13).
+        std::string profile = detail::raw(track.requester);
+        auto at = profile.rfind(" (@");
+        if (at != std::string::npos && !profile.empty() &&
+            profile.back() == ')')
+            profile = profile.substr(0, at);
         built = card.message.buttonRow(
             {rich::RichButton::link(
-                "\u25C9 " + detail::raw(track.requester),
+                "\u25C9 " + profile,
                 "tg://user?id=" + std::to_string(track.requester_id),
                 ButtonStyle::Default)},
             "left", &card.error);
-    else if (built && !track.requester.empty())
+    } else if (built && !track.from_autoplay && !track.requester.empty())
         built = card.message.paragraph(
             rich::rtPlain(detail::raw(track.requester)), &card.error);
     // No Details section (user order 2026-12-12): quality, source

@@ -1975,6 +1975,9 @@ ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
     t.token = ui_texts::trackToken(id);
     t.thumb_url =
         track.find("thumbnail") ? normalizeThumbUrl(track.find("thumbnail")->asString()) : "";
+    t.from_autoplay = track.find("from_autoplay")
+                          ? track.find("from_autoplay")->asBool()
+                          : false;
     return t;
 }
 
