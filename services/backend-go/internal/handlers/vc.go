@@ -712,6 +712,98 @@ func (h *Handlers) vcVolume(ctx context.Context, req uds.Request) (any, error) {
 	return nowPlayingResp(snap), nil
 }
 
+// applyDSPParam pushes the room's full DSP options (speed, bass,
+// volume, FX preset) to the live feed as a zero-restart parameter
+// change — the applied-DSP port (NoxBeats media_common.cpp atempo +
+// bass/equalizer/alimiter chain; Parvati vc.rs restart-at-position
+// is the same audible result, the DSP SetParams path needs no
+// restart and no position jump). applied=true only when the DSP
+// confirms on a live feed; with no feed the value is recorded on
+// the room and applies from the first frame of the next track
+// (bindTrack reads DSPOptions), reported honestly as
+// live_applied=false, never claimed sounding.
+func (h *Handlers) applyDSPParam(chatID int64) (liveApplied bool, detail string) {
+	if h.deps == nil || h.deps.Voice == nil {
+		return false, "recorded for the next track; no live stream to apply to"
+	}
+	if err := h.deps.Voice.ApplyFX(chatID, h.rooms.DSPOptions(chatID)); err != nil {
+		if errors.Is(err, voice.ErrNoFeed) {
+			return false, "recorded for the next track; no live stream to apply to"
+		}
+		return false, "DSP rejected the change: " + err.Error()
+	}
+	return true, ""
+}
+
+// vcSpeed sets the room playback speed (0.5-4.0) and applies it to
+// the running DSP stream immediately (port group A item 1).
+func (h *Handlers) vcSpeed(ctx context.Context, req uds.Request) (any, error) {
+	var p struct {
+		ChatID int64    `json:"chat_id"`
+		Speed  *float64 `json:"speed"`
+	}
+	if err := decodePayload(req, &p); err != nil {
+		return nil, err
+	}
+	chatID, err := chatIDOf(req, p.ChatID)
+	if err != nil {
+		return nil, err
+	}
+	if p.Speed == nil {
+		return nil, errBadRequest("speed is required")
+	}
+	if *p.Speed < 0.5 || *p.Speed > 4.0 {
+		return nil, errBadRequest("speed must be in 0.5..4.0")
+	}
+	snap, err := h.rooms.SetSpeed(chatID, *p.Speed)
+	if err != nil {
+		return nil, mapRoomErr(err)
+	}
+	live, detail := h.applyDSPParam(chatID)
+	resp := nowPlayingResp(snap)
+	resp["speed"] = *p.Speed
+	resp["live_applied"] = live
+	if detail != "" {
+		resp["detail"] = detail
+	}
+	return resp, nil
+}
+
+// vcBass sets the room bass level (0-100) and applies it to the
+// running DSP stream immediately (port group A item 1; the DSP maps
+// the level to its low-shelf gain, dsp.RoomBassDB).
+func (h *Handlers) vcBass(ctx context.Context, req uds.Request) (any, error) {
+	var p struct {
+		ChatID int64 `json:"chat_id"`
+		Bass   *int  `json:"bass"`
+	}
+	if err := decodePayload(req, &p); err != nil {
+		return nil, err
+	}
+	chatID, err := chatIDOf(req, p.ChatID)
+	if err != nil {
+		return nil, err
+	}
+	if p.Bass == nil {
+		return nil, errBadRequest("bass is required")
+	}
+	if *p.Bass < 0 || *p.Bass > 100 {
+		return nil, errBadRequest("bass must be in 0..100")
+	}
+	snap, err := h.rooms.SetBass(chatID, *p.Bass)
+	if err != nil {
+		return nil, mapRoomErr(err)
+	}
+	live, detail := h.applyDSPParam(chatID)
+	resp := nowPlayingResp(snap)
+	resp["bass"] = *p.Bass
+	resp["live_applied"] = live
+	if detail != "" {
+		resp["detail"] = detail
+	}
+	return resp, nil
+}
+
 // --- vc.now_playing / vc.progress (§1.13, §1.14) ---------------------
 
 // ensureThumb downloads the track's thumbnail to disk (cached) and

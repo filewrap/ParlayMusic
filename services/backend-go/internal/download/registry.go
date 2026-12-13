@@ -98,6 +98,11 @@ type Run struct {
 	// every live run for a chat without knowing any run id. Set
 	// once at run creation; read under mu by CancelChat.
 	chatID int64
+	// clientID is the core-minted run id from the Cancel button
+	// (pl:dl:cancel:<run_id>), recorded via SetClientID so
+	// download.cancel can address this run by the id the core
+	// actually knows mid-download (port group A item 5).
+	clientID string
 	// restored marks a run rebuilt from the store (AttachStore):
 	// it is already terminal, its done channel is already closed,
 	// and Finish/Fail are no-ops for it — finishing it again would
@@ -107,8 +112,11 @@ type Run struct {
 
 // Registry holds live and finished download runs.
 type Registry struct {
-	mu       sync.Mutex
-	live     map[string]*Run
+	mu   sync.Mutex
+	live map[string]*Run
+	// byClient maps a core-minted client_run_id to the backend
+	// run id, for live runs only (retire drops the alias).
+	byClient map[string]string
 	finished []*Run // oldest first, capped at MaxFinishedRuns
 	// store is the embedded store finished runs persist into
 	// (nil = memory-only, the pre-Phase 4 behaviour).
@@ -117,7 +125,36 @@ type Registry struct {
 
 // NewRegistry builds an empty run registry.
 func NewRegistry() *Registry {
-	return &Registry{live: map[string]*Run{}}
+	return &Registry{live: map[string]*Run{}, byClient: map[string]string{}}
+}
+
+// SetClientID records the core-minted client_run_id alias for a
+// live run. Empty is a no-op (callers that never minted one keep
+// the per-chat cancel path).
+func (r *Registry) SetClientID(run *Run, clientID string) {
+	if run == nil || clientID == "" {
+		return
+	}
+	run.mu.Lock()
+	run.clientID = clientID
+	run.mu.Unlock()
+	r.mu.Lock()
+	if r.byClient == nil {
+		r.byClient = map[string]string{}
+	}
+	r.byClient[clientID] = run.ID
+	r.mu.Unlock()
+}
+
+// resolveID maps a client_run_id alias to the backend run id;
+// unknown ids pass through unchanged.
+func (r *Registry) resolveID(id string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if backend, ok := r.byClient[id]; ok {
+		return backend
+	}
+	return id
 }
 
 // AttachStore wires the embedded store in and loads the finished
@@ -237,6 +274,7 @@ func (run *Run) SetChatID(chatID int64) {
 
 // Get returns a run by id (live or finished), or false.
 func (r *Registry) Get(runID string) (*Run, bool) {
+	runID = r.resolveID(runID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if run, ok := r.live[runID]; ok {
@@ -257,6 +295,9 @@ func (r *Registry) Get(runID string) (*Run, bool) {
 // cancelled is false for a run that already finished (200, not an
 // error — the core's "Nothing to cancel — already finished." path).
 func (r *Registry) Cancel(runID string) (cancelled bool, phase RunPhase, found bool) {
+	// The core addresses the run by its client_run_id (the id on
+	// the Cancel button); resolve the alias first.
+	runID = r.resolveID(runID)
 	r.mu.Lock()
 	run, ok := r.live[runID]
 	if !ok {
@@ -439,6 +480,11 @@ func (r *Registry) retire(run *Run) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.live, run.ID)
+	run.mu.Lock()
+	if run.clientID != "" {
+		delete(r.byClient, run.clientID)
+	}
+	run.mu.Unlock()
 	r.finished = append(r.finished, run)
 	var evicted []*Run
 	for len(r.finished) > MaxFinishedRuns {

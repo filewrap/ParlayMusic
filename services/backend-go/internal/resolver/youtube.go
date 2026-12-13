@@ -193,35 +193,90 @@ func (y *YouTubeResolver) Resolve(ctx context.Context, query string) (Track, err
 	}
 	// Free text: search for metadata, then resolve the selected video
 	// through the same native-player/PO-token daemon path.
-	tracks, err := y.Search(ctx, q, 1)
+	//
+	// Alternate-hit walk (port group A item 3, Parvati play.rs): a
+	// per-video block (age gate, region block, removed) on the top
+	// hit must not fail the play when the next search hits are the
+	// same song on another upload. Walk up to alternateHitCap hits,
+	// each through the full per-video fallback chain, and only fail
+	// when every walked hit is blocked. An exact-id/URL query never
+	// walks — the user named that video (handled above).
+	tracks, err := y.Search(ctx, q, alternateHitCap)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceYouTube, "no YouTube results for %q", q)
 	}
-	// A search result only provides metadata and video ID; fetchVideo
-	// resolves the playable audio StreamURL (Opus 251 / AAC 140).
-	resolved, err := y.fetchVideo(ctx, tracks[0].ID)
+	return walkAlternateHits(tracks, func(hit Track) (Track, error) {
+		return y.resolveSearchHit(ctx, hit)
+	})
+}
+
+// alternateHitCap bounds the alternate-hit walk: the top hit plus
+// three alternates (Parvati play.rs cap 4).
+const alternateHitCap = 4
+
+// walkAlternateHits tries hits in search order, at most
+// alternateHitCap of them, returning the first that resolves to a
+// playable stream. Duplicate ids are tried once.
+func walkAlternateHits(hits []Track, try func(Track) (Track, error)) (Track, error) {
+	seen := map[string]bool{}
+	var lastErr error
+	tried := 0
+	for _, hit := range hits {
+		if tried >= alternateHitCap {
+			break
+		}
+		if hit.ID == "" || seen[hit.ID] {
+			continue
+		}
+		seen[hit.ID] = true
+		tried++
+		track, err := try(hit)
+		if err == nil && track.StreamURL != "" {
+			if tried > 1 {
+				log.Printf("youtube: alternate hit %d (%s) resolved after blocked top hit(s)", tried, hit.ID)
+			}
+			return track, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = engineUnavailable(SourceYouTube, "video %s resolved as metadata only; no verified audio stream", hit.ID)
+		}
+	}
+	if lastErr != nil {
+		return Track{}, lastErr
+	}
+	return Track{}, engineUnavailable(SourceYouTube, "no playable YouTube hit")
+}
+
+// resolveSearchHit resolves one search hit (metadata + video ID)
+// to a playable stream: native player, then the PO-token yt-dlp
+// daemon, then the public-source fallback — the per-video chain
+// the alternate-hit walk repeats per hit.
+func (y *YouTubeResolver) resolveSearchHit(ctx context.Context, hit Track) (Track, error) {
+	resolved, err := y.fetchVideo(ctx, hit.ID)
 	if err == nil && resolved.StreamURL != "" {
 		if resolved.Title == "" {
-			resolved.Title = tracks[0].Title
+			resolved.Title = hit.Title
 		}
 		return resolved, nil
 	}
 	if y.ytdlp != nil {
 		dstart := time.Now()
-		if dt, derr := y.resolveViaDaemon(ctx, tracks[0].ID); derr == nil && dt.StreamURL != "" {
+		if dt, derr := y.resolveViaDaemon(ctx, hit.ID); derr == nil && dt.StreamURL != "" {
 			log.Printf("youtube: resolve daemon ok in %s", time.Since(dstart))
 			return dt, nil
 		} else {
 			log.Printf("youtube: resolve daemon failed in %s: %v", time.Since(dstart), derr)
 		}
 	}
-	if pt, perr := y.publicFallback(ctx, tracks[0].ID); perr == nil {
+	if pt, perr := y.publicFallback(ctx, hit.ID); perr == nil && pt.StreamURL != "" {
 		return pt, nil
 	}
-	return Track{}, engineUnavailable(SourceYouTube, "video %s resolved as metadata only; no verified audio stream", tracks[0].ID)
+	return Track{}, engineUnavailable(SourceYouTube, "video %s resolved as metadata only; no verified audio stream", hit.ID)
 }
 
 // Search runs an InnerTube search (ANDROID first — WEB gets WAF 403 on

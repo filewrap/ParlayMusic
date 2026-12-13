@@ -11,8 +11,7 @@ remix, ParvatiMusic. Implemented in
 with Scope/Perm + full alias map) with all core-facing strings in
 `services/core-cpp/src/ui_texts.hpp` (2,376 lines). Every command
 dispatches to a real UDS call or a real Store action — no stub
-replies — except `/speedtest` (answers honestly unavailable: no
-backend action exists yet) and retired `/engine`. Contract
+replies — except retired `/engine`. Contract
 `contracts/ipc.json` v0.4.0 (**117 actions**; step 8 count, step 7 may add).
 
 Permission levels: **O**wner > **S**udo > **A**dmin/auth-user >
@@ -47,8 +46,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/seek` | `<sec>` (min 10) | admin | `vc.seek` |
 | `/seekback` | `<sec>` | admin | `vc.seek` (back) |
 | `/jump` | `<mm:ss>` | admin | `vc.seek` |
-| `/speed` | `[0.5–4.0]` | admin | stored per chat; NOT applied — the stream restarts at the current position at the old speed; live filtering is the Phase 5 backend DSP |
-| `/bass` | `[0–100]` | admin | stored per chat; NOT applied — the stream restarts at the current position with the old bass; live filtering is the Phase 5 backend DSP |
+| `/speed` | `[0.5–4.0]` | admin | applied live via `vc.speed` (room store + zero-restart DSP parameter push; recorded for the next track when nothing plays, reply says which) |
+| `/bass` | `[0–100]` | admin | applied live via `vc.bass` (same live/recorded reporting as `/speed`) |
 | `/mute`, `/unmute` | — | admin | `vc.mute` UDS (backend ntgcalls mute) |
 | `/replay` | — | admin | `vc.seek` 0 |
 | `/player` | — | E | now-playing card (photo when thumbnail on, 5-row control keyboard, 9-stage `◉` progress bar) |
@@ -129,7 +128,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/addsudo`, `/delsudo` | `<user>` | owner | Store sudoers |
 | `/listsudo` | — | E | Store sudoers (anyone may list) |
 | `/ac`, `/activevc` | — | sudo | list active voice chats |
-| `/broadcast` | reply + `[-copy\|-nochat\|-user]` | sudo | fan-out, 200 ms spacing, failures as `errors.txt` attachment (inline fallback if the upload fails); cancel button on the progress message |
+| `/broadcast` | reply + `[-copy\|-nochat\|-user]` | sudo | fan-out, 200 ms spacing, failures as `errors.txt` attachment (inline fallback if the upload fails); cancel button on the progress message; delivered copies recorded with a Delete-broadcast-copies cleanup button; `/stop_gcast` / `/stop_broadcast` stop a running broadcast |
 | `/maintenance` | `[on\|off]` | owner (toggle); sudo passes while on | Store `maintenance` flag |
 | `/restart` | — | sudo | confirm card (Restart / Replay) while a song plays, else exit 42 |
 | `/eval` | `<shell>` | owner | real `sh -c`, 60 s timeout |
@@ -141,7 +140,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | Command | Args | Who | Implements |
 |---|---|---|---|
 | `/ping`, `/alive` | — | E | ping card (latency, uptime, RAM/CPU/disk; PING_IMG photo when set) |
-| `/stats` | — | E | stats card (system / memory / server / bot / versions) |
+| `/stats` | — | E | stats card (system / memory / server / bot incl. served chats/users / versions); served sets recorded on every dispatched command |
 | `/id` | — | E | this chat's id |
 | `/keyboard` | `[on\|off]` | E | persistent reply keyboard |
 | `/about` | — | E | about card |
@@ -160,7 +159,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/json` | — | E | raw update JSON |
 | `/bug` | `<text>` | E | report |
 | `/privacy` | — | E | privacy note |
-| `/speedtest` | — | sudo | answers honestly unavailable — the network probes need a backend action that does not exist yet; run a speed test from the host shell instead |
+| `/speedtest` | — | sudo | real measured probe via backend `tools.speedtest` (Cloudflare 25 MB down / 8 MB up / ping; failure reported as failure) |
 | `/setrtmp` | `<url> <key>` | E (DM only) | stores the RTMP target + key (key never echoed back) |
 | `/stream`, `/streamstop` | `<key\|url>` | admin | ffmpeg fork/exec, one child per chat, key scrubbed |
 | `/streamstatus` | — | E | reports the per-chat ffmpeg child, if any |
@@ -225,13 +224,13 @@ a plain audio result, not cached audio — the Track carries no
   (`mix.generate`, `audio.recognize` (AudD, env-gated),
   `library.scan`, `library.sharescan`, `cache.clear`); the remaining
   step is routing the commands, not building the actions.
-- Download cancel (`pl:dl:cancel`): the button is shown, and the
-  `download.cancel` UDS action now exists (OD-3). Downloads still
-  run synchronously (no `async` flag, no `DownloadReady` event —
-  nothing emits one); the progress message is edited in place
-  (fetching → outcome) and the final snapshot is fetched after the
-  call returns. The remaining step is wiring `cbDl` to
-  `download.cancel` (Q4), not a backend change.
+- Download cancel (`pl:dl:cancel`): wired — the download body
+  carries the core-minted `client_run_id`, the backend records it
+  as the run's alias, and the button calls `download.cancel` for
+  exactly that run (`download.cancel_chat` only as fallback for
+  runs started without the alias). Downloads still run
+  synchronously (no `async` flag); the progress message is edited
+  in place (fetching → outcome).
 - Inline `lib` / `del` modes return empty results (no library
   backend behind them yet — the code only reaches the search-results
   path `if a future library backend returns tracks`). The library
@@ -276,11 +275,10 @@ a plain audio result, not cached audio — the Track carries no
   exists in core-cpp, so `/start` shows the normal card.
 - `/status` counts are 0: the core keeps no song cache.
 - `/play` from replied-to media: implemented — core takes the `file_id` from `reply_to_message` (audio/document/voice/video_note) and plays it through the `vc.play_file` UDS action.
-- `/speed` / `/bass` audio filter: stored per room only, applied by
-  nothing yet — the Phase 5 DSP applies them (see
-  `internal/room` `SetSpeed`: "Phase 3 stores and reports it only").
-  There is no `atempo` / lowpass path in the backend today, and the
-  old core-side re-attach is gone with `attachEngineAudio`.
+- `/speed` / `/bass` audio filter: applied — `vc.speed`/`vc.bass`
+  store on the room and push the full DSP options to the running
+  stream live (zero-restart); with no live stream the value applies
+  from the next track's first frame and the reply says so.
 - `/broadcast` errors file: implemented — failures
   go out as an `errors.txt` attachment via real Bot API `sendDocument`
   (multipart upload); inline list only if the upload itself fails.

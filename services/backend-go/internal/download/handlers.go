@@ -264,6 +264,7 @@ func (s *Service) handleCancel(_ context.Context, req uds.Request) (any, error) 
 	}
 	return map[string]any{
 		"cancelled": cancelled,
+		"found":     true,
 		"run_id":    body.RunID,
 		"phase":     string(phase),
 	}, nil

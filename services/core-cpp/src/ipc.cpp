@@ -247,6 +247,7 @@ std::string IpcClient::canonicalAction(const std::string& action) {
         {"autoplay-skip", "vc.autoplay_skip"},
         {"radio", "vc.radio"},       {"join", "vc.join"},
         {"mute", "vc.mute"},         {"volume", "vc.volume"},
+        {"speed", "vc.speed"},       {"bass", "vc.bass"},
         {"now-playing", "vc.now_playing"},
         {"progress", "vc.progress"}, {"panel", "vc.panel"},
         {"lyrics", "vc.lyrics"},
@@ -381,6 +382,9 @@ IpcClient::IpcClient(const Config& cfg, std::string socket_path)
     deadlines_["livevoice.persona"] = 10000;
     deadlines_["livevoice.transport"] = 10000;
     deadlines_["livevoice.participant"] = 10000;
+    // Real speedtest: 25 MB down + 8 MB up probes, 40 s each in
+    // the backend; the IPC budget must cover both.
+    deadlines_["tools.speedtest"] = 90000;
 }
 
 IpcClient::~IpcClient() {

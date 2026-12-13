@@ -102,6 +102,15 @@ type downloadRequest struct {
 	URL         string `json:"url"`
 	RequestedBy int64  `json:"requested_by"`
 	Async       bool   `json:"async"`
+	// ClientRunID is the core-minted run id on its Cancel button
+	// (pl:dl:cancel:<run_id>). Recording it on the run lets the
+	// core cancel THIS run via download.cancel mid-download,
+	// instead of the per-chat blast (download.cancel_chat) that
+	// also kills unrelated downloads in the same chat — the
+	// Yukki download.go cancel shape, per-session (port group A
+	// item 5).
+	ClientRunID string `json:"client_run_id"`
+	ChatID      int64  `json:"chat_id"`
 }
 
 // decodeDownloadRequest decodes a download.* body.
@@ -191,21 +200,31 @@ func removeNewFiles(dir string, before map[string]struct{}) {
 // immediately; on async success a DownloadReady event fires.
 func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title string, async bool, do func(ctx context.Context, run *Run) (map[string]any, error)) (any, error) {
 	dest := s.destDir()
+	// The core's client_run_id / chat_id ride in the same body the
+	// handler decoded; re-decode here so every runJob caller gets
+	// the cancel alias without a signature change per handler.
+	body, _ := decodeDownloadRequest(req)
+	chatID := req.ChatID
+	if chatID == 0 {
+		chatID = body.ChatID
+	}
 	if async {
 		// Detached from the request context (the core has already
 		// had its answer); the run's own cancel still works via
 		// download.cancel.
 		run := s.registry.NewRun(context.Background(), kind, title)
-		if req.HasChatID {
-			run.SetChatID(req.ChatID)
+		if chatID != 0 {
+			run.SetChatID(chatID)
 		}
+		s.registry.SetClientID(run, body.ClientRunID)
 		go s.executeJob(req, run, dest, true, do)
 		return map[string]any{"run_id": run.ID, "phase": string(PhaseSearching)}, nil
 	}
 	run := s.registry.NewRun(ctx, kind, title)
-	if req.HasChatID {
-		run.SetChatID(req.ChatID)
+	if chatID != 0 {
+		run.SetChatID(chatID)
 	}
+	s.registry.SetClientID(run, body.ClientRunID)
 	return s.executeJob(req, run, dest, false, do)
 }
 

@@ -518,6 +518,10 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onActiveVc(c); });
     add({"broadcast"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onBroadcast(c); });
+    // TgMusicBot load.go stop_gcast/stop_broadcast: stop a running
+    // broadcast by command, not only by its cancel button.
+    add({"stop_gcast", "stop_broadcast"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onStopBroadcast(c); });
     add({"maintenance"}, Scope::Any, Perm::Owner,
         [this](const CommandContext& c) { onMaintenance(c); });
     add({"autoleave"}, Scope::Any, Perm::Sudo,
@@ -1044,6 +1048,19 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         ctx.silent_success = silent_aliases_.count(cmd) > 0;
     }
 
+    // Served chats/users (port group A item 7 — Yukki stats.go
+    // ServedChats/ServedUsers, recorded on served interactions in
+    // start.go/ping.go/helpers.go): every dispatched command marks
+    // its chat and user as served, not only /start. Private chats
+    // count as users, group/supergroup/channel as chats.
+    if (msg.chat.type == "private") {
+        if (msg.from.id != 0)
+            store_.sadd("users", std::to_string(msg.from.id));
+    } else {
+        store_.sadd("chats", std::to_string(msg.chat.id));
+        if (msg.from.id != 0)
+            store_.sadd("users", std::to_string(msg.from.id));
+    }
     if (!chatAllowed(msg.chat.id)) {
         reply(ctx, "This chat is not allowed to use Parlay.");
         return;
@@ -2342,7 +2359,7 @@ bool Dispatcher::buildQueueCard(int64_t chat_id, bool show_all,
     bool has_more = !show_all && total > up.size();
     text_out = ui_texts::queueText(now, up, total);
     kb_out = ui_texts::queueKeyboard(chat_id, up, has_more,
-                                     total - up.size());
+                                     total - up.size(), show_all);
     thumb_out = effectiveThumb(chat_id, trackThumb(&track));
     if (now_out) *now_out = now;
     if (up_out) *up_out = up;
@@ -5129,56 +5146,48 @@ void Dispatcher::onSpeed(const CommandContext& ctx) {
     }
     if (!canManageVc(ctx)) return;
     std::string a = lowerStr(args[0]);
-    double s = 0;
+    double sp = 0;
     if (a == "normal" || a == "reset" || a == "off") {
-        s = 1.0;
+        sp = 1.0;
     } else {
         if (!a.empty() && a.back() == 'x') a.pop_back();
         char* end = nullptr;
-        s = std::strtod(a.c_str(), &end);
+        sp = std::strtod(a.c_str(), &end);
         if (a.empty() || end == a.c_str() || *end != '\0' ||
-            !std::isfinite(s))
-            s = 0;
+            !std::isfinite(sp))
+            sp = 0;
     }
-    // atempo accepts 0.5–100.0 in a single filter (§9: 0.50x–4.00x),
-    // so no chaining is needed for the widened range.
-    if (s < 0.5 || s > 4.0) {
+    if (sp < 0.5 || sp > 4.0) {
         reply(ctx, "Speed must be 0.5x to 4.0x.");
         return;
     }
-    setChatRtField(chat, "speed", std::to_string(s));
-    // The backend owns the audio pipeline: live speed filtering is a
-    // backend DSP job (Phase 5). The value is stored (what /pos and
-    // /speed report) and the stream is restarted at the current
-    // position; the reply says plainly that the speed did not change.
-    char b[16];
-    std::snprintf(b, sizeof b, "%.2g", s);
-    Json np, track;
-    if (!nowPlaying(chat, np, track)) {
-        reply(ctx, "Nothing is playing.");
-        return;
-    }
-    const Json* paused = np.find("paused");
-    if (paused && paused->asBool()) {
-        reply(ctx, "Playback is paused.");
-        return;
-    }
-    int64_t pos =
-        np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+    // Applied speed (port group A item 1 — NoxBeats atempo /
+    // Parvati restart-at-position): vc.speed stores the value on
+    // the room AND pushes it to the running DSP stream as a
+    // zero-restart parameter change. live_applied in the response
+    // is the backend's confirmation; the reply never claims the
+    // speed changed when it was only recorded for the next track.
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
-        {"position_sec", Json(std::max<int64_t>(1, pos))},
+        {"speed", Json(sp)},
     });
-    IpcResult r = vcCall(ctx, "seek", body);
+    IpcResult r = vcCall(ctx, "speed", body);
     if (!r.ok) {
         replyError(ctx, r);
         return;
     }
-    reply(ctx, std::string("Speed ") + b +
-                   "x saved, but the backend cannot apply audio filters "
-                   "yet — the stream restarted at the current position "
-                   "at the old speed. Live filtering lands with the "
-                   "Phase 5 backend DSP.");
+    setChatRtField(chat, "speed", std::to_string(sp));
+    char b[16];
+    std::snprintf(b, sizeof b, "%.2g", sp);
+    bool live = false;
+    if (const Json* la = r.data.find("live_applied")) live = la->asBool();
+    if (live) {
+        reply(ctx, std::string("Speed set to ") + b + "x.");
+    } else {
+        reply(ctx, std::string("Speed ") + b +
+                       "x saved — it applies from the next track "
+                       "(nothing is playing right now).");
+    }
 }
 
 void Dispatcher::onBass(const CommandContext& ctx) {
@@ -5200,37 +5209,29 @@ void Dispatcher::onBass(const CommandContext& ctx) {
         reply(ctx, "Bass must be 0-100.");
         return;
     }
-    setChatRtField(chat, "bass", std::to_string(lvl));
-    // Same honest limit as /speed: live bass filtering is a backend
-    // DSP job (Phase 5). The value is stored and the stream is
-    // restarted at the current position; the reply says plainly that
-    // the bass did not change.
-    Json np, track;
-    if (!nowPlaying(chat, np, track)) {
-        reply(ctx, "Nothing is playing.");
-        return;
-    }
-    const Json* paused = np.find("paused");
-    if (paused && paused->asBool()) {
-        reply(ctx, "Playback is paused.");
-        return;
-    }
-    int64_t pos =
-        np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+    // Applied bass (port group A item 1 — NoxBeats bass/equalizer/
+    // alimiter chain): vc.bass stores the level on the room AND
+    // pushes it to the running DSP stream live. Same honest
+    // live_applied reporting as /speed.
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
-        {"position_sec", Json(std::max<int64_t>(1, pos))},
+        {"bass", Json(static_cast<int64_t>(lvl))},
     });
-    IpcResult r = vcCall(ctx, "seek", body);
+    IpcResult r = vcCall(ctx, "bass", body);
     if (!r.ok) {
         replyError(ctx, r);
         return;
     }
-    reply(ctx, "Bass " + std::to_string(lvl) +
-                   " saved, but the backend cannot apply audio filters "
-                   "yet — the stream restarted at the current position "
-                   "unchanged. Live filtering lands with the Phase 5 "
-                   "backend DSP.");
+    setChatRtField(chat, "bass", std::to_string(lvl));
+    bool live = false;
+    if (const Json* la = r.data.find("live_applied")) live = la->asBool();
+    if (live) {
+        reply(ctx, "Bass set to " + std::to_string(lvl) + ".");
+    } else {
+        reply(ctx, "Bass " + std::to_string(lvl) +
+                       " saved — it applies from the next track "
+                       "(nothing is playing right now).");
+    }
 }
 
 void Dispatcher::onMute(const CommandContext& ctx) {
@@ -5723,6 +5724,14 @@ void Dispatcher::onDownload(const CommandContext& ctx) {
     // sends chat_id so download.cancel_chat can cancel this run
     // without knowing its backend id.
     body.set("chat_id", Json(ctx.message.chat.id));
+    // The client_run_id is the id on the Cancel button: the
+    // backend records it as an alias for its run so the button
+    // cancels THIS download via download.cancel (port group A
+    // item 5, Yukki download.go per-session cancel) instead of
+    // every live download in the chat. Minted here, before the
+    // progress message, so body and button carry the same id.
+    std::string run_id = mintRunId();
+    body.set("client_run_id", Json(run_id));
     // Progress message, edited in place (§8): the download POST
     // runs on a worker thread (startDownloadWorker), so the main
     // thread keeps pumping TDLib updates and the Cancel button on
@@ -5731,7 +5740,6 @@ void Dispatcher::onDownload(const CommandContext& ctx) {
     // in the POST response, by design (server.py). The message is
     // edited to the outcome, and the final IPC-4 snapshot is
     // fetched for the album checklist and the lossy prompt.
-    std::string run_id = mintRunId();
     store_.set("dlrun:" + run_id,
                "pending\n" + std::to_string(ctx.message.chat.id));
     InlineKeyboard cancel_kb = {{InlineButton::callback(
@@ -7652,6 +7660,10 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
     bcast_running_.store(true);
     bcast_cancel_.store(false);
     int count = 0, failed = 0;
+    // Delivered (chat, message) pairs for the cleanup button
+    // (item 6): only pairs with a known message id can be deleted
+    // later, so unknown-id deliveries count but are not recorded.
+    std::vector<std::pair<int64_t, int64_t>> delivered;
     // One id per line, after a header that says what the failure
     // was: the TDLib forward/copy calls return only
     // success/failure, so no per-chat error text exists to list —
@@ -7661,15 +7673,19 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
         "TDLib returns no per-chat error text)\n";
     for (int64_t target : targets) {
         if (bcast_cancel_.load()) break;
-        bool ok = false;
+        int64_t delivered_id = -1;
         if (copy)
-            ok = tg_.copyMessage(target, ctx.message.chat.id,
-                                 ctx.message.reply_to_message_id);
+            delivered_id = tg_.copyMessageId(
+                target, ctx.message.chat.id,
+                ctx.message.reply_to_message_id);
         else
-            ok = tg_.forwardMessage(target, ctx.message.chat.id,
-                                    ctx.message.reply_to_message_id);
-        if (ok) {
+            delivered_id = tg_.forwardMessageId(
+                target, ctx.message.chat.id,
+                ctx.message.reply_to_message_id);
+        if (delivered_id >= 0) {
             ++count;
+            if (delivered_id > 0)
+                delivered.emplace_back(target, delivered_id);
         } else {
             ++failed;
             failures += std::to_string(target) + "\n";
@@ -7705,10 +7721,41 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
                     "):\n" + failures.substr(0, 3000);
         }
     }
-    if (sent_id > 0)
+    // Persist the delivered pairs so the cleanup button works
+    // after a core restart too (one "chat:message" per line).
+    {
+        std::string record;
+        for (const auto& d : delivered) {
+            record += std::to_string(d.first) + ":" +
+                      std::to_string(d.second) + "\n";
+        }
+        store_.set("bcast_sent", record);
+    }
+    if (!delivered.empty()) {
+        text += "\n" + std::to_string(delivered.size()) +
+                " delivered copies can be deleted with the button "
+                "below.";
+        std::string err;
+        if (tg_.sendMessageHtml(ctx.message.chat.id, text,
+                                ui_texts::bcastCleanupKeyboard(), 0,
+                                &err) < 0)
+            reply(ctx, text);
+    } else if (sent_id > 0) {
         tg_.sendMessageId(ctx.message.chat.id, text);
-    else
+    } else {
         reply(ctx, text);
+    }
+}
+
+void Dispatcher::onStopBroadcast(const CommandContext& ctx) {
+    // TgMusicBot cancelBroadcastHandler: same flag the cancel
+    // button sets; the fan-out loop stops at the next target.
+    if (!bcast_running_.load()) {
+        reply(ctx, "No broadcast in progress.");
+        return;
+    }
+    bcast_cancel_.store(true);
+    reply(ctx, "Broadcast stopped.");
 }
 
 void Dispatcher::onMaintenance(const CommandContext& ctx) {
@@ -7818,15 +7865,42 @@ std::string Dispatcher::formatSpeedtest(double down_mbps, bool up_ok,
 }
 
 void Dispatcher::onSpeedtest(const CommandContext& ctx) {
-    // HONEST GAP (Phase 2): the network probes are gone. They ran
-    // over HttpClient (deleted with telegram_api/http.cpp), and the
-    // core no longer ships an HTTPS client — spawning curl per call
-    // is prohibited (FINAL-ARCHITECTURE.md §1.2.3). The pure helpers
-    // speedMbps / formatSpeedtest stay (and stay tested); a live
-    // probe needs a backend action (Phase 3+).
-    reply(ctx, "Speed test is not available yet — the network probes "
-               "need a backend action that does not exist yet. "
-               "Run a speed test from the host shell instead.");
+    // Real /speedtest (port group A item 4 — NoxBeats
+    // bot_tools.cpp Cloudflare down/up/ping): the core has no HTTPS
+    // client and must not spawn curl (FINAL-ARCHITECTURE.md
+    // §1.2.3), so the probe runs in the backend as tools.speedtest
+    // and this renders its measured numbers. A failed probe is
+    // reported as failed — never invented figures.
+    int64_t sent_id = reply(ctx, "Running speed test...");
+    IpcResult r = ipc_.post("tools.speedtest",
+                            Json::objectOf({{"chat_id", Json(ctx.message.chat.id)}}),
+                            90);
+    if (!r.ok) {
+        std::string text = "Speed test failed: " + r.error_message;
+        if (sent_id > 0) {
+            std::string err;
+            tg_.editMessageText(ctx.message.chat.id, sent_id, text,
+                                InlineKeyboard{}, &err);
+        } else {
+            reply(ctx, text);
+        }
+        return;
+    }
+    double down = r.data.find("down_mbps") ? r.data.find("down_mbps")->asDouble() : 0;
+    double up = r.data.find("up_mbps") ? r.data.find("up_mbps")->asDouble() : 0;
+    bool up_ok = r.data.find("up_ok") && r.data.find("up_ok")->asBool();
+    double ping = r.data.find("ping_ms") ? r.data.find("ping_ms")->asDouble() : 0;
+    std::string text = formatSpeedtest(down, up_ok, up, 0, "");
+    char b[64];
+    std::snprintf(b, sizeof b, "%.2f", ping);
+    text += std::string("\nPing: ") + b + " ms";
+    if (sent_id > 0) {
+        std::string err;
+        tg_.editMessageText(ctx.message.chat.id, sent_id, text,
+                            InlineKeyboard{}, &err);
+    } else {
+        reply(ctx, text);
+    }
 }
 
 void Dispatcher::onBug(const CommandContext& ctx) {
@@ -8055,8 +8129,8 @@ void Dispatcher::onStats(const CommandContext& ctx) {
     // see store.hpp. There is no database backend to report.)
     std::string server_block = "Disk: " + std::string(b) + "%";
     std::string bot_block =
-        "Chats: " + std::to_string(store_.smembers("chats").size()) +
-        "\nUsers: " + std::to_string(store_.smembers("users").size()) +
+        "Served chats: " + std::to_string(store_.smembers("chats").size()) +
+        "\nServed users: " + std::to_string(store_.smembers("users").size()) +
         "\nSudoers: " +
         std::to_string(store_.smembers("sudoers").size() +
                        (cfg_.owner_id ? 1 : 0)) +
@@ -10668,10 +10742,13 @@ void Dispatcher::cbQueue(const TgCallbackQuery& cq,
             return;
         }
         answerCb(cq, ui_texts::kToastQueueRemoved);
+        // Keep the expanded view when the delete came from it
+        // (":all" suffix, Yukki qdel shown-count carry).
+        bool show_all = parts.size() > 5 && parts[5] == "all";
         std::string text;
         InlineKeyboard kb;
         std::string thumb;
-        if (buildQueueCard(chat_id, false, text, kb, thumb))
+        if (buildQueueCard(chat_id, show_all, text, kb, thumb))
             editCbCard(cq, text, kb);
         return;
     }
@@ -11270,17 +11347,27 @@ void Dispatcher::cbDl(const TgCallbackQuery& cq,
             } catch (...) {
             }
         }
-        // download.cancel_chat (queue-port Tier 3, item 25): the
-        // per-chat cancel flag — {chat_id} -> {cancelled, chat_id,
-        // run_ids}. The per-run download.cancel cannot be the
-        // button's mechanism: the core's run_id is client-minted
-        // and the backend never sees it (the server run id is only
-        // revealed in the POST response, after the download), so a
-        // cancel posted with it 404s. The per-chat flag cancels
-        // every live run in the chat instead.
+        // download.cancel by client_run_id (port group A item 5):
+        // the download body now carries this same run_id, so the
+        // backend resolves it to exactly this run — cancelling one
+        // download no longer kills every live download in the chat
+        // (Yukki download.go cancels the one session). The per-chat
+        // download.cancel_chat stays as the fallback for runs
+        // started before the alias existed / by other paths.
         IpcResult r = ipc_.post(
-            "download.cancel_chat",
-            Json::objectOf({{"chat_id", Json(cq.chat_id)}}), 30);
+            "download.cancel",
+            Json::objectOf({{"run_id", Json(run_id)},
+                            {"chat_id", Json(cq.chat_id)}}),
+            30);
+        // Unknown client id answers 404 (run started by a path
+        // that never sent the alias): fall back to per-chat. A
+        // found-but-finished run answers ok/cancelled:false and
+        // must NOT fall back — that would cancel other downloads.
+        if (!r.ok) {
+            r = ipc_.post(
+                "download.cancel_chat",
+                Json::objectOf({{"chat_id", Json(cq.chat_id)}}), 30);
+        }
         if (!r.ok) {
             answerCb(cq, r.error_message, true);
             return;
@@ -11380,9 +11467,49 @@ void Dispatcher::cbDl(const TgCallbackQuery& cq,
 
 void Dispatcher::cbBcast(const TgCallbackQuery& cq) {
     // pl:bcast:cancel — owner-only; sets the flag the fan-out loop
-    // checks between targets.
+    // checks between targets. pl:bcast:cleanup — owner-only;
+    // deletes the delivered copies of the last broadcast
+    // (TgMusicBot broadcast cleanup, port group A item 6).
     if (!isOwner(cq.from.id)) {
         answerCb(cq, ui_texts::kDenyOwner, true);
+        return;
+    }
+    if (cq.data == ui_texts::kCbBcastCleanup) {
+        auto record = store_.get("bcast_sent");
+        if (!record || record->empty()) {
+            answerCb(cq, "No broadcast copies to delete.", true);
+            return;
+        }
+        int deleted = 0, failed = 0;
+        std::istringstream lines(*record);
+        std::string line;
+        while (std::getline(lines, line)) {
+            size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            try {
+                int64_t chat = std::stoll(line.substr(0, colon));
+                int64_t msg = std::stoll(line.substr(colon + 1));
+                if (tg_.deleteMessage(chat, msg))
+                    ++deleted;
+                else
+                    ++failed;
+            } catch (...) {
+                ++failed;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        store_.del("bcast_sent");
+        answerCb(cq, "Deleted " + std::to_string(deleted) +
+                         " broadcast copies" +
+                         (failed ? " (" + std::to_string(failed) +
+                                       " could not be deleted)."
+                                 : "."),
+                 failed > 0);
+        if (cq.has_message) {
+            std::string err;
+            tg_.editMessageReplyMarkup(cq.chat_id, cq.message_id,
+                                       InlineKeyboard{}, &err);
+        }
         return;
     }
     if (!bcast_running_.load()) {
@@ -12900,8 +13027,8 @@ bool TdLibTelegramSender::leaveChat(int64_t chat_id) {
     return !resp.isNull() && !TdLibClient::isError(resp);
 }
 
-static bool tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
-                      int64_t message_id, bool send_copy) {
+static int64_t tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
+                         int64_t message_id, bool send_copy) {
     Json req = Json::objectOf({
         {"@type", Json("forwardMessages")},
         {"chat_id", Json(to_chat)},
@@ -12919,16 +13046,37 @@ static bool tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
         {"remove_caption", Json(false)},
     });
     Json resp = bot.call(req, 30.0);
-    return !resp.isNull() && !TdLibClient::isError(resp);
+    if (resp.isNull() || TdLibClient::isError(resp)) return -1;
+    // forwardMessages answers a messages object; the first
+    // message's id is the delivered copy (broadcast cleanup).
+    if (const Json* msgs = resp.find("messages")) {
+        if (msgs->isArray() && msgs->size() > 0) {
+            if (const Json* id = msgs->asArray()[0].find("id"))
+                return id->asInt();
+        }
+    }
+    return 0;  // delivered, id unknown
 }
 
 bool TdLibTelegramSender::forwardMessage(int64_t to_chat, int64_t from_chat,
                                          int64_t message_id) {
-    return tdForward(bot_, to_chat, from_chat, message_id, false);
+    return tdForward(bot_, to_chat, from_chat, message_id, false) >= 0;
 }
 
 bool TdLibTelegramSender::copyMessage(int64_t to_chat, int64_t from_chat,
                                       int64_t message_id) {
+    return tdForward(bot_, to_chat, from_chat, message_id, true) >= 0;
+}
+
+int64_t TdLibTelegramSender::forwardMessageId(int64_t to_chat,
+                                              int64_t from_chat,
+                                              int64_t message_id) {
+    return tdForward(bot_, to_chat, from_chat, message_id, false);
+}
+
+int64_t TdLibTelegramSender::copyMessageId(int64_t to_chat,
+                                           int64_t from_chat,
+                                           int64_t message_id) {
     return tdForward(bot_, to_chat, from_chat, message_id, true);
 }
 

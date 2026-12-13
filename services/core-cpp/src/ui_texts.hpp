@@ -180,8 +180,14 @@ inline std::string cbPlayForce(int64_t chat_id,
 inline std::string cbQueueMore(int64_t chat_id) {
     return "pl:queue:more:" + std::to_string(chat_id);
 }
-inline std::string cbQueueDel(int64_t chat_id, const std::string& token) {
-    return "pl:queue:del:" + std::to_string(chat_id) + ":" + token;
+inline std::string cbQueueDel(int64_t chat_id, const std::string& token,
+                              bool show_all = false) {
+    // The trailing ":all" carries the expanded view through a
+    // delete (Yukki queue.go qdel carries the shown count), so
+    // deleting from the show-more list does not collapse it back
+    // to the first page.
+    return "pl:queue:del:" + std::to_string(chat_id) + ":" + token +
+           (show_all ? ":all" : "");
 }
 inline std::string cbSet(const std::string& key) { return "pl:set:" + key; }
 inline std::string cbSetInfo(const std::string& key) {
@@ -238,6 +244,7 @@ inline const char* kCbHelpMain = "pl:help:main";
 inline const char* kCbLangSelect = "pl:lang:select";
 inline const char* kCbLangEn = "pl:lang:en";
 inline const char* kCbBcastCancel = "pl:bcast:cancel";
+inline const char* kCbBcastCleanup = "pl:bcast:cleanup";
 inline const char* kCbSetMain = "pl:set:main";
 
 // --- §2 /start --------------------------------------------------------------
@@ -1414,14 +1421,15 @@ inline std::string queueText(const CardTrack& now,
 
 inline InlineKeyboard queueKeyboard(int64_t chat_id,
                                     const std::vector<CardTrack>& shown,
-                                    bool has_more, size_t remaining) {
+                                    bool has_more, size_t remaining,
+                                    bool show_all = false) {
     using B = InlineButton;
     InlineKeyboard kb;
     for (const auto& t : shown) {
         if (t.token.empty()) continue;
         kb.push_back(
             {B::callback("⨯ " + truncUtf8(t.title, 30),
-                         cbQueueDel(chat_id, t.token),
+                         cbQueueDel(chat_id, t.token, show_all),
                          ButtonStyle::Danger)});
     }
     if (has_more) {
@@ -2864,6 +2872,14 @@ inline InlineKeyboard bcastKeyboard() {
 }
 inline const char* kBcastCancelOk = "Broadcast cancelled successfully.";
 inline const char* kBcastCancelDone = "Broadcast cancelled.";
+// Broadcast cleanup (port group A item 6 — TgMusicBot broadcast.go
+// cleanup button): deletes the delivered copies of the last
+// broadcast.
+inline const char* kBcastCleanupBtn = "Delete broadcast copies";
+inline InlineKeyboard bcastCleanupKeyboard() {
+    return {{InlineButton::callback(kBcastCleanupBtn, kCbBcastCleanup,
+                                    ButtonStyle::Danger)}};
+}
 
 // --- §19 maintenance --------------------------------------------------------
 inline const char* kMaintUser =

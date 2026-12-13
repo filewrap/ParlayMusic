@@ -231,6 +231,17 @@ public:
                                 int64_t message_id) = 0;
     virtual bool copyMessage(int64_t to_chat, int64_t from_chat,
                              int64_t message_id) = 0;
+    // Id-returning forward/copy for broadcast cleanup (port group
+    // A item 6): the delivered message id, 0 when delivered but
+    // the id is unknown (test doubles), -1 on failure.
+    virtual int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                                     int64_t message_id) {
+        return forwardMessage(to_chat, from_chat, message_id) ? 0 : -1;
+    }
+    virtual int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                                  int64_t message_id) {
+        return copyMessage(to_chat, from_chat, message_id) ? 0 : -1;
+    }
     // sendDocument(chat_id, filename, content, caption): the /broadcast
     // failure list goes out as an errors.txt attachment.
     virtual int64_t sendDocument(int64_t chat_id,
@@ -344,6 +355,10 @@ public:
                         int64_t message_id) override;
     bool copyMessage(int64_t to_chat, int64_t from_chat,
                      int64_t message_id) override;
+    int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                             int64_t message_id) override;
+    int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                          int64_t message_id) override;
     int64_t sendDocument(int64_t chat_id, const std::string& filename,
                          const std::string& content,
                          const std::string& caption,
@@ -1333,6 +1348,7 @@ private:
     void onListSudo(const CommandContext& ctx);
     void onActiveVc(const CommandContext& ctx);
     void onBroadcast(const CommandContext& ctx);
+    void onStopBroadcast(const CommandContext& ctx);
     void onMaintenance(const CommandContext& ctx);
     void onAutoleave(const CommandContext& ctx);
     void onJson(const CommandContext& ctx);

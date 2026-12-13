@@ -123,6 +123,21 @@ type Handlers struct {
 	// changes, or when the session ends.
 	stuckMu sync.Mutex
 	stuck   map[int64]string
+
+	// healMu guards heal: chatID -> the premature-EOF heal budget
+	// spent on the current track (port group A item 2, Parvati
+	// monitor.rs stream self-heal). A track change or an expired
+	// window resets the budget, so a later track never inherits a
+	// spent one.
+	healMu sync.Mutex
+	heal   map[int64]healState
+}
+
+// healState is one chat's premature-EOF heal budget for one track.
+type healState struct {
+	trackID string
+	count   int
+	last    time.Time
 }
 
 // watchdogState is one chat's watchdog streak.
@@ -151,6 +166,7 @@ func New(d *app.Deps) *Handlers {
 		feeding:        map[int64]string{},
 		watchdogStreak: map[int64]watchdogState{},
 		stuck:          map[int64]string{},
+		heal:           map[int64]healState{},
 	}
 	h.live = h.newLiveVoiceService()
 	if d.ML != nil {
@@ -209,6 +225,9 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.autoplay":           h.vcAutoplay,
 		"vc.autoplay_skip":      h.vcAutoplaySkip,
 		"vc.volume":             h.vcVolume,
+		"vc.speed":              h.vcSpeed,
+		"vc.bass":               h.vcBass,
+		"tools.speedtest":       h.toolsSpeedtest,
 		"vc.now_playing":        h.vcNowPlaying,
 		"vc.progress":           h.vcProgress,
 		"vc.panel":              h.vcPanel,
@@ -955,14 +974,109 @@ func (h *Handlers) onFeedEnd(chatID int64, feedErr error) {
 	go h.advanceFromFeedEnd(chatID, endedID, feedErr)
 }
 
+// Premature-EOF heal bounds (port group A item 2): a feed that
+// ends more than healToleranceSec before the track's known
+// duration did not finish the song — the stream died early (the
+// autoplay chain death: one early EOF advanced, the next pick
+// failed, the assistant left). Parvati monitor.rs restarts the
+// source at the current position under a bounded per-track heal
+// budget and only advances when the budget is spent; same here.
+const (
+	healToleranceSec = 5
+	healBudget       = 3
+	healWindow       = 10 * time.Minute
+)
+
+// prematureEOF reports whether a feed end at positionSec is a
+// premature end of a track with the given duration, rather than a
+// natural finish. Unknown duration (radio/live) never heals: there
+// is no position to restart toward.
+func prematureEOF(positionSec, durationSec int64) bool {
+	return durationSec > 0 && positionSec+healToleranceSec < durationSec
+}
+
+// healBudgetSpend consumes one heal for (chatID, trackID) if the
+// budget allows it. The budget resets when the track changes or
+// the window since the last heal expires.
+func (h *Handlers) healBudgetSpend(chatID int64, trackID string, now time.Time) bool {
+	h.healMu.Lock()
+	defer h.healMu.Unlock()
+	if h.heal == nil {
+		h.heal = map[int64]healState{}
+	}
+	st := h.heal[chatID]
+	if st.trackID != trackID || now.Sub(st.last) > healWindow {
+		st = healState{trackID: trackID}
+	}
+	if st.count >= healBudget {
+		h.heal[chatID] = st
+		return false
+	}
+	st.count++
+	st.last = now
+	h.heal[chatID] = st
+	return true
+}
+
+// tryHealPrematureEOF restarts the current track's stream at its
+// current position when the feed ended prematurely. It reports
+// whether playback was healed (the caller then does NOT advance).
+// The stream URL is re-resolved first — an early EOF is often a
+// stale/expired signed URL, and restarting the same dead URL at
+// the same position would just EOF again and burn the budget.
+func (h *Handlers) tryHealPrematureEOF(ctx context.Context, chatID int64, endedID string) bool {
+	snap, ok := h.rooms.Snapshot(chatID)
+	if !ok || snap.Track == nil || snap.Track.ID != endedID || snap.Paused {
+		return false
+	}
+	if !h.hasLiveCall(chatID) {
+		// No call to restart the stream into: advancing (which
+		// ends the session honestly) is the only move, and a
+		// heal attempt would only delay it behind resolve/bind
+		// retries.
+		return false
+	}
+	if !prematureEOF(snap.PositionSec, snap.Track.DurationSec) {
+		return false
+	}
+	if !h.healBudgetSpend(chatID, endedID, time.Now()) {
+		log.Printf("handlers: feed end chat %d track %s premature at %ds/%ds but heal budget spent; advancing",
+			chatID, endedID, snap.PositionSec, snap.Track.DurationSec)
+		return false
+	}
+	track := *snap.Track
+	if h.deps != nil && h.deps.Registry != nil {
+		h.deps.Registry.Invalidate(track)
+		if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil && fresh.StreamURL != "" {
+			track = fresh
+		}
+	}
+	pos := snap.PositionSec
+	if pos < 0 {
+		pos = 0
+	}
+	if _, err := h.bindTrackAt(ctx, chatID, track, pos); err != nil {
+		log.Printf("handlers: premature-EOF heal chat %d track %s at %ds failed (%v); advancing",
+			chatID, endedID, pos, err)
+		return false
+	}
+	h.applyMuteIfNeeded(chatID)
+	log.Printf("handlers: premature-EOF heal chat %d track %s restarted at %ds/%ds",
+		chatID, endedID, pos, snap.Track.DurationSec)
+	return true
+}
+
 func (h *Handlers) advanceFromFeedEnd(chatID int64, endedID string, feedErr error) {
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	if h.tryHealPrematureEOF(ctx, chatID, endedID) {
+		return
+	}
 	if feedErr != nil {
 		log.Printf("handlers: feed end chat %d with error (%v); advancing", chatID, feedErr)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
 	// Errors are already surfaced via VoiceError; the room
 	// transition (or NoOp, when the user already skipped or
 	// stopped) is the outcome.

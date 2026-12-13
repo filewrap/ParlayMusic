@@ -287,6 +287,18 @@ public:
         (void)message_id;
         return forward_fail.count(to_chat) == 0;
     }
+    int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                             int64_t message_id) override {
+        return forwardMessage(to_chat, from_chat, message_id)
+                   ? ++next_id
+                   : -1;
+    }
+    int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                          int64_t message_id) override {
+        return copyMessage(to_chat, from_chat, message_id)
+                   ? ++next_id
+                   : -1;
+    }
     int64_t sendDocument(int64_t chat_id, const std::string& filename,
                          const std::string& content,
                          const std::string& caption,
@@ -600,6 +612,23 @@ public:
             r.ok = true;
             r.http_status = 200;
             r.data = parlay::Json::parse(spotify_analyze_response);
+            return r;
+        }
+        if (action == "speed" || action == "bass") {
+            // vc.speed/vc.bass: live_applied mirrors np_ok (a live
+            // feed exists exactly when now-playing reports one).
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(
+                np_ok ? R"({"live_applied":true})"
+                      : R"({"live_applied":false})");
+            return r;
+        }
+        if (action == "tools.speedtest") {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(
+                R"({"down_mbps":123.45,"up_mbps":67.89,"up_ok":true,"ping_ms":12.3})");
             return r;
         }
         if (action == "seek" && np_ok) {
@@ -1435,10 +1464,12 @@ int main() {
     // --- F. onBroadcast: errors.txt attachment (Phase 6, B11) ------------
     // Each block wipes the shared store dir first: Rig instances share
     // /tmp/parlay-dispatcher-test, and "chats" is a set that would
-    // otherwise leak targets between blocks. /broadcast does NOT add
-    // the source chat itself (only /start and /play record chats), so
-    // the fan-out targets are exactly the seeded chats.
+    // otherwise leak targets between blocks. Served recording (port
+    // group A item 7) marks the source chat served on the command
+    // itself, so the fan-out targets are the seeded chats plus the
+    // source chat -1035.
     {
+        std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
         Rig rig;
         rig.store.sadd("chats", "-1036");
         rig.store.sadd("chats", "-1037");
@@ -1448,9 +1479,9 @@ int main() {
         m.reply_to_message_id = 5;
         rig.d.handleMessage(m);
         CHECK(rig.tg.replies.size() == 2 &&
-                  contains(rig.tg.replies[0], "Broadcasting to 2"),
-              "broadcast: announces 2 seeded targets");
-        CHECK(contains(rig.tg.replies[1], "1 delivered, 1 failed"),
+                  contains(rig.tg.replies[0], "Broadcasting to 3"),
+              "broadcast: announces seeded + served source targets");
+        CHECK(contains(rig.tg.replies[1], "2 delivered, 1 failed"),
               "broadcast: summary counts delivered/failed");
         CHECK(!contains(rig.tg.replies[1], "Failed ids"),
               "broadcast: failures NOT inline in the summary");
@@ -1478,8 +1509,8 @@ int main() {
         CHECK(rig.tg.docs.empty(),
               "broadcast all delivered: no errors.txt sent");
         CHECK(rig.tg.replies.size() == 2 &&
-                  contains(rig.tg.replies[1], "2 delivered, 0 failed"),
-              "broadcast all delivered: summary 2/0");
+                  contains(rig.tg.replies[1], "3 delivered, 0 failed"),
+              "broadcast all delivered: summary 3/0");
     }
     {
         std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
@@ -1508,54 +1539,87 @@ int main() {
               "broadcast without reply: usage error, no fan-out");
     }
 
-    // --- G. /speed + /bass: backend DSP is Phase 5 ---------------------
-    // The value is stored and the stream restarts at the current
-    // position; the reply says plainly the filter did not apply.
+    // --- G. /speed + /bass: applied DSP (port group A item 1) -----
+    // vc.speed/vc.bass store on the room and push live to the DSP;
+    // live_applied in the backend answer decides the reply wording.
     {
         Rig rig;
         rig.ipc.np_ok = true;
         rig.d.handleMessage(makeMsg(-1045, 111, "/speed 1.5"));
         CHECK(!rig.ipc.posts.empty() &&
-                  rig.ipc.posts[0].find("|seek") != std::string::npos,
-              "speed playing: seek-restart issued to the backend");
+                  rig.ipc.posts[0].find("|speed") != std::string::npos,
+              "speed playing: vc.speed issued to the backend");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "1.5x saved") &&
-                  contains(rig.tg.replies[0],
-                           "cannot apply audio filters") &&
-                  contains(rig.tg.replies[0], "Phase 5"),
-              "speed playing: honest saved-not-applied reply");
+                  rig.tg.replies[0] == "Speed set to 1.5x.",
+              "speed playing: applied reply");
     }
     {
         Rig rig;
         rig.ipc.np_ok = true;
         rig.d.handleMessage(makeMsg(-1046, 111, "/bass 40"));
         CHECK(!rig.ipc.posts.empty() &&
-                  rig.ipc.posts[0].find("|seek") != std::string::npos,
-              "bass playing: seek-restart issued to the backend");
+                  rig.ipc.posts[0].find("|bass") != std::string::npos,
+              "bass playing: vc.bass issued to the backend");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "40 saved") &&
-                  contains(rig.tg.replies[0],
-                           "cannot apply audio filters") &&
-                  contains(rig.tg.replies[0], "Phase 5"),
-              "bass playing: honest saved-not-applied reply");
+                  rig.tg.replies[0] == "Bass set to 40.",
+              "bass playing: applied reply");
     }
     {
         Rig rig;
         rig.d.handleMessage(makeMsg(-1047, 111, "/speed 1.5"));
         CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "Nothing is playing.",
-              "speed nothing playing: honest reply, no seek");
-        CHECK(rig.ipc.posts.empty(),
-              "speed nothing playing: no IPC issued");
+                  contains(rig.tg.replies[0], "applies from the next track"),
+              "speed nothing playing: recorded-for-next-track reply");
+        CHECK(!rig.ipc.posts.empty(),
+              "speed nothing playing: still recorded on the room");
     }
     {
         Rig rig;
         rig.d.handleMessage(makeMsg(-1048, 111, "/bass 40"));
         CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "Nothing is playing.",
-              "bass nothing playing: honest reply, no seek");
-        CHECK(rig.ipc.posts.empty(),
-              "bass nothing playing: no IPC issued");
+                  contains(rig.tg.replies[0], "applies from the next track"),
+              "bass nothing playing: recorded-for-next-track reply");
+    }
+    // --- G2. broadcast cleanup + stop_gcast + served (items 6/7) ---
+    {
+        std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
+        Rig rig;
+        rig.store.sadd("chats", "-1051");
+        rig.store.sadd("chats", "-1052");
+        parlay::TgMessage m = makeMsg(-1050, 999, "/broadcast");
+        m.has_reply_to = true;
+        m.reply_to_message_id = 5;
+        rig.d.handleMessage(m);
+        // The /broadcast command itself marks -1050 served, so it is
+        // a target too: 3 delivered copies recorded for cleanup.
+        auto record = rig.store.get("bcast_sent");
+        CHECK(record && contains(*record, "-1051:") &&
+                  contains(*record, "-1052:"),
+              "broadcast cleanup: delivered pairs recorded");
+        CHECK(!rig.tg.markups.empty() &&
+                  contains(rig.tg.markups.back(), "pl:bcast:cleanup"),
+              "broadcast cleanup: button on the done message");
+        parlay::TgCallbackQuery cq;
+        cq.id = "cb1";
+        cq.from.id = 999;
+        cq.chat_id = -1050;
+        cq.message_id = 42;
+        cq.has_message = true;
+        cq.data = "pl:bcast:cleanup";
+        rig.d.handleCallback(cq);
+        CHECK(rig.tg.deleted.size() == 3,
+              "broadcast cleanup: all delivered copies deleted");
+        CHECK(!rig.store.get("bcast_sent") ||
+                  rig.store.get("bcast_sent")->empty(),
+              "broadcast cleanup: record cleared");
+        rig.d.handleMessage(makeMsg(-1050, 999, "/stop_gcast"));
+        CHECK(contains(rig.tg.replies.back(),
+                       "No broadcast in progress."),
+              "stop_gcast idle: honest reply");
+        // Served stats: the command chat + user were recorded.
+        CHECK(rig.store.sismember("chats", "-1050") &&
+                  rig.store.sismember("users", "999"),
+              "served: command chat/user recorded without /start");
     }
     {
         Rig rig;
@@ -1634,8 +1698,14 @@ int main() {
         Rig rig;
         rig.d.handleMessage(makeMsg(-1053, 111, "/play Test Song"));
         settle_play(rig);
-        CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "🤩" &&
+        // The ack emoji is random per play (nextPlayAckEmoji pool);
+        // assert membership, not one fixed emoji.
+        bool ack_in_pool = false;
+        if (rig.tg.replies.size() == 1) {
+            for (const char* e : parlay::ui_texts::kPlayAckEmojis)
+                if (rig.tg.replies[0] == e) ack_in_pool = true;
+        }
+        CHECK(rig.tg.replies.size() == 1 && ack_in_pool &&
                   !contains(final_text(rig), "Service error") &&
                   !contains(final_text(rig), "Now Playing") &&
                   !contains(final_text(rig), "Searching"),
