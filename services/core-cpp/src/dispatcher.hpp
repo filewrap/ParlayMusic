@@ -257,6 +257,16 @@ public:
     // Invite-link-era helper kept for the share flow: resolve a user id
     // to a display name (best effort).
     virtual std::string getUserMention(int64_t user_id) = 0;
+    // Assistant auto-join (NoxBeats ensure_assistant / TgMusicBot
+    // membership.go): bot creates invite link, unbans, approves join
+    // request. Default: unsupported (test doubles).
+    virtual std::string createChatInviteLink(int64_t chat_id,
+                                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return "";
+    }
+    virtual bool unbanChatMember(int64_t chat_id, int64_t user_id) { return false; }
+    virtual bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) { return false; }
 };
 
 // TelegramSender over the TDLib bot session (TdLibClient::call).
@@ -348,6 +358,10 @@ public:
                       const std::string& caption, const InlineKeyboard& kb,
                       std::string* error_out = nullptr) override;
     std::string getUserMention(int64_t user_id) override;
+    std::string createChatInviteLink(int64_t chat_id,
+                                     std::string* error_out = nullptr) override;
+    bool unbanChatMember(int64_t chat_id, int64_t user_id) override;
+    bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) override;
 
     // TDLib replyMarkup JSON for an inline keyboard (Json(nullptr)
     // when empty = "pass null if none"). Public so the serialisation
@@ -1261,6 +1275,9 @@ private:
     void onAutoplay(const CommandContext& ctx);
     void onChannelplay(const CommandContext& ctx);
     void onUserbot(const CommandContext& ctx);
+    // NoxBeats ensure_assistant: membership check, unban, invite link,
+    // assistant joins, approve join request. False = message sent.
+    bool ensureAssistant(const CommandContext& ctx, int64_t vc);
     void onDownloadSettings(const CommandContext& ctx);
     // Handlers: ML companion (step 6, ml.* via backend broker).
     void onMood(const CommandContext& ctx);

@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <sstream>
 
 #include "scram.hpp"  // base64Encode (TDLib `bytes` fields are base64)
@@ -602,8 +603,22 @@ void Dispatcher::registerCommands() {
         // success message suppressed (see silent_aliases_).
         {"splay", "play"}, {"sskip", "skip"}, {"sstop", "stop"},
         {"spause", "pause"}, {"sresume", "resume"},
+        {"sp", "play"}, {"sfplay", "playforce"}, {"sfp", "playforce"},
+        {"svplay", "vplay"}, {"sv", "vplay"}, {"sfvplay", "vplayforce"},
+        {"sfvp", "vplayforce"}, {"smute", "mute"}, {"sunmute", "unmute"},
+        {"send", "stop"}, {"sseek", "seek"}, {"sloop", "loop"},
+        {"sremove", "remove"}, {"smix", "mix"}, {"squeue", "queue"},
+        {"fp", "playforce"}, {"fvp", "vplayforce"}, {"v", "vplay"},
+        {"av", "activevc"}, {"active_vc", "activevc"},
+        {"auths", "authlist"}, {"rmauth", "unauth"},
+        {"authorize", "auth"}, {"authusers", "authlist"},
+        {"delauthuser", "unauth"}, {"setting", "settings"},
+        {"plistinfo", "playlistinfo"}, {"source", "repo"},
     };
-    silent_aliases_ = {"splay", "sskip", "sstop", "spause", "sresume"};
+    silent_aliases_ = {"splay", "sskip", "sstop", "spause", "sresume",
+                       "sp", "sfplay", "sfp", "svplay", "sv", "sfvplay",
+                       "sfvp", "smute", "sunmute", "send", "sseek",
+                       "sloop", "sremove", "smix", "squeue"};
     // c-commands (NoxBeats channel_commands()): name -> (base, is_play).
     channel_cmds_ = {
         {"cplay", {"play", true}}, {"vcplay", {"vplay", true}},
@@ -3763,6 +3778,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         }
         if (!file_id.empty()) {
             if (!playAllowed(ctx, force)) return;
+            if (!ensureAssistant(ctx, vcTarget(ctx))) return;
             // The replied-file path issues its own backend IPC
             // (vc.play_file) and its own telemetry line.
             playRepliedFile(ctx, file_id, title, kind);
@@ -3779,6 +3795,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         reply(ctx, "No channel linked. Use /channelplay first.");
         return;
     }
+    if (!ensureAssistant(ctx, vcTarget(ctx))) return;
     // Duration limit (NoxBeats DURATION_LIMIT, default 60 min): enforced
     // on the resolved track after the play call when the engine reports
     // duration_sec; a too-long track is stopped right away.
@@ -7178,6 +7195,57 @@ void Dispatcher::onChannelplay(const CommandContext& ctx) {
     replyHtml(ctx, ui_texts::cplayEnabledText(ch));
 }
 
+// Ported flow: NoxBeats Bad/cmd/play.cpp ensure_assistant +
+// TgMusicBot internal/calls/membership.go joinChatWithInvite.
+bool Dispatcher::ensureAssistant(const CommandContext& ctx, int64_t vc) {
+    int64_t ub = assistant_id_ ? assistant_id_
+                 : cfg_.assistant_ids.empty() ? 0 : *cfg_.assistant_ids.begin();
+    if (!ub) return true;
+    std::string st = tg_.getChatMemberStatus(vc, ub);
+    if (st == "member" || st == "administrator" || st == "creator" || st == "restricted_member") return true;
+    if (st == "kicked" || st == "restricted") {
+        if (!tg_.unbanChatMember(vc, ub)) {
+            reply(ctx, "The assistant is banned/restricted here and I could not "
+                       "unban it. Make me admin with ban rights, then try again.");
+            return false;
+        }
+    }
+    if (!assistant_.available() || !assistant_.authorized()) {
+        reply(ctx, "The assistant session is not available: " + assistant_.lastError());
+        return false;
+    }
+    std::string err;
+    std::string invite = tg_.createChatInviteLink(vc, &err);
+    if (invite.empty()) {
+        reply(ctx, "The assistant is not in this group and I could not create an "
+                   "invite link. Make me admin with invite rights, then try again.");
+        return false;
+    }
+    reply(ctx, "Assistant is not in this group. Inviting it now...");
+    Json req = Json::objectOf({
+        {"@type", Json("joinChatByInviteLink")},
+        {"invite_link", Json(invite)},
+    });
+    Json resp = assistant_.call(req, 30.0);
+    if (!resp.isNull() && !TdLibClient::isError(resp)) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        return true;
+    }
+    std::string msg = TdLibClient::errorMessage(resp);
+    if (msg.find("USER_ALREADY_PARTICIPANT") != std::string::npos) return true;
+    if (msg.find("INVITE_REQUEST_SENT") != std::string::npos) {
+        if (tg_.approveChatJoinRequest(vc, ub)) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            return true;
+        }
+        reply(ctx, "Assistant sent a join request but I could not approve it. "
+                   "Make me admin with approve rights, then try again.");
+        return false;
+    }
+    reply(ctx, "Assistant could not join this group: " + msg);
+    return false;
+}
+
 void Dispatcher::onUserbot(const CommandContext& ctx) {
     int64_t chat = ctx.message.chat.id;
     int64_t target = 0;
@@ -7200,12 +7268,7 @@ void Dispatcher::onUserbot(const CommandContext& ctx) {
     if (!cfg_.assistant_ids.empty()) {
         int64_t ub = *cfg_.assistant_ids.begin();
         std::string st = tg_.getChatMemberStatus(vc, ub);
-        if (st == "kicked" || st == "restricted") {
-            replyHtml(ctx, ui_texts::assistantRestrictedText("The assistant",
-                                                            ub));
-            return;
-        }
-        if (st == "member" || st == "administrator" || st == "creator") {
+        if (st == "member" || st == "administrator" || st == "creator" || st == "restricted_member") {
             reply(ctx, ui_texts::userbotAlreadyText("The assistant"));
             return;
         }
@@ -7218,12 +7281,8 @@ void Dispatcher::onUserbot(const CommandContext& ctx) {
                        "for the assistant TDLib session.");
         return;
     }
-    // The core cannot add the assistant account to a chat on its own
-    // — it must already be a member. /join (vc.join) puts the
-    // assistant's voice session into the call once it is a member.
-    reply(ctx, "The assistant is not in this chat yet. Add the assistant "
-               "user account to the chat manually, then use /join to put "
-               "it in the voice call.");
+    if (ensureAssistant(ctx, vc))
+        reply(ctx, ui_texts::userbotAlreadyText("The assistant"));
 }
 
 // --- handlers: admin / sudo / broadcast / tools --------------------------------
@@ -12681,10 +12740,57 @@ std::string TdLibTelegramSender::getChatMemberStatus(int64_t chat_id,
     if (t == "Creator") return "creator";
     if (t == "Administrator") return "administrator";
     if (t == "Member") return "member";
-    if (t == "Restricted") return "restricted";
+    if (t == "Restricted") {
+        const Json* im = status->find("is_member");
+        return (im && im->asBool()) ? "restricted_member" : "restricted";
+    }
     if (t == "Left") return "left";
     if (t == "Banned") return "kicked";
     return "";
+}
+
+std::string TdLibTelegramSender::createChatInviteLink(int64_t chat_id,
+                                                      std::string* error_out) {
+    Json req = Json::objectOf({
+        {"@type", Json("createChatInviteLink")},
+        {"chat_id", Json(chat_id)},
+        {"name", Json("Parlay assistant")},
+        {"expiration_date", Json(0)},
+        {"member_limit", Json(0)},
+        {"creates_join_request", Json(false)},
+    });
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return "";
+    }
+    const Json* link = resp.find("invite_link");
+    return link ? link->asString() : "";
+}
+
+bool TdLibTelegramSender::unbanChatMember(int64_t chat_id, int64_t user_id) {
+    Json req = Json::objectOf({
+        {"@type", Json("setChatMemberStatus")},
+        {"chat_id", Json(chat_id)},
+        {"member_id", Json::objectOf({
+            {"@type", Json("messageSenderUser")},
+            {"user_id", Json(user_id)},
+        })},
+        {"status", Json::objectOf({{"@type", Json("chatMemberStatusLeft")}})},
+    });
+    Json resp = bot_.call(req, 30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
+}
+
+bool TdLibTelegramSender::approveChatJoinRequest(int64_t chat_id, int64_t user_id) {
+    Json req = Json::objectOf({
+        {"@type", Json("processChatJoinRequest")},
+        {"chat_id", Json(chat_id)},
+        {"user_id", Json(user_id)},
+        {"approve", Json(true)},
+    });
+    Json resp = bot_.call(req, 30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
 }
 
 std::vector<int64_t> TdLibTelegramSender::getChatAdministrators(
