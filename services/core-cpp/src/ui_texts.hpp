@@ -1053,9 +1053,6 @@ inline std::string nowPlayingText(const CardTrack& t) {
         out += "<p><b>Quality:</b> " + t.quality_line + "</p>";
     if (!t.next_title.empty())
         out += "<p><b>Up next:</b> " + t.next_title + "</p>";
-    out += "<hr/>";
-    out += "<blockquote><i>Clean sound, straight to the voice "
-           "chat.</i></blockquote>";
     return out;
 }
 

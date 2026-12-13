@@ -148,11 +148,11 @@ int main() {
                   !contains(j, "richTextMarked"),
               "now-playing: Playing [Now] Through [source] richTextButton nested, no highlight");
         CHECK(!contains(j, "inputPageBlockTable") &&
-                  contains(j, "inputPageBlockDivider") &&
-                  contains(j, "Clean sound") &&
+                  !contains(j, "inputPageBlockDivider") &&
+                  !contains(j, "Clean sound") &&
                   !contains(j, "Details") &&
                   !contains(j, "inputPageBlockDetails"),
-              "now-playing: minimal, divider + tagline, no table/details");
+              "now-playing: minimal, no divider/tagline/table/details");
         CHECK(!card.keyboard.empty() && !contains(j, "Pause"),
               "now-playing: controls classic inline markup, badges nested only");
         CHECK(contains(j, "Song & Dance"),

@@ -217,13 +217,7 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
                 {rich::rtBold(rich::rtPlain("Up next: ")),
                  rich::rtPlain(detail::raw(track.next_title))}),
             &card.error);
-    if (built) built = card.message.paragraph(rich::rtPlain(" "), &card.error);
-    if (built) built = card.message.divider(&card.error);
-    if (built)
-        built = card.message.pullQuote(
-            rich::rtItalic(rich::rtPlain(
-                "Clean sound, straight to the voice chat.")),
-            Json(), &card.error);
+    // Divider + tagline removed (user order 2026-12-13); Quality stays.
     // Playing controls: classic inline markup, progress row dropped.
     for (const auto& row : kb) {
         if (row.size() == 1 &&
