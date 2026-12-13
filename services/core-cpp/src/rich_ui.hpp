@@ -130,12 +130,13 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
         built = card.message.paragraph(
             rich::rtPlain(rich::stripRichHtml(state_line)), &card.error);
     if (built) {
-        // One line, true nested inline buttons (richTextButton in
-        // paragraph text flow, td_api.tl:5104; user order
-        // 2026-12-13): Playing [Now] Through [JioSaavn].
+        // ONE heading line (user order 2026-12-13): Playing [Now]
+        // Through [YouTube] — nested richTextButton chips inside
+        // the heading RichText itself, not a separate line below.
         // "Through" is plain text, NOT a button.
         std::vector<Json> parts;
-        built = card.message.heading(2, rich::rtPlain(paused ? "Playing \u2014 Paused" : "Playing"), &card.error); if (!built) {} else parts.push_back(rich::rtPlain(""));
+        parts.push_back(rich::rtPlain(
+            paused ? "Playing \u2014 Paused " : "Playing "));
         Json now_btn = rich::rtButton(
             rich::RichButton::callback(rich::kBadgeNow, "pl:noop",
                                        ButtonStyle::Primary),
@@ -157,22 +158,30 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
                     parts.push_back(std::move(src_btn));
             }
             if (built)
-                built = card.message.paragraph(
-                    rich::rtTexts(std::move(parts)), &card.error);
+                built = card.message.heading(
+                    2, rich::rtTexts(std::move(parts)), &card.error);
         }
     }
+    // Connected feel (user order 2026-12-13): L-connector into the
+    // track line, bullet into the artist line below it. Integrated
+    // into existing paragraphs, no extra block/gap added.
     if (built)
         built = card.message.paragraph(
-            rich::rtBold(rich::rtTexts(
-                {detail::trackRt(track),
-                 rich::rtPlain(" : " + track.duration +
-                               (track.from_autoplay
-                                    ? " \u00B7 Autoplaying"
-                                    : ""))})),
+            rich::rtTexts(
+                {rich::rtPlain("\u2570\u2500 "),
+                 rich::rtBold(rich::rtTexts(
+                     {detail::trackRt(track),
+                      rich::rtPlain(" : " + track.duration +
+                                    (track.from_autoplay
+                                         ? " \u00B7 Autoplaying"
+                                         : ""))}))}),
             &card.error);
     if (built && !track.artist.empty())
         built = card.message.paragraph(
-            rich::rtItalic(rich::rtPlain(detail::raw(track.artist))),
+            rich::rtTexts(
+                {rich::rtPlain("   \u2022 "),
+                 rich::rtItalic(
+                     rich::rtPlain(detail::raw(track.artist)))}),
             &card.error);
     if (built && !track.from_autoplay && track.requester_id != 0) {
         // Profile button small: name + icon only, username
