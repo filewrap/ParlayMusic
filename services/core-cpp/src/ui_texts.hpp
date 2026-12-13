@@ -1785,6 +1785,7 @@ struct ChatSettings {
     std::string language = "en";
     bool paginate_purge_old = true;
     bool chat_music_download = true;
+    std::string transport = "parallel";
 };
 
 inline const char* kSettingsText =
@@ -1867,6 +1868,11 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
          "musicdl",
          "Download music files directly from chat, up to 200 MB.",
          s.chat_music_download},
+        {"Transport", s.transport == "youtube" ? "YouTube" : "Parallel",
+         cbSet("transport"), "transport",
+         "Parallel: all sources race, fastest full track wins. "
+         "YouTube: our search finds the video, Yuki streams it. "
+         "Tap the value to cycle.", s.transport == "youtube"},
         {"Audio Quality", "Open", cbSet("quality"), "quality",
          "Bitrate, frame size, DSP and encoder settings. Opens the "
          "quality screen.", false},
@@ -1878,7 +1884,7 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
     return e;
 }
 inline int settingsPageCount() {
-    return (14 + kSettingsPerPage - 1) / kSettingsPerPage;
+    return (15 + kSettingsPerPage - 1) / kSettingsPerPage;
 }
 inline int clampSettingsPage(int page) {
     if (page < 0) return 0;
@@ -1977,6 +1983,8 @@ inline std::string settingInfoText(const std::string& key) {
     if (key == "page")
         return "Pagination: previous messages are deleted during pagination "
                "to ease chat scrolling.";
+    if (key == "transport")
+        return "Transport: Parallel races all sources; YouTube searches YouTube and streams via Yuki.";
     if (key == "quality")
         return "Audio Quality: bitrate, frame size, DSP and encoder "
                "settings for this chat.";

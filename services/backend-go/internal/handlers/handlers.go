@@ -514,6 +514,16 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("track %s has no playable stream URL", track.ID)
 	}
+	if h.transportFor(chatID) == "youtube" && startSec == 0 {
+		q := track.Title
+		if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
+		if yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q); err == nil {
+			track.StreamURL = yt.StreamURL
+			track.Source = yt.Source
+		} else {
+			log.Printf("handlers: yuki bind chat %d failed (%v); keeping parallel stream", chatID, err)
+		}
+	}
 	opts := h.dspOptions(chatID)
 	var lastErr error
 	for attempt := 1; attempt <= voice.MaxAttempts; attempt++ {
@@ -1232,4 +1242,19 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 		return
 	}
 	h.setFeeding(chatID, out.Track.ID)
+}
+
+func (h *Handlers) transportFor(chatID int64) string {
+    if h.deps.Store != nil {
+        if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" { return "youtube" }
+    }
+    return "parallel"
+}
+func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
+    if h.transportFor(chatID) == "youtube" {
+        t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
+        if err == nil { return t, nil }
+        log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
+    }
+    return h.deps.Registry.Resolve(ctx, query)
 }

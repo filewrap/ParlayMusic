@@ -920,3 +920,27 @@ func verifyStreamURL(ctx context.Context, url string) bool {
 	n, err := io.ReadFull(resp.Body, buf)
 	return n >= 64<<10 || (err == io.ErrUnexpectedEOF && n > 0)
 }
+
+// ResolveYouTubeYuki: our YouTube search finds the video id,
+// Yuki streams it (Transport=youtube). Key from YUKI_KEY env.
+func (r *Registry) ResolveYouTubeYuki(ctx context.Context, query string) (Track, error) {
+    key := os.Getenv("YUKI_KEY")
+    if key == "" { return Track{}, fmt.Errorf("yuki: YUKI_KEY not set") }
+    vid := ExtractYouTubeID(query)
+    var track Track
+    if vid == "" {
+        tracks, err := r.Search(ctx, SourceYouTube, query, 1)
+        if err != nil || len(tracks) == 0 { return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err) }
+        track = tracks[0]
+        vid = ExtractYouTubeID(track.URL)
+        if vid == "" { vid = ExtractYouTubeID(track.ID) }
+        if vid == "" && len(track.ID) == 11 { vid = track.ID }
+    } else {
+        track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
+    }
+    if vid == "" { return Track{}, fmt.Errorf("yuki: no video id for %q", query) }
+    track.Source = string(SourceYouTube)
+    track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
+    if track.ID == "" { track.ID = vid }
+    return track, nil
+}

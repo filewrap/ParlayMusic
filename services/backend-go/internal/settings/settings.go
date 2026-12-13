@@ -82,7 +82,7 @@ var knownKeys = []string{
 	"admin_mode", "play_mode", "cmd_delete", "clean_mode", "clean_delay_min",
 	"thumbnails", "autoplay", "autoplay_lang", "autoplay_mood", "silent_mode",
 	"auto_delete", "auto_delete_min", "language", "paginate_purge_old",
-	"chat_music_download",
+	"chat_music_download", "transport",
 	"quality_bitrate_bps", "quality_frame_ms", "quality_complexity",
 	"quality_vbr", "quality_fec", "quality_dtx",
 	"quality_dsp_enabled",
@@ -150,6 +150,7 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"language":            st.Language,
 		"paginate_purge_old":  st.PaginatePurgeOld,
 		"chat_music_download": st.ChatMusicDownload,
+		"transport":           transportOrDefault(st.Transport),
 		"quality_bitrate_bps": ptrInt(st.QualityBitrateBps),
 		"quality_frame_ms":    ptrInt(st.QualityFrameMs),
 		"quality_complexity":  ptrInt(st.QualityComplexity),
@@ -159,6 +160,8 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"quality_dsp_enabled": ptrBool(st.QualityDSPEnabled),
 	}
 }
+
+func transportOrDefault(t string) string { if t=="youtube" { return t }; return "parallel" }
 
 // defaults returns the 22-key defaults for a fresh chat.
 func defaults() model.ChatSettings {
@@ -382,6 +385,11 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return err
 		}
 		st.QualityDSPEnabled = &b
+	case "transport":
+		v, err := parseString(raw)
+		if err != nil { return err }
+		if v != "parallel" && v != "youtube" { return fmt.Errorf("transport must be parallel or youtube") }
+		st.Transport = v
 	default:
 		return fmt.Errorf("unknown settings key %q (known: %s)", key, strings.Join(knownKeys, ", "))
 	}

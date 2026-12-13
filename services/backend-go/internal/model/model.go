@@ -259,6 +259,7 @@ type ChatSettings struct {
 	Language          string `json:"language"`
 	PaginatePurgeOld  bool   `json:"paginate_purge_old"`
 	ChatMusicDownload bool   `json:"chat_music_download"`
+	Transport         string `json:"transport"`
 	// QualityBitrateBps is the per-chat Opus bitrate override
 	// in bits per second (nil = unset). Validated 6000-510000
 	// on write (voice.OpusMinBitrateBps/OpusMaxBitrateBps).
@@ -302,6 +303,7 @@ func DefaultChatSettings() ChatSettings {
 		Language:          "en",
 		PaginatePurgeOld:  true,
 		ChatMusicDownload: true,
+		Transport:         "parallel",
 	}
 }
 

@@ -78,7 +78,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	}
 	by := userIDOf(req, p.RequestedBy)
 
-	track, err := h.deps.Registry.Resolve(ctx, p.Query)
+	track, err := h.resolveForChat(ctx, chatID, p.Query)
 	if err != nil {
 		return nil, errEngineUnavailable("resolve failed: %v", err)
 	}
@@ -436,7 +436,7 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 	if p.Action == "add" && p.Track == nil &&
 		strings.TrimSpace(p.Query) != "" {
 		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		resolved, rerr := h.deps.Registry.Resolve(rctx, p.Query)
+		resolved, rerr := h.resolveForChat(rctx, chatID, p.Query)
 		cancel()
 		if rerr != nil {
 			return nil, errEngineUnavailable("resolve failed: %v", rerr)
