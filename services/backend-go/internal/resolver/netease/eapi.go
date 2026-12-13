@@ -176,7 +176,7 @@ func (c *Client) eapiRequest(path, rawURL, jsonBody string) ([]byte, error) {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", eapiUserAgent)
-	req.Header.Set("Cookie", eapiCookie(c.musicU))
+	req.Header.Set("Cookie", eapiCookie(c.MusicU()))
 
 	resp, err := c.http.Do(req)
 	if err != nil {

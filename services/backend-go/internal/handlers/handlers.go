@@ -225,6 +225,7 @@ func Register(s *uds.Server, d *app.Deps) {
 		"livevoice.persona":     h.livePersona,
 		"livevoice.transport":   h.liveTransport,
 		"livevoice.participant": h.liveParticipant,
+		"link.resolve":          h.linkResolve,
 	} {
 		s.Register(action, fn)
 	}

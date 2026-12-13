@@ -11,11 +11,15 @@ package model
 // "unknown" serialises as null (and omits on encode when unset),
 // matching the contract's integer|null / string|null types.
 type Track struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Source      string `json:"source"`
-	URL         string `json:"url,omitempty"`
-	Artist      string `json:"artist,omitempty"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Source string `json:"source"`
+	URL    string `json:"url,omitempty"`
+	Artist string `json:"artist,omitempty"`
+	// Album is the release name when the source reports one
+	// (Apple/Tidal metadata lanes, library browse, cross-service
+	// resolver). Empty when unknown — never invented.
+	Album       string `json:"album,omitempty"`
 	DurationSec int64  `json:"duration_sec,omitempty"`
 	Thumbnail   string `json:"thumbnail,omitempty"`
 	// ThumbnailPath is the local path of the backend's cached copy of
@@ -44,8 +48,9 @@ type Track struct {
 	// CachedFileID is the Telegram file_id of the backend's cached
 	// copy of this track, when one is known (actions-inventory §9-E10).
 	// The backend never invents one: it stays empty until the core
-	// reports a file_id back for a cached file (no such action exists
-	// yet), so inline results honestly report "Song not cached".
+	// reports a file_id back for a cached file (cache.song.put,
+	// port group B item 12), so inline results honestly report
+	// "Song not cached" until then.
 	CachedFileID string `json:"cached_file_id,omitempty"`
 	// SizeBytes is the size of the backend's cached file for this
 	// track in bytes, when one is known (§9-E10/E11: the core's
@@ -123,16 +128,16 @@ type RoomState struct {
 	// Queue is the full ordered list for the chat (see the type
 	// comment): index 0 is the playing track when Playing is
 	// true, else the next-up track.
-	Queue       []QueueItem        `json:"queue"`
-	Playing     bool               `json:"playing"`
-	Loop        int                `json:"loop"`
-	Shuffle     bool               `json:"shuffle"`
-	Autoplay    bool               `json:"autoplay"`
+	Queue    []QueueItem `json:"queue"`
+	Playing  bool        `json:"playing"`
+	Loop     int         `json:"loop"`
+	Shuffle  bool        `json:"shuffle"`
+	Autoplay bool        `json:"autoplay"`
 	// AutoplaySet records an explicit user choice. Autoplay is ON
 	// by default (user order 2026-12-12): a stored false with
 	// AutoplaySet=false is the old never-chosen default and reads
 	// as ON; only an explicit disable (AutoplaySet=true) is off.
-	AutoplaySet bool `json:"autoplay_set,omitempty"`
+	AutoplaySet bool               `json:"autoplay_set,omitempty"`
 	Volume      int                `json:"volume"`
 	Speed       float64            `json:"speed"`
 	Paused      bool               `json:"paused"`
@@ -242,13 +247,13 @@ type SkipCheckRecord struct {
 // [quality] (see internal/quality.Resolve). A set value wins
 // over the file for the next join in that chat.
 type ChatSettings struct {
-	AdminMode         int    `json:"admin_mode"`
-	PlayMode          string `json:"play_mode"`
-	CmdDelete         bool   `json:"cmd_delete"`
-	CleanMode         bool   `json:"clean_mode"`
-	CleanDelayMin     int    `json:"clean_delay_min"`
-	Thumbnails        bool   `json:"thumbnails"`
-	Autoplay          bool   `json:"autoplay"`
+	AdminMode     int    `json:"admin_mode"`
+	PlayMode      string `json:"play_mode"`
+	CmdDelete     bool   `json:"cmd_delete"`
+	CleanMode     bool   `json:"clean_mode"`
+	CleanDelayMin int    `json:"clean_delay_min"`
+	Thumbnails    bool   `json:"thumbnails"`
+	Autoplay      bool   `json:"autoplay"`
 	// AutoplaySet: explicit user choice recorded (see RoomState).
 	AutoplaySet       bool   `json:"autoplay_set,omitempty"`
 	AutoplayLang      string `json:"autoplay_lang"`

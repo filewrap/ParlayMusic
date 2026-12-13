@@ -7,18 +7,20 @@ import (
 	"regexp"
 	"strings"
 
+	"parlay/backend-go/internal/library"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/uds"
 )
 
-// inlineMode mirrors vc-ts resolvers.js inlineMode exactly (same
-// order): "np"/"s"/"l"/"help" match only as the whole query;
-// "lib"/"del"/"search" take an argument after a space; a bare
-// "lib"/"del"/"search" (no keyword) is that mode with no argument;
-// queries shorter than 3 chars (or empty) are hint queries. The core
-// renders the hint/help/no-results articles itself from the query it
-// already has.
+// inlineMode mirrors vc-ts resolvers.js inlineMode (same order),
+// plus music-bot's "audio <name>" mode (port group B item 13):
+// "np"/"s"/"l"/"help" match only as the whole query;
+// "lib"/"del"/"audio"/"search" take an argument after a space; a
+// bare "lib"/"del"/"audio"/"search" (no keyword) is that mode
+// with no argument; queries shorter than 3 chars (or empty) are
+// hint queries. The core renders the hint/help/no-results
+// articles itself from the query it already has.
 func inlineMode(query string) (mode, arg string) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -38,7 +40,7 @@ func inlineMode(query string) (mode, arg string) {
 	if m := inlineArgRe.FindStringSubmatch(q); m != nil {
 		return strings.ToLower(m[1]), strings.TrimSpace(m[2])
 	}
-	if lower == "lib" || lower == "del" || lower == "search" {
+	if lower == "lib" || lower == "del" || lower == "audio" || lower == "search" {
 		return lower, ""
 	}
 	if len([]rune(q)) < 3 {
@@ -47,18 +49,20 @@ func inlineMode(query string) (mode, arg string) {
 	return "search", q
 }
 
-var inlineArgRe = regexp.MustCompile(`^(?i)(lib|del|search)\s+(.+)$`)
+var inlineArgRe = regexp.MustCompile(`^(?i)(lib|del|audio|search)\s+(.+)$`)
 
 type inlineRequest struct {
 	Query  string `json:"query"`
 	ChatID int64  `json:"chat_id"`
 }
 
-// libraryResult is the lib/del-mode result shape: a Track plus the
-// local cache location the core needs to send (or delete) the file.
-// cached_file_id is intentionally absent — the backend never learns
-// real Telegram file_ids, and the core sends the local file via
-// inputFileLocal. SizeBytes comes from the embedded Track.
+// libraryResult is the lib/audio/del-mode result shape: a Track
+// plus the local cache location the core needs to send (or
+// delete) the file. cached_file_id rides on the embedded Track
+// when the file-id cache knows one (item 12: the core reports
+// file_ids back via cache.song.put); without one the core
+// pre-uploads to the cache chat / requester DM, or offers
+// cache-on-tap. SizeBytes comes from the embedded Track.
 type libraryResult struct {
 	model.Track
 	FilePath string `json:"file_path"`
@@ -75,10 +79,11 @@ type libraryResult struct {
 //
 //   - np/s/l return [current track] (or [] when nothing is playing
 //     or no chat_id — never an error).
-//   - lib/del return matching library entries (del = same as lib;
-//     the core renders them with delete buttons, library.delete does
-//     the deleting). This is the first mode with a real library
-//     backend behind it — vc-ts returned [] here.
+//   - lib/audio/del return matching library entries with cached
+//     file_ids when known (item 13, music-bot inline.py: lib =
+//     share/article, audio = send the audio here, del = delete
+//     with confirmation; the core renders each mode, library.delete
+//     does the deleting).
 //   - hint/help/search-without-arg return [].
 //   - search mode = YouTube first + Lemonic appended, sliced to 10
 //     (JioSaavn skipped — no inline use). Lemonic is always
@@ -101,21 +106,34 @@ func (s *Service) handleInline(ctx context.Context, req uds.Request) (any, error
 			return map[string]any{"results": []model.Track{}, "mode": mode}, nil
 		}
 		return map[string]any{"results": s.enrichWithLibrary([]model.Track{*track}), "mode": mode}, nil
-	case "lib", "del":
+	case "lib", "audio", "del":
 		if arg == "" {
 			return map[string]any{"results": []libraryResult{}, "mode": mode}, nil
 		}
 		entries := s.index.Search(arg)
 		results := make([]libraryResult, 0, len(entries))
 		for _, e := range entries {
+			track := model.Track{
+				ID: e.ID, Title: e.Title, Artist: e.Artist, Source: e.Source,
+				SizeBytes: e.SizeBytes,
+			}
+			if s.deps != nil && s.deps.Store != nil {
+				if c, ok := library.NewSongCache(s.deps.Store).Get(e.ID); ok {
+					track.CachedFileID = c.FileID
+					track.Album = c.Album
+					if c.DurationSec > 0 {
+						track.DurationSec = c.DurationSec
+					}
+				}
+			}
 			results = append(results, libraryResult{
-				Track: model.Track{
-					ID: e.ID, Title: e.Title, Artist: e.Artist, Source: e.Source,
-					SizeBytes: e.SizeBytes,
-				},
+				Track:    track,
 				FilePath: e.FilePath,
 				Cached:   true,
 			})
+		}
+		if len(results) > 20 {
+			results = results[:20]
 		}
 		return map[string]any{"results": results, "mode": mode}, nil
 	case "hint", "help":

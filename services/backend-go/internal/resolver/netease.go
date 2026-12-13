@@ -36,15 +36,34 @@ func NewNetEaseResolver() *NetEaseResolver {
 	return &NetEaseResolver{client: netease.New()}
 }
 
-// SetMusicU rebuilds the client with an explicit MUSIC_U login
-// cookie, wired from [backend] netease_music_u by
-// Registry.Configure (Q10). An empty cookie is a no-op: the
-// resolver keeps its $NETEASE_MUSIC_U client.
+// SetMusicU installs an explicit MUSIC_U login cookie, wired
+// from [backend] netease_music_u by Registry.Configure (Q10) and
+// by QR re-login (item 11). The swap is live on the shared client
+// (no rebuild: in-flight requests keep their cookie). An empty
+// cookie is a no-op: the resolver keeps its $NETEASE_MUSIC_U
+// client.
 func (n *NetEaseResolver) SetMusicU(u string) {
 	if strings.TrimSpace(u) == "" {
 		return
 	}
-	n.client = netease.NewWithMusicU(strings.TrimSpace(u))
+	n.client.SetMusicU(u)
+}
+
+// QRLoginKey / CheckQRLogin / LoginStatus expose the client's QR
+// re-login + cookie-validity surface to the netease.* UDS actions
+// (item 11). The MUSIC_U value itself never crosses this boundary
+// except inside CheckQRLogin's success return, which the caller
+// installs + persists without logging.
+func (n *NetEaseResolver) QRLoginKey() (string, error) {
+	return n.client.CreateQRLoginKey()
+}
+
+func (n *NetEaseResolver) CheckQRLogin(key string) (netease.QRLoginStatus, string, string, error) {
+	return n.client.CheckQRLogin(key)
+}
+
+func (n *NetEaseResolver) LoginStatus() (bool, string, error) {
+	return n.client.LoginStatus()
 }
 
 // Source implements Resolver.

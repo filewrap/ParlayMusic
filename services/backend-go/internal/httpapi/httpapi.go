@@ -103,6 +103,11 @@ func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
 // httptest; Start wraps it in an http.Server).
 func (s *Server) Handler() http.Handler { return s.mux }
 
+// Mux exposes the router for feature packages that own HTTP
+// routes (upload intake web front, port group B item 16). Call
+// before Start.
+func (s *Server) Mux() *http.ServeMux { return s.mux }
+
 // Start listens on addr and serves until Close or a fatal listen
 // error. A non-loopback address logs a loud warning: the HTTP
 // surface has no initData validation (see the package doc) and
