@@ -58,6 +58,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		PlayStatusID int64    `json:"play_status_id"`
 		// Video is /vplay: exact-id <=720p video, never audio.
 		Video bool `json:"video"`
+		Force bool `json:"force"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -126,7 +127,12 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
 
-	out, err := h.rooms.Play(chatID, track, by)
+	var out room.PlayOutcome
+	if p.Force {
+		out, err = h.rooms.ForcePlay(chatID, track, by)
+	} else {
+		out, err = h.rooms.Play(chatID, track, by)
+	}
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
@@ -1526,6 +1532,7 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 		Kind        string `json:"kind"`
 		DurationSec *int64 `json:"duration_sec"`
 		RequestedBy int64  `json:"requested_by"`
+		Force bool `json:"force"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -1599,7 +1606,12 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 		h.events.VoiceError(chatID, "join_failed", err.Error())
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
-	out, err := h.rooms.Play(chatID, track, by)
+	var out room.PlayOutcome
+	if p.Force {
+		out, err = h.rooms.ForcePlay(chatID, track, by)
+	} else {
+		out, err = h.rooms.Play(chatID, track, by)
+	}
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}

@@ -1426,7 +1426,7 @@ private:
     // in-flight /play status message; 0 omits the field.
     Json vcPlayBody(int64_t chat, const std::string& query,
                     int64_t requested_by, int64_t play_status_id = 0,
-                    bool video = false);
+                    bool video = false, bool force = false);
     void onReplay(const CommandContext& ctx);
     void onPlayer(const CommandContext& ctx);
     void onLyrics(const CommandContext& ctx);
@@ -1737,6 +1737,7 @@ private:
         bool has_pending = false;
     };
     std::map<int64_t, PlayStatus> play_status_;
+    std::map<int64_t, std::string> playnow_handled_;
     // Last voice error rendered per chat (text, epoch seconds).
     // Backend emits VoiceError AND returns the vc.play IPC error;
     // without this the user gets two error bubbles for one failure

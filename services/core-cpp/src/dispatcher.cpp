@@ -3370,6 +3370,16 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
     }
     if (event == "TrackStarted" || event == "TrackAdvanced" ||
         event == "TrackChanged") {
+        {
+            auto hit = playnow_handled_.find(chat_id);
+            if (hit != playnow_handled_.end()) {
+                Json np0, track0;
+                if (nowPlaying(chat_id, np0, track0)) {
+                    std::string tid = track0.find("id") ? track0.find("id")->asString() : "";
+                    if (tid == hit->second) { playnow_handled_.erase(hit); return; }
+                }
+            }
+        }
         // The track that just started may have a queued card:
         // settle it to Now Playing, Play Now button gone.
         {
@@ -4287,12 +4297,8 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // Duration limit (NoxBeats DURATION_LIMIT, default 60 min): enforced
     // on the resolved track after the play call when the engine reports
     // duration_sec; a too-long track is stopped right away.
-    if (force) {
-        // playforce: replace the current track (queue().force_add shape).
-        Json stop_body =
-            Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
-        vcCall(ctx, "stop", stop_body);
-    }
+    // playforce: backend ForcePlay replaces current only, pending preserved.
+    // Never vc.stop here (stop clears whole queue).
     // What was playing before this call: a play that lands while
     // something is already playing queues the new track instead, and
     // the reply is the queued card (§4), not the now-playing card.
@@ -4314,7 +4320,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
                                    ctx.message.from.id, status_id,
-                                   video);
+                                   video, force);
             startPlayWorker(ctx, std::move(body), vcTarget(ctx),
                             status_id, query, was_active, old_id);
             return;
@@ -4323,7 +4329,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         // below (its own replies surface errors as before).
     }
     Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                           ctx.message.from.id, 0, video);
+                           ctx.message.from.id, 0, video, force);
     // Phase 1 telemetry: dispatch -> IPC POST issued, and POST
     // issued -> response received. "POST issued" is measured at the
     // vcCall entry (the core handing the play to the IPC layer); the
@@ -4396,7 +4402,7 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
 // error itself.
 Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
                             int64_t requested_by,
-                            int64_t play_status_id, bool video) {
+                            int64_t play_status_id, bool video, bool force) {
     // §4.4: the room carries the chat's stored speed/bass on every
     // play (record-only until the Phase 5 DSP); the backend reads
     // them off this body. No `force` field (§10-D13); `video`
@@ -4415,6 +4421,7 @@ Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
     if (play_status_id > 0)
         body.set("play_status_id", Json(play_status_id));
     if (video) body.set("video", Json(true));
+    if (force) body.set("force", Json(true));
     return body;
 }
 
@@ -11968,13 +11975,16 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
         answerCb(cq, ui_texts::kToastInvalidRequest, true);
         return false;
     }
+    std::string want_title = t && t->find("title") ? t->find("title")->asString() : "";
+    answerCb(cq, "Playing " + want_title);
+    playnow_handled_[chat_id] = id;
     CommandContext ctx;
     ctx.message.chat.id = chat_id;
     IpcResult r = vcCall(ctx, "play_next",
                          Json::objectOf({{"chat_id", Json(chat_id)},
                                          {"track_id", Json(id)}}));
     if (!r.ok) {
-        answerCb(cq, r.error_message, true);
+        playnow_handled_.erase(chat_id);
         return false;
     }
     // Play Now actually plays it (backend joins + advances onto
@@ -11990,14 +12000,14 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
     setCallActive(chat_id, true);
     std::string title = cur && cur->find("title")
                             ? cur->find("title")->asString() : "";
-    answerCb(cq, playing_now ? "Playing " + title
-                             : ui_texts::kToastPlayNext);
+    (void)playing_now; (void)title; // already answered immediately above
     if (np && cur && !cur->isNull()) {
         int64_t old_id = 0; bool old_photo = false;
         bool had_old = cardInfo(chat_id, old_id, old_photo);
         if (cq.has_message && cq.message_id > 0) {
             // Queue message edits into full Now Playing card.
             refreshCardText(chat_id, cq.message_id, false, *np);
+            store_.del("qcard:" + std::to_string(chat_id) + ":" + token);
             recordCard(chat_id, cq.message_id, false);
             if (had_old && old_id != cq.message_id)
                 tg_.deleteMessage(chat_id, old_id);

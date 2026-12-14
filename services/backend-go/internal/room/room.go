@@ -553,6 +553,35 @@ func (m *Manager) Play(chatID int64, track model.Track, by int64) (PlayOutcome, 
 	return PlayOutcome{Started: false, Track: track}, nil
 }
 
+// ForcePlay replaces only the current track. Waiting queue is preserved.
+func (m *Manager) ForcePlay(chatID int64, track model.Track, by int64) (PlayOutcome, error) {
+ m.mu.Lock(); defer m.mu.Unlock()
+ rs:=m.getOrCreateLocked(chatID)
+ // remove duplicate waiting copy (not current)
+ start:=0; if rs.st.Playing {start=1}
+ for i:=start;i<len(rs.st.Queue);i++ { if rs.st.Queue[i].Track.ID==track.ID { rs.st.Queue=append(rs.st.Queue[:i],rs.st.Queue[i+1:]...); break } }
+ if rs.st.Playing && len(rs.st.Queue)>0 {
+   notePlayedLocked(rs, rs.st.Queue[0])
+   rs.st.Queue[0]=model.QueueItem{Position:0,RequestedBy:by,Track:track}
+   rs.st.PositionSec=0; rs.st.Paused=false; rs.st.Loop=0
+   // reset clock fields via activate helper semantics: keep simple
+   m.activateFrontLocked(rs)
+ } else {
+   m.prependAndActivateLocked(rs,track)
+   if len(rs.st.Queue)>0 {rs.st.Queue[0].RequestedBy=by}
+ }
+ if err:=m.persistLocked(rs);err!=nil{return PlayOutcome{},err}
+ return PlayOutcome{Started:true,Track:track},nil
+}
+
+// ReplaceCurrent swaps front track metadata/stream (transport conversion), preserving queue/requester.
+func (m *Manager) ReplaceCurrent(chatID int64, track model.Track) {
+ m.mu.Lock(); defer m.mu.Unlock()
+ rs,ok:=m.rooms[chatID]; if !ok||!rs.st.Playing||len(rs.st.Queue)==0{return}
+ rs.st.Queue[0].Track=track
+ _=m.persistLocked(rs)
+}
+
 // Enqueue always appends a track, never starts playback (contrast
 // Play — the core's /restore and /loop copy-queueing rely on this).
 func (m *Manager) Enqueue(chatID int64, track model.Track, by int64) error {

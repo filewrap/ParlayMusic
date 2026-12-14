@@ -170,3 +170,20 @@ func TestPreviousTrack(t *testing.T) {
 		t.Fatalf("Previous after stop: %+v %v %v", snap, prev, err)
 	}
 }
+
+func TestForcePlayPreservesPending(t *testing.T) {
+	m := NewManager(20)
+	_, _ = m.Play(1, model.Track{ID: "a", Title: "A"}, 1)
+	_, _ = m.Play(1, model.Track{ID: "b", Title: "B"}, 1)
+	_, _ = m.Play(1, model.Track{ID: "c", Title: "C"}, 1)
+	out, err := m.ForcePlay(1, model.Track{ID: "d", Title: "D"}, 2)
+	if err != nil || !out.Started { t.Fatalf("force %v %+v", err, out) }
+	snap, _ := m.Snapshot(1)
+	if snap.Track == nil || snap.Track.ID != "d" { t.Fatalf("current %+v", snap.Track) }
+	if len(snap.Queue) != 2 || snap.Queue[0].Track.ID != "b" || snap.Queue[1].Track.ID != "c" {
+		t.Fatalf("pending lost %+v", snap.Queue)
+	}
+	m.ReplaceCurrent(1, model.Track{ID: "yt:d", Title: "D", Source: "youtube"})
+	snap, _ = m.Snapshot(1)
+	if snap.Track.Source != "youtube" || len(snap.Queue) != 2 { t.Fatalf("replace %+v", snap) }
+}

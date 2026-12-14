@@ -175,7 +175,7 @@ func New(d *app.Deps) *Handlers {
 	}
 	h.autoplay = newAutoplayBuffer(
 		func(ctx context.Context, req room.PickRequest, want int) ([]model.Track, error) {
-			return fetchAutoplayCandidates(ctx, d.Registry, req, want)
+			return fetchAutoplayCandidates(ctx, d.Registry, req, want, h.transportFor(req.ChatID))
 		},
 		func(t model.Track) {
 			if t.StreamURL != "" {
@@ -808,6 +808,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 			}
 			binds++
 			*out.Track = h.convertTransport(ctx, chatID, *out.Track)
+			h.rooms.ReplaceCurrent(chatID, *out.Track)
 			if berr := h.bindAfterAdvance(ctx, chatID, *out.Track); berr != nil {
 				// Classified end-of-the-line first: a
 				// Fatal bind error (GROUPCALL_INVALID,
