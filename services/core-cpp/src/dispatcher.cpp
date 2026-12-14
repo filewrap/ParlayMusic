@@ -9157,25 +9157,35 @@ void Dispatcher::onStreamStats(const CommandContext& ctx) {
         if (r.ok) {
             if (auto* v=r.data.find("frames")) frames=v->asInt();
             if (auto* v=r.data.find("state")) state=v->asString();
-            if (auto* v=r.data.find("paused")) paused=v->asBool(); if (auto* v=r.data.find("pcm_bytes")) bytes=v->asInt(); if (auto* v=r.data.find("pcm_bytes_per_sec")) bps=v->asDouble();
+            if (auto* v=r.data.find("paused")) paused=v->asBool();
+            if (auto* v=r.data.find("pcm_bytes")) bytes=v->asInt();
+            if (auto* v=r.data.find("pcm_bytes_per_sec")) bps=v->asDouble();
         }
-        int kbps = q.effective.bitrate_bps/1000;
+        // Real measured values only: frames/bytes actually pushed
+        // into ntgcalls (SendFrame success), rate measured between
+        // samples. ntgcalls C API exposes no RTP packet counters,
+        // so none are claimed. Configured Opus shown as set, no cap.
         return std::string("<b>Live Stream Stats</b>\n") +
-          "VC: " + (callActive(chat)?"joined":"not joined") + " · " + state + (paused?" · paused":"") + "\n" +
-          "Packets/frames sent: " + std::to_string(frames) + "\n" +
-          "Audio sent: " + std::to_string(frames/100) + "s\n" +
-          "PCM sent: " + std::to_string(bytes) + " bytes · measured " + std::to_string((int64_t)bps) + " B/s\nConfigured Opus: " + std::to_string(kbps) + " kbps\n" +
-          "Frame: " + std::to_string(q.effective.frame_ms) + "ms · Complexity " + std::to_string(q.effective.complexity) + "\n" +
-          "<i>Updating live. Playback continues.</i>";
+          "VC: " + (callActive(chat)?"joined":"not joined") + " \u00b7 " + state + (paused?" \u00b7 paused":"") + "\n" +
+          "Frames pushed to ntgcalls: " + std::to_string(frames) + "\n" +
+          "Audio pushed: " + std::to_string(frames/100) + "s\n" +
+          "PCM pushed: " + std::to_string(bytes) + " bytes\n" +
+          "Measured PCM rate: " + std::to_string((int64_t)bps) + " B/s (" + std::to_string((int64_t)(bps*8/1000)) + " kbps)\n" +
+          "Configured Opus: " + std::to_string(q.effective.bitrate_bps/1000) + " kbps\n" +
+          "Frame: " + std::to_string(q.effective.frame_ms) + "ms \u00b7 Complexity " + std::to_string(q.effective.complexity) + "\n" +
+          "<i>Updating every 3s. Playback continues.</i>";
     };
-    int64_t id = replyHtml(ctx, render());
+    InlineKeyboard kb = {{InlineButton::callback("Cancel", "pl:stats:cancel", ButtonStyle::Danger)}};
+    int64_t id = replyKb(ctx, render(), kb);
     if (id <= 0) return;
     int64_t msg_chat = ctx.message.chat.id;
-    std::thread([this, render, msg_chat, id]() {
+    std::thread([this, render, kb, msg_chat, id]() {
         for (int i=0;i<20;i++) {
             std::this_thread::sleep_for(std::chrono::seconds(3));
+            { std::lock_guard<std::mutex> lk(stats_mu_);
+              if (stats_cancelled_.erase(id)) return; }
             std::string err;
-            if (!tg_.editMessageText(msg_chat, id, render(), InlineKeyboard{}, &err)) break;
+            if (!tg_.editMessageText(msg_chat, id, render(), kb, &err)) break;
         }
     }).detach();
 }
@@ -10871,7 +10881,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
         "lossy", "restart", "dlset", "spotify", "play", "compass",
-        "live", "ml", "cleanup", "noop", "lib", "up", "ne",
+        "live", "ml", "cleanup", "noop", "lib", "up", "ne", "stats",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -10906,6 +10916,15 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "lib") cbLib(cq, parts);
         else if (domain == "up") cbUpload(cq, parts);
         else if (domain == "ne") cbNelogin(cq, parts);
+        else if (domain == "stats") {
+            { std::lock_guard<std::mutex> lk(stats_mu_);
+              stats_cancelled_.insert(cq.message_id); }
+            std::string err;
+            tg_.editMessageText(cq.chat_id, cq.message_id,
+                "<b>Live Stream Stats</b>\n<i>Cancelled.</i>",
+                InlineKeyboard{}, &err);
+            answerCb(cq, "Cancelled");
+        }
         else if (domain == "noop") answerCb(cq, "");  // badge chip
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
