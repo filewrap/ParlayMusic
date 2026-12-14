@@ -1541,7 +1541,7 @@ func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query strin
 
 func (h *Handlers) vcStreamStats(ctx context.Context, req uds.Request) (any,error){
  chatID,err:=h.mustChatID(req); if err!=nil {return nil,err}
- frames,state,paused,ok:=h.deps.Voice.StreamStats(chatID)
+ frames,bytes,bps,state,paused,ok:=h.deps.Voice.StreamStats(chatID)
  snap,_:=h.rooms.Snapshot(chatID)
- return map[string]any{"frames":frames,"packets":frames,"pcm_bytes":frames*1920,"audio_sec":float64(frames)/100,"state":state,"paused":paused,"active":ok,"position_sec":snap.PositionSec},nil
+ return map[string]any{"frames":frames,"packets":frames,"pcm_bytes":bytes,"pcm_bytes_per_sec":bps,"audio_sec":float64(frames)/100,"state":state,"paused":paused,"active":ok,"position_sec":snap.PositionSec},nil
 }

@@ -9153,18 +9153,18 @@ void Dispatcher::onStreamStats(const CommandContext& ctx) {
         CommandContext fake; fake.message.chat.id = chat;
         IpcResult r = vcCall(fake, "stream_stats", body);
         ui_texts::QualityInfo q; fetchQuality(chat, q);
-        int64_t frames = 0; std::string state = "idle"; bool paused=false;
+        int64_t frames = 0; int64_t bytes=0; double bps=0; std::string state = "idle"; bool paused=false;
         if (r.ok) {
             if (auto* v=r.data.find("frames")) frames=v->asInt();
             if (auto* v=r.data.find("state")) state=v->asString();
-            if (auto* v=r.data.find("paused")) paused=v->asBool();
+            if (auto* v=r.data.find("paused")) paused=v->asBool(); if (auto* v=r.data.find("pcm_bytes")) bytes=v->asInt(); if (auto* v=r.data.find("pcm_bytes_per_sec")) bps=v->asDouble();
         }
         int kbps = q.effective.bitrate_bps/1000;
         return std::string("<b>Live Stream Stats</b>\n") +
           "VC: " + (callActive(chat)?"joined":"not joined") + " · " + state + (paused?" · paused":"") + "\n" +
           "Packets/frames sent: " + std::to_string(frames) + "\n" +
           "Audio sent: " + std::to_string(frames/100) + "s\n" +
-          "Configured bitrate: " + std::to_string(kbps) + " kbps (" + std::to_string(kbps*1000/8) + " B/s)\n" +
+          "PCM sent: " + std::to_string(bytes) + " bytes · measured " + std::to_string((int64_t)bps) + " B/s\nConfigured Opus: " + std::to_string(kbps) + " kbps\n" +
           "Frame: " + std::to_string(q.effective.frame_ms) + "ms · Complexity " + std::to_string(q.effective.complexity) + "\n" +
           "<i>Updating live. Playback continues.</i>";
     };

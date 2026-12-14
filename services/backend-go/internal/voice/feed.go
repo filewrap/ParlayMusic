@@ -98,6 +98,10 @@ type dspFeed struct {
 
 	mu         sync.Mutex
 	framesSent int64
+	bytesSent int64
+	startedAt time.Time
+	sampleAt time.Time
+	sampleBytes int64
 	lastErr    error
 
 	// nextTrackID is the track id LoadNext recorded for the
@@ -249,7 +253,7 @@ func (f *dspFeed) pump(onEOF func(error)) {
 			return
 		}
 		f.mu.Lock()
-		f.framesSent++
+		f.framesSent++; f.bytesSent += int64(len(frame)); if f.startedAt.IsZero() { f.startedAt=time.Now(); f.sampleAt=f.startedAt }
 		framesSent := f.framesSent
 		f.mu.Unlock()
 		if framesSent == 1 {
@@ -326,6 +330,11 @@ func (f *dspFeed) ApplyOptions(opts dsp.Options) error {
 }
 
 // FramesSent returns the number of 10 ms frames pushed to ntgcalls.
+func (f *dspFeed) Stats() (int64,int64,float64) {
+ f.mu.Lock(); defer f.mu.Unlock(); now:=time.Now(); bps:=0.0
+ if !f.sampleAt.IsZero() && now.After(f.sampleAt) { bps=float64(f.bytesSent-f.sampleBytes)/now.Sub(f.sampleAt).Seconds() }
+ f.sampleAt=now; f.sampleBytes=f.bytesSent; return f.framesSent,f.bytesSent,bps
+}
 func (f *dspFeed) FramesSent() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
