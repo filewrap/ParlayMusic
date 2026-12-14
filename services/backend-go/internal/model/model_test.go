@@ -65,7 +65,7 @@ func TestNowPlayingJSONHasBothFieldSets(t *testing.T) {
 	}
 }
 
-func TestChatSettingsHasAll15Keys(t *testing.T) {
+func TestChatSettingsHasAll17Keys(t *testing.T) {
 	s := DefaultChatSettings()
 	raw, err := json.Marshal(s)
 	if err != nil {
@@ -76,13 +76,14 @@ func TestChatSettingsHasAll15Keys(t *testing.T) {
 		"clean_delay_min", "thumbnails", "autoplay", "autoplay_lang",
 		"autoplay_mood", "silent_mode", "auto_delete", "auto_delete_min",
 		"language", "paginate_purge_old", "chat_music_download",
+		"transport", "hourly_picks",
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	if len(m) != 15 {
-		t.Fatalf("ChatSettings must have exactly 15 keys, got %d: %s", len(m), raw)
+	if len(m) != 17 {
+		t.Fatalf("ChatSettings must have exactly 17 keys, got %d: %s", len(m), raw)
 	}
 	for _, k := range keys {
 		if _, ok := m[k]; !ok {
