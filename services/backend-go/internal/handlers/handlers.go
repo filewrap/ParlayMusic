@@ -96,6 +96,7 @@ type Handlers struct {
 	events   *events.Emitter
 	lyrics   *lyrics.Fetcher
 	picker   room.Picker
+	autoplay *autoplayBuffer
 	prefetch *prefetch.Prefetcher
 
 	mu        sync.Mutex
@@ -172,7 +173,16 @@ func New(d *app.Deps) *Handlers {
 	if d.ML != nil {
 		h.ml = d.ML
 	}
-	h.picker = newMixPicker(d.Registry)
+	h.autoplay = newAutoplayBuffer(
+		func(ctx context.Context, req room.PickRequest, want int) ([]model.Track, error) {
+			return fetchAutoplayCandidates(ctx, d.Registry, req, want)
+		},
+		func(t model.Track) {
+			if t.StreamURL != "" {
+				voice.WarmAudioCache(t.StreamURL)
+			}
+		})
+	h.picker = h.autoplay.Pick
 	d.Room.SetPicker(h.picker)
 	// Phase 4 lookahead prefetch: N+1 is pre-resolved and
 	// pre-buffered when a track starts. A zero lead time disables
@@ -215,6 +225,7 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.pause":              h.vcPause,
 		"vc.resume":             h.vcResume,
 		"vc.skip":               h.vcSkip,
+		"vc.previous":           h.vcPrevious,
 		"vc.stop":               h.vcStop,
 		"vc.seek":               h.vcSeek,
 		"vc.queue":              h.vcQueue,
@@ -276,10 +287,11 @@ func errInternal(format string, args ...any) error {
 // already carry the honest message.
 func mapRoomErr(err error) error {
 	switch {
-	case errors.Is(err, room.ErrNothingPlaying):
+	case errors.Is(err, room.ErrNothingPlaying), errors.Is(err, room.ErrNoPrevious):
 		return uds.NewHandlerError(uds.ErrNotFound, err.Error())
 	case errors.Is(err, room.ErrPositionOutOfRange),
 		errors.Is(err, room.ErrQueueFull),
+		errors.Is(err, room.ErrDuplicateTrack),
 		errors.Is(err, room.ErrInvalid):
 		return uds.NewHandlerError(uds.ErrBadRequest, err.Error())
 	case errors.Is(err, room.ErrNoPick), errors.Is(err, room.ErrPickerFailed):
@@ -406,6 +418,14 @@ func (h *Handlers) ensureCall(ctx context.Context, chatID int64) error {
 // degrades to the normal rebind path). Callers must hold no locks
 // the prefetcher needs (it takes none).
 func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
+	// Autoplay candidate buffer refill on every track start
+	// (NoxBeats: refill below 2 ready), independent of the N+1
+	// stream prefetch config.
+	if snap.Autoplay && snap.Track != nil {
+		if req, ok := h.rooms.AutoplayContext(chatID); ok {
+			h.autoplay.Refill(req)
+		}
+	}
 	if h.prefetch == nil {
 		return
 	}
@@ -415,21 +435,8 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		next = *snap.Track
 	} else {
 		if len(snap.Queue) == 0 {
-			// Autoplay prefetch: pick the similar track NOW,
-			// while current plays, and warm resolve+audio cache
-			// so track-end transition is instant (speed order).
-			if snap.Autoplay && snap.Track != nil && h.picker != nil {
-				cur := *snap.Track
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-					defer cancel()
-					pick, err := h.picker(ctx, cur, map[string]bool{cur.ID: true})
-					if err == nil && pick.StreamURL != "" {
-						log.Printf("handlers: autoplay prefetch chat %d pick %s (%s), warming cache", chatID, pick.ID, pick.Source)
-						voice.WarmAudioCache(pick.StreamURL)
-					}
-				}()
-			}
+			// Nothing queued: the autoplay buffer refill above
+			// is the lookahead; no N+1 stream to prefetch.
 			return
 		}
 		next = snap.Queue[0].Track
@@ -536,7 +543,9 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 	}
 	if h.transportFor(chatID) == "youtube" && startSec == 0 {
 		q := track.Title
-		if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
+		if track.Artist != "" && track.Artist != "Unknown" {
+			q = track.Artist + " " + track.Title
+		}
 		if yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q); err == nil {
 			track.StreamURL = yt.StreamURL
 			track.Source = yt.Source
@@ -703,7 +712,14 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 		_, _ = h.rooms.Pause(chatID) // undo the resume
 		return errEngineUnavailable("no active voice call in this chat — use vc.join first")
 	}
-	if _, berr := h.bindTrack(ctx, chatID, current); berr != nil {
+	// Bind at the room clock position: a feed that died mid-track
+	// must resume where the clock stands, not restart the audio
+	// at 0 under a mid-track position.
+	pos := int64(0)
+	if snap, ok := h.rooms.Snapshot(chatID); ok && snap.PositionSec > 0 {
+		pos = snap.PositionSec
+	}
+	if _, berr := h.bindTrackAt(ctx, chatID, current, pos); berr != nil {
 		_, _ = h.rooms.Pause(chatID) // undo the resume
 		h.events.VoiceError(chatID, "stream_error", berr.Error())
 		return errEngineUnavailable("voice bind failed: %v", berr)
@@ -934,6 +950,7 @@ func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
 	h.clearFeeding(chatID)
 	h.clearStuck(chatID)
 	h.prefetchCancel(chatID)
+	h.autoplay.Invalidate(chatID)
 	if _, err := h.rooms.Stop(chatID); err != nil {
 		log.Printf("handlers: end session chat %d room stop: %v", chatID, err)
 	}
@@ -1361,30 +1378,39 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 }
 
 func (h *Handlers) transportFor(chatID int64) string {
-    if h.deps.Store != nil {
-        if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" { return "youtube" }
-    }
-    return "parallel"
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" {
+			return "youtube"
+		}
+	}
+	return "parallel"
 }
+
 // convertTransport: autoplay/queue picks respect Transport setting.
 // YouTube transport re-resolves title+artist via Yuki and the track
 // itself carries source YouTube (card/events), not just the stream.
 func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track model.Track) model.Track {
-    if h.transportFor(chatID) != "youtube" || track.Source == "youtube" { return track }
-    q := track.Title
-    if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
-    yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
-    if err != nil {
-        log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
-        return track
-    }
-    return yt
+	if h.transportFor(chatID) != "youtube" || track.Source == "youtube" {
+		return track
+	}
+	q := track.Title
+	if track.Artist != "" && track.Artist != "Unknown" {
+		q = track.Artist + " " + track.Title
+	}
+	yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
+	if err != nil {
+		log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
+		return track
+	}
+	return yt
 }
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
-    if h.transportFor(chatID) == "youtube" {
-        t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
-        if err == nil { return t, nil }
-        log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
-    }
-    return h.deps.Registry.Resolve(ctx, query)
+	if h.transportFor(chatID) == "youtube" {
+		t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
+		if err == nil {
+			return t, nil
+		}
+		log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
+	}
+	return h.deps.Registry.Resolve(ctx, query)
 }

@@ -6,6 +6,7 @@ import (
 
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 )
@@ -17,7 +18,7 @@ func testService(t *testing.T) *Service {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return &Service{store: st}
+	return &Service{store: st, room: room.NewManager(st, 20)}
 }
 
 func call(t *testing.T, svc *Service, payload string) map[string]any {
@@ -156,5 +157,5 @@ func TestRegisterDoesNotPanic(t *testing.T) {
 	}
 	defer st.Close()
 	server := uds.NewServer(t.TempDir() + "/s.sock")
-	Register(server, &app.Deps{Store: st})
+	Register(server, &app.Deps{Store: st, Room: room.NewManager(st, 20)})
 }

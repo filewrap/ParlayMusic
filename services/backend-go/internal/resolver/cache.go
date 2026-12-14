@@ -129,6 +129,13 @@ func (c *Cache) Put(track model.Track) bool {
 // Delete drops the cache entry for key.
 func (c *Cache) Delete(key string) error { return c.st.DeleteCacheEntry(key) }
 
+// InvalidateTrack drops every entry for a track (track key +
+// query keys + any entry carrying the same dead stream URL).
+func (c *Cache) InvalidateTrack(track model.Track) {
+	_ = c.st.DeleteCacheEntry(CacheKeyForTrack(track))
+	_, _ = c.st.DeleteCacheEntriesForTrack(track.ID, track.StreamURL)
+}
+
 // cacheableTrack reports whether a resolved track may be cached:
 // it must carry a playable stream URL, must not be live, and must
 // not be a radio/file track (a live radio stream has no stable URL

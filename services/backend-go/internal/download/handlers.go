@@ -28,12 +28,12 @@ func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, erro
 	if err := checkDaemonFormat(prefs); err != nil {
 		return nil, err
 	}
-	return s.runJob(ctx, req, "download.youtube", body.Query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.youtube", body.Query, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, body.Query)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -72,12 +72,12 @@ func (s *Service) handleDeezer(ctx context.Context, req uds.Request) (any, error
 	if strings.TrimSpace(body.Query) == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required")
 	}
-	return s.runJob(ctx, req, "download.deezer", body.Query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.deezer", body.Query, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, body.Query)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -112,12 +112,12 @@ func (s *Service) handleTikTok(ctx context.Context, req uds.Request) (any, error
 	if err := checkDaemonFormat(prefs); err != nil {
 		return nil, err
 	}
-	return s.runJob(ctx, req, "download.tiktok", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.tiktok", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -141,12 +141,12 @@ func (s *Service) handleNavidrome(ctx context.Context, req uds.Request) (any, er
 	if url == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "url is required")
 	}
-	return s.runJob(ctx, req, "download.navidrome", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.navidrome", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -214,12 +214,12 @@ func (s *Service) handleSpotify(ctx context.Context, req uds.Request) (any, erro
 	if !prefs.UseYouTube {
 		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, "Spotify audio comes from the YouTube ladder, which is disabled in your download preferences (use_youtube=false); no Spotify audio source is available")
 	}
-	return s.runJob(ctx, req, "download.spotify", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.spotify", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}

@@ -586,6 +586,37 @@ func (s *Store) DeleteCacheEntry(key string) error {
 	})
 }
 
+// DeleteCacheEntriesForTrack removes EVERY cache entry naming
+// this track or carrying this stream URL — the canonical track
+// key and every free-text query key that resolved to it.
+// Invalidate used to drop only the track key, so the next
+// same-query play hit the dead URL again (deep audit B C1).
+func (s *Store) DeleteCacheEntriesForTrack(trackID, streamURL string) (int, error) {
+	deleted := 0
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCache)
+		var keys [][]byte
+		_ = b.ForEach(func(k, v []byte) error {
+			var e CacheEntry
+			if err := json.Unmarshal(v, &e); err != nil {
+				return nil
+			}
+			if (trackID != "" && e.Track.ID == trackID) ||
+				(streamURL != "" && e.Track.StreamURL == streamURL) {
+				keys = append(keys, append([]byte{}, k...))
+			}
+			return nil
+		})
+		for _, k := range keys {
+			if err := b.Delete(k); err == nil {
+				deleted++
+			}
+		}
+		return nil
+	})
+	return deleted, err
+}
+
 // --- downloads: finished download runs ------------------------------
 //
 // Only finished runs are stored (see model.DownloadRunRecord): a
