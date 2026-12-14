@@ -926,14 +926,14 @@ func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome, from
 // cleared whether or not a call record exists: an idle room has
 // no feed.
 func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome, fromSkip bool) {
-	if fromSkip {
-		// Atomic skip: no ended/empty events, no leave — vcSkip
-		// restores the still-playing track and its card.
-		return
-	}
+	// Skip to idle (empty pending, autoplay off or pick failed):
+	// the stream must actually end and leave VC. Returning early
+	// here left the feed playing while state/message said empty
+	// (user report 2026-12-14, CO2 skip). Pending-preserving
+	// skip failure never reaches idle: it parks/restores instead.
 	if out.EndedTrack != nil {
 		reason := "natural"
-		if out.Reason == "skipped" {
+		if fromSkip || out.Reason == "skipped" {
 			reason = "skip"
 		}
 		h.recordEnded(chatID, out, reason)

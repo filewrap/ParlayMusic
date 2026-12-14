@@ -337,6 +337,32 @@ func TestVCSkipJoinFailure(t *testing.T) {
 	}
 }
 
+// Skip with empty pending (autoplay off): room goes idle AND the
+// idle path fires — feeding cleared, TrackEnded+QueueEmpty events,
+// voice stop/leave attempted. Regression: fireIdleEvents used to
+// return early on skip, leaving audio playing over empty state.
+func TestSkipEmptyPendingEndsStream(t *testing.T) {
+	e := newTestEnv(t)
+	e.playCurrent(t)
+	e.h.setFeeding(testChatID, trackA.ID)
+	out, snap, err := e.h.advancePlayback(context.Background(), testChatID, "", true)
+	if err != nil {
+		t.Fatalf("advancePlayback skip: %v", err)
+	}
+	if out.Kind != room.AdvanceIdle || snap.Track != nil {
+		t.Fatalf("skip empty: kind=%v track=%+v, want idle/nil", out.Kind, snap.Track)
+	}
+	if _, ok := e.h.getFeeding(testChatID); ok {
+		t.Fatalf("skip empty: feeding record still set")
+	}
+	if env := e.readEvent(t); env["event"] != "TrackEnded" {
+		t.Fatalf("skip empty first event: %v, want TrackEnded", env)
+	}
+	if env := e.readEvent(t); env["event"] != "QueueEmpty" {
+		t.Fatalf("skip empty second event: %v, want QueueEmpty", env)
+	}
+}
+
 func TestVCStop(t *testing.T) {
 	e := newTestEnv(t)
 	e.playCurrent(t)
