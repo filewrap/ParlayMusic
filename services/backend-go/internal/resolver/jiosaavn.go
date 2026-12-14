@@ -126,7 +126,6 @@ func jioSaavnTrack(r jioSaavnRaw) Track {
 	return t
 }
 
-
 // --- Official JioSaavn API (primary; proxy URLs 404 from VPS) ---
 // The jsvn-tgvc proxy returns unsigned aac.saavncdn.com URLs that
 // 404 from this host (verified 2026-12-11, every quality, any
@@ -189,7 +188,7 @@ func (s jioOfficialSong) track() Track {
 		ID: "jsvn:" + s.ID, Title: cleanTitle(s.Title), Artist: artist,
 		Source: string(SourceJioSaavn), DurationSec: int64(durSec),
 		DurationStr: FormatDurationStr(durSec, false),
-		URL: s.PermaURL, Thumbnail: img,
+		URL:         s.PermaURL, Thumbnail: img,
 		StreamURL: decryptJioSaavnURL(s.MoreInfo.EncryptedMediaURL),
 	}
 }
@@ -256,17 +255,20 @@ func (j *JioSaavnResolver) Resolve(ctx context.Context, query string) (Track, er
 		}
 		// Not an id after all: fall through to search.
 	}
-	if tracks, err := j.officialSearch(ctx, q, 1); err == nil && len(tracks) > 0 {
-		return tracks[0], nil
+	if tracks, err := j.officialSearch(ctx, q, 5); err == nil && len(tracks) > 0 {
+		if best, ok := bestHit(q, tracks); ok {
+			return best, nil
+		}
 	}
-	tracks, err := j.Search(ctx, q, 1)
+	tracks, err := j.Search(ctx, q, 5)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceJioSaavn, "no JioSaavn results for %q", query)
 	}
-	return tracks[0], nil
+	best, _ := bestHit(q, tracks)
+	return best, nil
 }
 
 // Search runs one /search call, then enriches each result with a

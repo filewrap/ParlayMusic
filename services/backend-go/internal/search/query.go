@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"parlay/backend-go/internal/model"
@@ -168,8 +167,9 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, "resolver registry is not configured")
 	}
 	// Bound the fan-out so the handler answers before the UDS frame
-	// deadline.
-	fanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// deadline. Per-source cap + early return below keep a slow
+	// source from holding the merged answer hostage (S2).
+	fanCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	type sourceResult struct {
@@ -178,28 +178,32 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 		err    error
 	}
 	results := make(chan sourceResult, len(sources))
-	var wg sync.WaitGroup
 	for _, src := range sources {
-		wg.Add(1)
 		go func(src string) {
-			defer wg.Done()
+			srcCtx, srcCancel := context.WithTimeout(fanCtx, 8*time.Second)
+			defer srcCancel()
 			if src == "lemonic" {
-				tracks, _, err := s.lemonic.Search(fanCtx, s.deps.Registry, query, limit)
+				tracks, _, err := s.lemonic.Search(srcCtx, s.deps.Registry, query, limit)
 				results <- sourceResult{source: src, tracks: tracks, err: err}
 				return
 			}
 			resSrc, _ := querySourceToResolver(src)
-			tracks, err := s.deps.Registry.Search(fanCtx, resSrc, query, limit)
+			tracks, err := s.deps.Registry.Search(srcCtx, resSrc, query, limit)
 			results <- sourceResult{source: src, tracks: tracks, err: err}
 		}(src)
 	}
-	wg.Wait()
-	close(results)
 
 	bySource := make(map[string][]model.Track, len(sources))
 	status := make(map[string]string, len(sources))
 	var failures []string
-	for r := range results {
+	// Early return: once at least half the sources answered ok
+	// and a 2.5s grace since the first ok elapsed, answer with
+	// what we have; stragglers are marked "timeout" honestly.
+	pending := len(sources)
+	okCount := 0
+	var grace <-chan time.Time
+	collect := func(r sourceResult) {
+		pending--
 		switch {
 		case r.err != nil:
 			status[r.source] = "failed"
@@ -209,6 +213,31 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 		default:
 			status[r.source] = "ok"
 			bySource[r.source] = r.tracks
+			okCount++
+			if grace == nil {
+				grace = time.After(2500 * time.Millisecond)
+			}
+		}
+	}
+	for pending > 0 {
+		if okCount > 0 && okCount*2 >= len(sources) && grace == nil {
+			break
+		}
+		select {
+		case r := <-results:
+			collect(r)
+		case <-grace:
+			grace = nil
+			if okCount*2 >= len(sources) {
+				pending = 0
+			}
+		case <-fanCtx.Done():
+			pending = 0
+		}
+	}
+	for _, src := range sources {
+		if _, done := status[src]; !done {
+			status[src] = "timeout"
 		}
 	}
 	if len(failures) == len(sources) {
@@ -218,6 +247,7 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 	for _, src := range sources {
 		merged = append(merged, bySource[src]...)
 	}
+	merged = dedupeRankTracks(query, merged)
 	if len(merged) > limit*3 {
 		merged = merged[:limit*3]
 	}
@@ -226,4 +256,58 @@ func (s *Service) handleQuery(ctx context.Context, req uds.Request) (any, error)
 	}
 	merged = s.enrichWithLibrary(merged)
 	return map[string]any{"results": merged, "source_status": status}, nil
+}
+
+// dedupeRankTracks merges cross-source results: same recording
+// (normalized title+artist, duration within 3s when both known)
+// appears once — the copy with a stream URL / better score
+// wins — then ranks by ScoreTrack, stable for ties (S2).
+func dedupeRankTracks(query string, in []model.Track) []model.Track {
+	type entry struct {
+		t     model.Track
+		score float64
+		idx   int
+	}
+	seen := map[string]*entry{}
+	var order []*entry
+	for i, t := range in {
+		key := strings.Join(strings.Fields(strings.ToLower(t.Title)), " ") +
+			"|" + strings.Join(strings.Fields(strings.ToLower(t.Artist)), " ")
+		score := resolver.ScoreTrack(query, t)
+		if t.StreamURL != "" {
+			score += 0.05
+		}
+		if e, ok := seen[key]; ok {
+			sameDur := e.t.DurationSec == 0 || t.DurationSec == 0 ||
+				abs64(e.t.DurationSec-t.DurationSec) <= 3
+			if sameDur {
+				if score > e.score {
+					e.t, e.score = t, score
+				}
+				continue
+			}
+			key += "|" + t.ID
+		}
+		e := &entry{t, score, i}
+		seen[key] = e
+		order = append(order, e)
+	}
+	// Stable insertion sort by score desc (lists are small).
+	for i := 1; i < len(order); i++ {
+		for j := i; j > 0 && order[j].score > order[j-1].score; j-- {
+			order[j], order[j-1] = order[j-1], order[j]
+		}
+	}
+	out := make([]model.Track, len(order))
+	for i, e := range order {
+		out[i] = e.t
+	}
+	return out
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

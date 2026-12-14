@@ -299,7 +299,8 @@ bool TdLibClient::handleAuthState(const std::string& state,
     // Re-read env on every call: tests drive states by changing env
     // after construction, and a long-running process picks up creds
     // set between restarts the same way.
-    Params p = Params::fromEnvFor(kind_);
+    Params p = has_params_override_ ? params_override_
+                                    : Params::fromEnvFor(kind_);
     if (state == "authorizationStateWaitTdlibParameters") {
         if (!p.configured()) {
             error_out =
@@ -932,20 +933,102 @@ int64_t TdLibClient::sendPhotoId(int64_t chat_id, const std::string& photo,
 // --- dual session ---------------------------------------------------------
 
 TdLibDualSession::TdLibDualSession()
-    : bot_(SessionKind::Bot), assistant_(SessionKind::Assistant) {}
+    : bot_(SessionKind::Bot), assistant_(SessionKind::Assistant) {
+    // Extra pool assistants from TD_ASSISTANT_SESSION_DIRS.
+    std::string dirs = envStr("TD_ASSISTANT_SESSION_DIRS");
+    size_t pos = 0;
+    while (pos <= dirs.size() &&
+           static_cast<int>(extra_assistants_.size()) < 9) {
+        size_t comma = dirs.find(',', pos);
+        std::string dir = dirs.substr(
+            pos, comma == std::string::npos ? std::string::npos
+                                            : comma - pos);
+        // Trim.
+        size_t b = dir.find_first_not_of(" \t");
+        size_t e = dir.find_last_not_of(" \t");
+        dir = (b == std::string::npos) ? "" : dir.substr(b, e - b + 1);
+        if (!dir.empty()) {
+            auto client =
+                std::make_unique<TdLibClient>(SessionKind::Assistant);
+            TdLibClient::Params p =
+                TdLibClient::Params::fromEnvFor(SessionKind::Assistant);
+            p.session_dir = dir;
+            // Pre-authorized dirs only: never drive phone/QR
+            // login for a pool member with the primary's creds.
+            p.phone.clear();
+            p.code.clear();
+            p.password.clear();
+            p.email.clear();
+            p.email_code.clear();
+            p.qr = false;
+            client->setParamsOverride(p);
+            extra_assistants_.push_back(std::move(client));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+}
+
+TdLibClient* TdLibDualSession::assistantById(const std::string& id) {
+    if (id.empty() || id == "assistant") return &assistant_;
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (id == assistantIdAt(static_cast<int>(i) + 1))
+            return extra_assistants_[i].get();
+    }
+    return nullptr;
+}
+
+std::vector<TdLibClient*> TdLibDualSession::assistants() {
+    std::vector<TdLibClient*> out{&assistant_};
+    for (auto& c : extra_assistants_) out.push_back(c.get());
+    return out;
+}
+
+int TdLibDualSession::authorizeExtraAssistants(double timeout_sec) {
+    int ok = 0;
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (extra_assistants_[i]->authorize(timeout_sec)) {
+            ++ok;
+        } else {
+            std::cerr << "parlay-core: WARNING: pool assistant "
+                      << assistantIdAt(static_cast<int>(i) + 1)
+                      << " not authorized: "
+                      << extra_assistants_[i]->lastError()
+                      << " (pre-authorized session dir required)\n";
+        }
+    }
+    return ok;
+}
 
 bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
                                   double timeout_sec) {
-    // Split the budget so neither session can starve the other: each
-    // half returns immediately when it already has a queued update.
-    double half = timeout_sec / 2.0;
-    if (bot_.pollUpdate(out, half)) {
+    int idx = -1;
+    return pollUpdate(out, from, idx, timeout_sec);
+}
+
+bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
+                                  int& assistant_index,
+                                  double timeout_sec) {
+    // Split the budget so no session starves another: each
+    // returns immediately when it already has a queued update.
+    int n = assistantCount();
+    double slice = timeout_sec / (n + 1);
+    if (bot_.pollUpdate(out, slice)) {
         from = SessionKind::Bot;
+        assistant_index = -1;
         return true;
     }
-    if (assistant_.pollUpdate(out, half)) {
+    if (assistant_.pollUpdate(out, slice)) {
         from = SessionKind::Assistant;
+        assistant_index = 0;
         return true;
+    }
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (extra_assistants_[i]->pollUpdate(out, slice)) {
+            from = SessionKind::Assistant;
+            assistant_index = static_cast<int>(i) + 1;
+            return true;
+        }
     }
     return false;
 }
@@ -953,6 +1036,7 @@ bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
 void TdLibDualSession::close(double timeout_sec) {
     bot_.close(timeout_sec);
     assistant_.close(timeout_sec);
+    for (auto& c : extra_assistants_) c->close(timeout_sec);
 }
 
 }  // namespace parlay

@@ -120,19 +120,28 @@ ignored (forward compatibility).
 
 ```json
 { "type": "join_request", "request_id": 900001,
-  "chat_id": -1001234567890,
+  "chat_id": -1001234567890, "assistant_id": "assistant-2",
   "local_sdp": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=…\r\n…" }
 ```
 
 The backend initiates a voice join with its local SDP offer; the
 core answers with a **response** frame (§3.2) carrying the same
-`request_id` — `ok: true, data: {remote_sdp, group_call_id}` on
+`request_id` — `ok: true, data: {remote_sdp, group_call_id, assistant_id}` on
 success, `ok: false, error: {code: "internal", …}` when no handler
 is registered or the join fails. The backend's `request_id`
 sequence for join requests is independent of the core's (the stub
 uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
 in-flight responses. See §6.
+
+`assistant_id` (join_request and leave_request, optional) names
+the pool assistant session to use: `assistant` (primary, also
+the empty/default) through `assistant-10` for extras from
+`TD_ASSISTANT_SESSION_DIRS`. An unknown id fails honestly; the
+core ensures that assistant's chat membership (with invite
+refetch / join-request approve / CHANNELS_TOO_MUCH recovery)
+before `joinVideoChat`. Backend actions `vc.clearass`,
+`vc.leaveall`, `vc.assistants` back the sudo commands.
 
 ## §4. Action table — all 143 contract actions
 

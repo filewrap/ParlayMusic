@@ -2,10 +2,9 @@ package voice
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"path/filepath"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +38,17 @@ type JoinFunc func(ctx context.Context, chatID int64, localSDP string) (remoteSD
 // ntgcalls alone does NOT remove the assistant participant —
 // without this, /end silences audio but the assistant stays in VC.
 type LeaveFunc func(ctx context.Context, chatID int64, groupCallID int64) error
+
+// JoinAssistantFunc is JoinFunc routed to one named assistant
+// session in the core pool ("assistant", "assistant-2", ...).
+// When set it takes precedence over JoinFunc: rotation is then a
+// real session switch, not a label (TODO1-B, TgMusicBot
+// calls/playback.go tried-set + nextUntried).
+type JoinAssistantFunc func(ctx context.Context, chatID int64, assistantID, localSDP string) (remoteSDP string, groupCallID int64, err error)
+
+// LeaveAssistantFunc is LeaveFunc routed to the assistant that
+// joined the call.
+type LeaveAssistantFunc func(ctx context.Context, chatID int64, assistantID string, groupCallID int64) error
 
 // CallState is the lifecycle state of one chat's call.
 type CallState int
@@ -90,6 +101,8 @@ type Call struct {
 	// nil on a clean end of stream.
 	FeedEnded bool
 	FeedErr   error
+	// AssistantID is the pool assistant that joined this call.
+	AssistantID string
 
 	feed *dspFeed
 }
@@ -106,28 +119,22 @@ var ErrNoFeed = errors.New("voice: no live feed in this chat")
 // the DSP frame feed for playback. It never calls TDLib and
 // never touches the UDS socket.
 //
-// Assistant rotation (queue-port Tier 2, item 13) — the seam, not
-// the full plumbing: the Manager holds a registry of assistant
-// accounts and Join rotates through the healthy ones, evicting
-// the one a Rotate-class error names. Today the registry holds
-// exactly ONE assistant ("assistant") — the C++ core runs
-// joinVideoChat on its single shared assistant TDLib session
-// (dispatcher.cpp: "the shared assistant session"), and the
-// JoinFunc carries no assistant id, so every attempt reaches
-// that same session. A second assistant becomes real only with
-// core-side work: one TDLib client (session dir) per assistant
-// plus an assistant id on the UDS JoinRequest so the core can
-// route the join to the right session. Until that lands,
-// registering a second assistant here changes nothing at the
-// core, and a Rotate-class error with one assistant ends the
-// join with "no healthy assistant available" — honest, and the
-// eviction lasts for the process lifetime (a restart gives a
-// clean slate). Do not present the registry as multi-assistant
-// support until the core routing exists.
+// Assistant pool (TODO1-B): up to MaxAssistants named sessions
+// ("assistant" primary + "assistant-2".."assistant-10" from
+// TD_ASSISTANT_SESSION_DIRS in the core). Per-chat assignment is
+// sticky, Join walks a tried-set on Rotate errors, evictions
+// expire (EvictTTL / flood-derived), and JoinAssistantFunc
+// carries the assistant id over UDS so the core runs
+// joinVideoChat on that session. Without JoinAssistantFunc the
+// legacy JoinFunc path still works with the single assistant.
 type Manager struct {
-	client *Client
-	join   JoinFunc
-	leave  LeaveFunc
+	client         *Client
+	join           JoinFunc
+	joinAssistant  JoinAssistantFunc
+	createCall     func(chatID int64) (string, error) // test seam
+	leave          LeaveFunc
+	leaveAssistant LeaveAssistantFunc
+	now            func() time.Time
 
 	// dspEngine is the parlay-dsp engine the feeds decode with,
 	// installed by SetDSP (main.go, from dsp.New()). A nil engine
@@ -143,6 +150,7 @@ type Manager struct {
 	// on a join in progress.
 	assistantMu sync.Mutex
 	assistants  []Assistant
+	assignments map[int64]string
 
 	// joining tracks chats with a Join call in flight, guarded
 	// by joiningMu. Join is retried in a loop now (up to
@@ -156,7 +164,7 @@ type Manager struct {
 	// so a join that just succeeded answers with its group
 	// call id instead of "in progress".
 	joiningMu sync.Mutex
-	joining   map[int64]bool
+	joining   map[int64]*joinCall
 
 	// preJoinHook, when set, runs before CreateCall on every
 	// Join (after the already-connected / already-in-progress
@@ -192,9 +200,12 @@ type Manager struct {
 // error named this account and it is out of rotation until the
 // backend restarts. EvictReason is the error that evicted it.
 type Assistant struct {
-	ID          string
-	Evicted     bool
-	EvictReason string
+	ID           string
+	Evicted      bool
+	EvictReason  string
+	EvictedUntil time.Time
+	LastUsed     time.Time
+	Joins        int64
 }
 
 // singleAssistantID is the id of the one assistant Parlay has
@@ -208,14 +219,19 @@ const singleAssistantID = "assistant"
 // an explicit error instead of pretending to join.
 func NewManager(client *Client, join JoinFunc) *Manager {
 	m := &Manager{
-		client:     client,
-		join:       join,
-		calls:      make(map[int64]*Call),
-		assistants: []Assistant{{ID: singleAssistantID}},
-		joining:    map[int64]bool{},
+		client:      client,
+		join:        join,
+		calls:       make(map[int64]*Call),
+		assistants:  []Assistant{{ID: singleAssistantID}},
+		assignments: map[int64]string{},
+		joining:     map[int64]*joinCall{},
+		now:         time.Now,
 	}
 	// ntgcalls callbacks arrive on library threads and must not
 	// block, so the Manager's own dispatch runs in a goroutine.
+	if client == nil {
+		return m
+	}
 	client.OnStreamEnd(func(chatID int64, streamType StreamType, device StreamDevice) {
 		go m.dispatchStreamEnd(chatID, streamType, device)
 	})
@@ -230,81 +246,11 @@ func NewManager(client *Client, join JoinFunc) *Manager {
 // ntgcalls and the assistant participant stays in the call.
 func (m *Manager) SetLeaveFunc(f LeaveFunc) { m.leave = f }
 
-// RegisterAssistant adds id to the rotation registry, if it is
-// not already there. It is the seam for N assistants — but
-// registering a second id changes nothing until the core routes
-// joins per assistant (see the Manager doc): the JoinFunc
-// carries no assistant id today, so every attempt still reaches
-// the single shared session.
-func (m *Manager) RegisterAssistant(id string) {
-	if strings.TrimSpace(id) == "" {
-		return
-	}
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for _, a := range m.assistants {
-		if a.ID == id {
-			return
-		}
-	}
-	m.assistants = append(m.assistants, Assistant{ID: id})
-}
+// SetJoinAssistantFunc wires pool-routed joins (main.go via UDS).
+func (m *Manager) SetJoinAssistantFunc(f JoinAssistantFunc) { m.joinAssistant = f }
 
-// CurrentAssistantID returns the first non-evicted assistant's
-// id, or "" when every assistant is evicted.
-func (m *Manager) CurrentAssistantID() string {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for _, a := range m.assistants {
-		if !a.Evicted {
-			return a.ID
-		}
-	}
-	return ""
-}
-
-// HealthyAssistants returns the ids of the non-evicted
-// assistants, in registry order.
-func (m *Manager) HealthyAssistants() []string {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	var out []string
-	for _, a := range m.assistants {
-		if !a.Evicted {
-			out = append(out, a.ID)
-		}
-	}
-	return out
-}
-
-// EvictAssistant marks id evicted with reason, out of rotation
-// until the backend restarts. It is a no-op for an unknown id.
-// It returns whether an entry was actually evicted.
-func (m *Manager) EvictAssistant(id, reason string) bool {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for i := range m.assistants {
-		if m.assistants[i].ID == id && !m.assistants[i].Evicted {
-			m.assistants[i].Evicted = true
-			m.assistants[i].EvictReason = reason
-			log.Printf("voice: assistant %q evicted: %s", id, reason)
-			return true
-		}
-	}
-	return false
-}
-
-// EvictCurrentAssistant evicts the first healthy assistant and
-// returns its id, or "" when none is healthy. The join path
-// calls this on a Rotate-class error (item 13).
-func (m *Manager) EvictCurrentAssistant(reason string) string {
-	id := m.CurrentAssistantID()
-	if id == "" {
-		return ""
-	}
-	m.EvictAssistant(id, reason)
-	return id
-}
+// SetLeaveAssistantFunc wires pool-routed leaves (main.go via UDS).
+func (m *Manager) SetLeaveAssistantFunc(f LeaveAssistantFunc) { m.leaveAssistant = f }
 
 // SetPreJoinHook installs fn, run before CreateCall on every
 // Join (see the preJoinHook field). A nil fn clears the hook.
@@ -452,50 +398,75 @@ func (m *Manager) Join(ctx context.Context, chatID int64) (int64, error) {
 	}
 	m.mu.Unlock()
 
-	// One Join per chat at a time (see the joining field): a
-	// second caller gets "already in progress" instead of
-	// starting a parallel handshake.
+	// Join coalescing (deep-audit V1): a second concurrent Join
+	// for the same chat waits for the first handshake and shares
+	// its result instead of erroring "already in progress" --
+	// vc.play under the chat lock and radio/livevoice outside it
+	// legitimately race here.
 	m.joiningMu.Lock()
-	if m.joining[chatID] {
+	if jc, ok := m.joining[chatID]; ok {
 		m.joiningMu.Unlock()
-		return 0, fmt.Errorf("voice: join chat %d: join already in progress", chatID)
+		select {
+		case <-jc.done:
+			return jc.groupCallID, jc.err
+		case <-ctx.Done():
+			return 0, fmt.Errorf("voice: join chat %d: %w", chatID, ctx.Err())
+		}
 	}
-	m.joining[chatID] = true
+	jc := &joinCall{done: make(chan struct{})}
+	m.joining[chatID] = jc
 	m.joiningMu.Unlock()
 	defer func() {
 		m.joiningMu.Lock()
 		delete(m.joining, chatID)
 		m.joiningMu.Unlock()
+		close(jc.done)
 	}()
+	finish := func(id int64, err error) (int64, error) {
+		jc.groupCallID, jc.err = id, err
+		return id, err
+	}
 
+	// Tried-set failover (TgMusicBot playback.go): Rotate errors
+	// evict that assistant (TTL) and try the next untried one,
+	// across the whole pool; Retryable errors retry the same
+	// assistant within MaxAttempts; Fatal/Unknown return at once.
+	tried := map[string]bool{}
+	retryable := 0
 	var lastErr error
-	for attempt := 1; attempt <= MaxAttempts; attempt++ {
-		groupCallID, err := m.joinOnce(ctx, chatID)
+	for {
+		assistantID := m.pickAssistant(chatID, tried)
+		if assistantID == "" {
+			if lastErr != nil {
+				return finish(0, fmt.Errorf("voice: join chat %d: no healthy assistant available: %w", chatID, lastErr))
+			}
+			return finish(0, fmt.Errorf("voice: join chat %d: no healthy assistant available", chatID))
+		}
+		groupCallID, err := m.joinOnce(ctx, chatID, assistantID)
 		if err == nil {
-			return groupCallID, nil
+			m.noteAssistantUsed(assistantID)
+			return finish(groupCallID, nil)
 		}
 		lastErr = err
-		if attempt == MaxAttempts {
-			break
-		}
 		switch Classify(err) {
 		case ClassFatal, ClassUnknown:
-			return 0, err
+			return finish(0, err)
 		case ClassRotate:
-			evicted := m.EvictCurrentAssistant(err.Error())
-			if m.CurrentAssistantID() == "" {
-				return 0, fmt.Errorf("voice: join chat %d: assistant %q evicted (%s); no healthy assistant available: %w", chatID, evicted, err.Error(), err)
-			}
-			log.Printf("voice: join chat %d: attempt %d failed (%v); rotating to assistant %q", chatID, attempt, err, m.CurrentAssistantID())
+			tried[assistantID] = true
+			m.EvictAssistant(assistantID, err.Error(), evictTTLFor(err))
+			log.Printf("voice: join chat %d: assistant %q rotate-evicted (%v); trying next untried", chatID, assistantID, err)
 		case ClassRetryable:
+			retryable++
+			if retryable >= MaxAttempts {
+				return finish(0, fmt.Errorf("voice: join chat %d: failed after %d attempts: %w", chatID, MaxAttempts, lastErr))
+			}
 			delay := RetryDelay(err)
-			log.Printf("voice: join chat %d: attempt %d failed (%v); retrying in %s", chatID, attempt, err, delay)
+			log.Printf("voice: join chat %d: attempt failed (%v); retrying same assistant %q in %s", chatID, err, assistantID, delay)
 			if !sleepCtx(ctx, delay) {
-				return 0, lastErr
+				return finish(0, lastErr)
 			}
 		}
 	}
-	return 0, fmt.Errorf("voice: join chat %d: failed after %d attempts: %w", chatID, MaxAttempts, lastErr)
 }
 
 // sleepCtx sleeps d, or returns false early when ctx is done. A
@@ -519,9 +490,9 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // FailedStage / FailedReason on any stage failure. Callers must
 // have run Join's prologue (already-connected / already-in-progress
 // checks) — joinOnce does not repeat them.
-func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
+func (m *Manager) joinOnce(ctx context.Context, chatID int64, assistantID string) (int64, error) {
 	m.mu.Lock()
-	call := &Call{ChatID: chatID, State: StateCreated}
+	call := &Call{ChatID: chatID, State: StateCreated, AssistantID: assistantID}
 	m.calls[chatID] = call
 	hook := m.preJoinHook
 	m.mu.Unlock()
@@ -552,7 +523,11 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return fail("create_call", fmt.Errorf("context done before create_call: %w", err))
 	}
-	localSDP, err := m.client.CreateCall(chatID)
+	createCall := m.createCall
+	if createCall == nil {
+		createCall = m.client.CreateCall
+	}
+	localSDP, err := createCall(chatID)
 	if err != nil {
 		return fail("create_call", err)
 	}
@@ -562,11 +537,17 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	call.State = StateJoining
 	m.mu.Unlock()
 
-	if m.join == nil {
+	if m.join == nil && m.joinAssistant == nil {
 		return fail("join", errors.New("no JoinFunc configured: the voice package never calls TDLib itself; Wave 2 must wire Join to the UDS JoinRequest"))
 	}
-	log.Printf("voice: invoking JoinFunc for chat %d", chatID)
-	remoteSDP, groupCallID, err := m.join(ctx, chatID, localSDP)
+	log.Printf("voice: invoking JoinFunc for chat %d via assistant %q", chatID, assistantID)
+	var remoteSDP string
+	var groupCallID int64
+	if m.joinAssistant != nil {
+		remoteSDP, groupCallID, err = m.joinAssistant(ctx, chatID, assistantID, localSDP)
+	} else {
+		remoteSDP, groupCallID, err = m.join(ctx, chatID, localSDP)
+	}
 	if err != nil {
 		log.Printf("voice: JoinFunc returned error for chat %d: %v", chatID, err)
 		return fail("join", err)
@@ -682,7 +663,7 @@ func audioCachePath(source string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(u.Host + u.Path))
+	sum := sha256.Sum256([]byte(audioCacheKeyMaterial(u)))
 	return filepath.Join(audioCacheDir(), hex.EncodeToString(sum[:16]))
 }
 
@@ -702,11 +683,13 @@ func persistAudioCache(source, spoolPath string) {
 		return
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// Unique tmp per persist: concurrent persists of one key
+	// used to race on the shared dst.tmp (C4).
+	out, err := os.CreateTemp(filepath.Dir(dst), ".persist-*.tmp")
 	if err != nil {
 		return
 	}
+	tmp := out.Name()
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
@@ -716,7 +699,12 @@ func persistAudioCache(source, spoolPath string) {
 		_ = os.Remove(tmp)
 		return
 	}
+	if !audioCacheValid(tmp) {
+		_ = os.Remove(tmp)
+		return
+	}
 	if err := os.Rename(tmp, dst); err == nil {
+		pruneAudioCache(false)
 		if st, serr := os.Stat(dst); serr == nil {
 			log.Printf("cache store: audio %s %d bytes", streamURLShort(source), st.Size())
 		}
@@ -863,12 +851,17 @@ func (h *hlsReader) Close() error {
 // WarmAudioCache downloads a stream URL into the persistent audio
 // cache in background (autoplay prefetch while current plays).
 func WarmAudioCache(source string) {
-	if cp := audioCachePath(source); cp != "" {
-		if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
-			return
-		}
+	cp := audioCachePath(source)
+	if cp != "" && audioCacheValid(cp) {
+		return
+	}
+	if cp != "" && !claimWarm(cp) {
+		return // duplicate warm already in flight
 	}
 	go func() {
+		if cp != "" {
+			defer releaseWarm(cp)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
@@ -910,7 +903,9 @@ func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.Rea
 		}
 		if cp := audioCachePath(source); cp != "" {
 			if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
-				if f, ferr := os.Open(cp); ferr == nil {
+				if !audioCacheValid(cp) {
+					_ = os.Remove(cp) // corrupt entry: refetch
+				} else if f, ferr := os.Open(cp); ferr == nil {
 					log.Printf("cache hit: audio %s %d bytes, no refetch", streamURLShort(source), st.Size())
 					return validateMediaStream(ctx, f, source, nil)
 				}
@@ -1600,6 +1595,7 @@ func (m *Manager) Stop(chatID int64) error {
 	feed := call.feed
 	call.feed = nil
 	groupCallID := call.GroupCallID
+	assistantID := call.AssistantID
 	delete(m.calls, chatID)
 	m.mu.Unlock()
 	m.runCallStopHook(chatID)
@@ -1613,7 +1609,7 @@ func (m *Manager) Stop(chatID int64) error {
 	// Leave the Telegram group call itself: ntgcalls Stop only
 	// kills the media leg, the assistant participant remains
 	// joined until TDLib leaveGroupCall runs in the core.
-	if m.leave != nil {
+	if m.leave != nil || m.leaveAssistant != nil {
 		// Leave ASYNC: the core may be blocked waiting for this
 		// vc.stop response, so a synchronous LeaveRequest back
 		// into the core deadlocked for the full deadline and
@@ -1621,7 +1617,7 @@ func (m *Manager) Stop(chatID int64) error {
 		// leg are already stopped above; only the participant
 		// leave trails. Guard: if a new call joined meanwhile,
 		// do not leave it.
-		leave := m.leave
+		leave, leaveAssistant := m.leave, m.leaveAssistant
 		go func() {
 			if _, ok := m.Get(chatID); ok {
 				log.Printf("voice: skip leave chat %d, new call already joined", chatID)
@@ -1629,7 +1625,13 @@ func (m *Manager) Stop(chatID int64) error {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			if err := leave(ctx, chatID, groupCallID); err != nil {
+			var lerr error
+			if leaveAssistant != nil {
+				lerr = leaveAssistant(ctx, chatID, assistantID, groupCallID)
+			} else {
+				lerr = leave(ctx, chatID, groupCallID)
+			}
+			if err := lerr; err != nil {
 				log.Printf("voice: leave group call chat %d (group_call_id %d): %v", chatID, groupCallID, err)
 			} else {
 				log.Printf("voice: left group call chat %d (group_call_id %d)", chatID, groupCallID)

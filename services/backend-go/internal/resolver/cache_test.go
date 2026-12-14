@@ -152,11 +152,13 @@ func TestCachePutGetExpiry(t *testing.T) {
 	if !c.Put(plain) {
 		t.Fatal("Put without signature but with TTL returned false")
 	}
-	clock.Advance(119 * time.Second)
+	// Expiry safety margin (TODO1-B): served until 30s before
+	// the fallback TTL, then treated as expired.
+	clock.Advance(89 * time.Second)
 	if _, hit := c.Get("youtube:plain1"); !hit {
-		t.Error("entry expired before its fallback TTL")
+		t.Error("entry expired before its fallback TTL minus margin")
 	}
-	clock.Advance(2 * time.Second)
+	clock.Advance(32 * time.Second)
 	if _, hit := c.Get("youtube:plain1"); hit {
 		t.Error("entry served past its fallback TTL")
 	}

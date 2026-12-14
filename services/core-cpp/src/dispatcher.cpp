@@ -494,6 +494,11 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onChannelplay(c); });
     add({"userbot"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onUserbot(c); });
+    // Assistant pool fleet commands (TODO1-B, TgMusicBot devs.go).
+    add({"clearass", "clearassistants"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onClearAss(c); });
+    add({"leaveall"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onLeaveAll(c); });
     add({"join"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onJoin(c); });
     // Live voice (unification step 3): Gemini Live in the VC.
@@ -2942,14 +2947,18 @@ Json Dispatcher::onJoinRequest(const Json& request) {
         const Json* gcid_j = request.find("group_call_id");
         int64_t chat_id = chat ? chat->asInt() : 0;
         int32_t gcid = gcid_j ? static_cast<int32_t>(gcid_j->asInt(0)) : 0;
+        const Json* aid = request.find("assistant_id");
+        TdLibClient* leave_client =
+            assistantClientFor(aid ? aid->asString() : "");
+        if (!leave_client) leave_client = &assistant_;
         std::string err;
         // Always resolve the CURRENT group call id from the chat:
         // the backend-cached id can be stale (2026-12-13:
         // leaveGroupCall on stale id returned GROUPCALL_JOIN_MISSING
         // while assistant was still joined in the live call).
-        int32_t fresh = chat_id != 0 ? groupCallId(chat_id, err) : 0;
+        int32_t fresh = chat_id != 0 ? groupCallId(*leave_client, chat_id, err) : 0;
         bool left = false;
-        if (assistant_.available()) {
+        if (leave_client->available()) {
             // Try fresh id first, then the passed id if different.
             int32_t ids[2] = {fresh, gcid};
             for (int i = 0; i < 2 && !left; ++i) {
@@ -2959,7 +2968,7 @@ Json Dispatcher::onJoinRequest(const Json& request) {
                     {"@type", Json("leaveGroupCall")},
                     {"group_call_id", Json(static_cast<int64_t>(id))},
                 });
-                Json resp = assistant_.call(req, 15.0);
+                Json resp = leave_client->call(req, 15.0);
                 const Json* type = resp.find("@type");
                 if (!resp.isNull() &&
                     !(type && type->asString() == "error")) {
@@ -3005,7 +3014,9 @@ Json Dispatcher::onJoinRequest(const Json& request) {
     }
     Json resp;
     std::string err;
-    if (doJoinVideoChat(chat->asInt(), sdp->asString(), resp, err)) {
+    const Json* aid = request.find("assistant_id");
+    if (doJoinVideoChat(chat->asInt(), sdp->asString(),
+                        aid ? aid->asString() : "", resp, err)) {
         return Json::objectOf(
             {{"ok", Json(true)}, {"data", resp}});
     }
@@ -3534,11 +3545,16 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
 // only runs getChat / createVideoChat / joinVideoChat and hands the
 // remote transport payload back.
 int32_t Dispatcher::groupCallId(int64_t chat_id, std::string& error) {
+    return groupCallId(assistant_, chat_id, error);
+}
+
+int32_t Dispatcher::groupCallId(TdLibClient& client, int64_t chat_id,
+                                std::string& error) {
     Json req = Json::objectOf({
         {"@type", Json("getChat")},
         {"chat_id", Json(chat_id)},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "getChat timed out for chat " + std::to_string(chat_id);
         return -1;
@@ -3561,6 +3577,12 @@ int32_t Dispatcher::groupCallId(int64_t chat_id, std::string& error) {
 
 int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
                                     std::string& error) {
+    return createVideoChat(assistant_, chat_id, title, error);
+}
+
+int32_t Dispatcher::createVideoChat(TdLibClient& client, int64_t chat_id,
+                                    const std::string& title,
+                                    std::string& error) {
     Json req = Json::objectOf({
         {"@type", Json("createVideoChat")},
         {"chat_id", Json(chat_id)},
@@ -3568,7 +3590,7 @@ int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
         {"start_date", Json(0)},
         {"is_rtmp_stream", Json(false)},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "createVideoChat timed out for chat " +
                 std::to_string(chat_id);
@@ -3586,6 +3608,14 @@ int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
 }
 
 std::string Dispatcher::joinVideoChat(int32_t group_call_id,
+                                      const std::string& local_sdp,
+                                      bool video, std::string& error) {
+    return joinVideoChat(assistant_, group_call_id, local_sdp, video,
+                         error);
+}
+
+std::string Dispatcher::joinVideoChat(TdLibClient& client,
+                                      int32_t group_call_id,
                                       const std::string& local_sdp,
                                       bool video, std::string& error) {
     int32_t audio_source_id = 0;
@@ -3614,7 +3644,7 @@ std::string Dispatcher::joinVideoChat(int32_t group_call_id,
         {"join_parameters", join_params},
         {"invite_hash", Json("")},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "joinVideoChat timed out for group call " +
                 std::to_string(group_call_id);
@@ -3638,31 +3668,83 @@ std::string Dispatcher::joinVideoChat(int32_t group_call_id,
     return text->asString();
 }
 
+TdLibClient* Dispatcher::assistantClientFor(
+    const std::string& assistant_id) {
+    if (assistant_id.empty() || assistant_id == "assistant")
+        return &assistant_;
+    if (pool_) return pool_->assistantById(assistant_id);
+    return nullptr;
+}
+
+int Dispatcher::assistantIndexFor(const std::string& assistant_id) const {
+    if (assistant_id.empty() || assistant_id == "assistant") return 0;
+    const std::string prefix = "assistant-";
+    if (assistant_id.rfind(prefix, 0) == 0) {
+        try {
+            int n = std::stoi(assistant_id.substr(prefix.size()));
+            if (n >= 2 && n <= 10) return n - 1;
+        } catch (...) {
+        }
+    }
+    return -1;
+}
+
 bool Dispatcher::doJoinVideoChat(int64_t chat_id,
                                  const std::string& local_sdp,
                                  Json& response_out, std::string& error) {
-    if (!assistant_.available()) {
-        error = "assistant session unavailable: " +
-                assistant_.lastError();
+    return doJoinVideoChat(chat_id, local_sdp, "", response_out, error);
+}
+
+bool Dispatcher::doJoinVideoChat(int64_t chat_id,
+                                 const std::string& local_sdp,
+                                 const std::string& assistant_id,
+                                 Json& response_out, std::string& error) {
+    TdLibClient* client = assistantClientFor(assistant_id);
+    if (!client) {
+        error = "unknown assistant_id " + assistant_id +
+                " (pool not configured for it)";
         return false;
     }
-    if (!assistant_.authorized()) {
-        error = "assistant session not authorized: " +
-                assistant_.lastError();
+    if (!client->available()) {
+        error = "assistant session unavailable: " + client->lastError();
         return false;
+    }
+    if (!client->authorized()) {
+        error = "assistant session not authorized: " +
+                client->lastError();
+        return false;
+    }
+    // Membership first (with join recovery): joining a VC in a
+    // chat this assistant is not in is the common failure, and
+    // the recovery (invite refetch / approve / leave-inactive /
+    // flood handling) belongs here, not in a backend retry loop.
+    int index = assistantIndexFor(assistant_id);
+    int64_t account = index >= 0 ? assistantAccountId(index) : 0;
+    if (account == 0 && index == 0) account = assistant_id_;
+    if (account != 0) {
+        std::string ensure_err;
+        if (!ensureAssistantClient(*client, account, chat_id,
+                                   ensure_err)) {
+            error = ensure_err;
+            return false;
+        }
     }
     // Resolve the chat's video chat; create one when none exists.
-    int32_t gcid = groupCallId(chat_id, error);
+    int32_t gcid = groupCallId(*client, chat_id, error);
     if (gcid < 0) return false;
     if (gcid == 0) {
-        gcid = createVideoChat(chat_id, "Parlay", error);
+        gcid = createVideoChat(*client, chat_id, "Parlay", error);
         if (gcid == 0) return false;
     }
-    std::string remote = joinVideoChat(gcid, local_sdp, false, error);
+    std::string remote =
+        joinVideoChat(*client, gcid, local_sdp, false, error);
     if (remote.empty()) return false;
     response_out = Json::objectOf(
         {{"remote_sdp", Json(remote)},
-         {"group_call_id", Json(static_cast<int64_t>(gcid))}});
+         {"group_call_id", Json(static_cast<int64_t>(gcid))},
+         {"assistant_id",
+          Json(assistant_id.empty() ? std::string("assistant")
+                                    : assistant_id)}});
     // Route assistant participant updates for this call to the
     // chat (live-voice speaker detection).
     group_call_chats_[gcid] = chat_id;
@@ -7721,49 +7803,208 @@ bool Dispatcher::ensureAssistant(const CommandContext& ctx, int64_t vc) {
     int64_t ub = assistant_id_ ? assistant_id_
                  : cfg_.assistant_ids.empty() ? 0 : *cfg_.assistant_ids.begin();
     if (!ub) return true;
-    std::string st = tg_.getChatMemberStatus(vc, ub);
-    if (st == "member" || st == "administrator" || st == "creator" || st == "restricted_member") return true;
-    if (st == "kicked" || st == "restricted") {
-        if (!tg_.unbanChatMember(vc, ub)) {
-            reply(ctx, "The assistant is banned/restricted here and I could not "
-                       "unban it. Make me admin with ban rights, then try again.");
-            return false;
+    std::string error;
+    return ensureAssistantClient(assistant_, ub, vc, error, &ctx);
+}
+
+namespace {
+// FLOOD_WAIT_<n> / FLOOD_PREMIUM_WAIT_<n> seconds, -1 = none.
+int floodWaitSec(const std::string& msg) {
+    for (const char* key : {"FLOOD_PREMIUM_WAIT_", "FLOOD_WAIT_"}) {
+        size_t at = msg.find(key);
+        if (at != std::string::npos) {
+            try {
+                return std::stoi(msg.substr(at + std::string(key).size()));
+            } catch (...) {
+                return -1;
+            }
         }
     }
-    if (!assistant_.available() || !assistant_.authorized()) {
-        reply(ctx, "The assistant session is not available: " + assistant_.lastError());
-        return false;
-    }
-    std::string err;
-    std::string invite = tg_.createChatInviteLink(vc, &err);
-    if (invite.empty()) {
-        reply(ctx, "The assistant is not in this group and I could not create an "
-                   "invite link. Make me admin with invite rights, then try again.");
-        return false;
-    }
-    reply(ctx, "Assistant is not in this group. Inviting it now...");
-    Json req = Json::objectOf({
-        {"@type", Json("joinChatByInviteLink")},
-        {"invite_link", Json(invite)},
+    return -1;
+}
+}  // namespace
+
+// Leave up to max_leave inactive group/channel chats for one
+// assistant (CHANNELS_TOO_MUCH recovery + /leaveall walk).
+// Skips chats with an active Parlay call and keep_chat. Paced
+// 1s between leaves (TgMusicBot leaveAll), flood waits slept
+// (capped 60s) and retried twice.
+int Dispatcher::leaveInactiveChats(TdLibClient& client,
+                                   int64_t keep_chat, int max_leave) {
+    Json list_req = Json::objectOf({
+        {"@type", Json("getChats")},
+        {"chat_list", Json::objectOf({{"@type", Json("chatListMain")}})},
+        {"limit", Json(1000)},
     });
-    Json resp = assistant_.call(req, 30.0);
-    if (!resp.isNull() && !TdLibClient::isError(resp)) {
+    Json resp = client.call(list_req, 30.0);
+    const Json* ids = resp.find("chat_ids");
+    if (!ids || !ids->isArray()) return 0;
+    int left = 0;
+    for (const Json& idj : ids->asArray()) {
+        if (left >= max_leave) break;
+        int64_t chat_id = idj.asInt();
+        // Groups/supergroups/channels only: private/basic ids
+        // are positive small / negative; supergroup+channel ids
+        // are -100...; basic groups are negative. Skip private.
+        if (chat_id > 0 || chat_id == keep_chat) continue;
+        if (callActive(chat_id)) continue;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            Json req = Json::objectOf({
+                {"@type", Json("leaveChat")},
+                {"chat_id", Json(chat_id)},
+            });
+            Json r = client.call(req, 15.0);
+            if (!r.isNull() && !TdLibClient::isError(r)) {
+                ++left;
+                break;
+            }
+            std::string msg = TdLibClient::errorMessage(r);
+            if (msg.find("USER_NOT_PARTICIPANT") != std::string::npos ||
+                msg.find("CHANNEL_PRIVATE") != std::string::npos ||
+                msg.find("CHAT_ID_INVALID") != std::string::npos) {
+                break;  // already out
+            }
+            int wait = floodWaitSec(msg);
+            if (wait > 0 && attempt < 2) {
+                std::this_thread::sleep_for(
+                    std::chrono::seconds(wait > 60 ? 60 : wait));
+                continue;
+            }
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        return true;
     }
-    std::string msg = TdLibClient::errorMessage(resp);
-    if (msg.find("USER_ALREADY_PARTICIPANT") != std::string::npos) return true;
-    if (msg.find("INVITE_REQUEST_SENT") != std::string::npos) {
-        if (tg_.approveChatJoinRequest(vc, ub)) {
+    return left;
+}
+
+bool Dispatcher::ensureAssistantClient(TdLibClient& client,
+                                       int64_t account_id, int64_t vc,
+                                       std::string& error,
+                                       const CommandContext* ctx) {
+    auto fail = [&](const std::string& msg) {
+        error = msg;
+        if (ctx) reply(*ctx, msg);
+        return false;
+    };
+    if (!account_id) return true;
+    std::string st = tg_.getChatMemberStatus(vc, account_id);
+    if (st == "member" || st == "administrator" || st == "creator" ||
+        st == "restricted_member")
+        return true;
+    if (st == "kicked" || st == "restricted") {
+        if (!tg_.unbanChatMember(vc, account_id)) {
+            return fail(
+                "The assistant is banned/restricted here and I could "
+                "not unban it. Make me admin with ban rights, then "
+                "try again. (USER_BANNED_IN_CHANNEL)");
+        }
+    }
+    if (!client.available() || !client.authorized()) {
+        return fail("The assistant session is not available: " +
+                    client.lastError());
+    }
+    // Join with recovery (Yukki chat_state.go): invite-hash
+    // expired -> refetch once; CHANNELS_TOO_MUCH -> leave 5
+    // inactive + retry once; flood <=10s sleep + retry same,
+    // >10s surface so the backend rotates assistants.
+    bool refetched = false, left_inactive = false, flood_retried = false;
+    for (;;) {
+        std::string err;
+        std::string invite = tg_.createChatInviteLink(vc, &err);
+        if (invite.empty()) {
+            return fail(
+                "The assistant is not in this group and I could not "
+                "create an invite link. Make me admin with invite "
+                "rights, then try again.");
+        }
+        if (ctx && !refetched && !left_inactive && !flood_retried)
+            reply(*ctx, "Assistant is not in this group. Inviting it now...");
+        Json req = Json::objectOf({
+            {"@type", Json("joinChatByInviteLink")},
+            {"invite_link", Json(invite)},
+        });
+        Json resp = client.call(req, 30.0);
+        if (!resp.isNull() && !TdLibClient::isError(resp)) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             return true;
         }
-        reply(ctx, "Assistant sent a join request but I could not approve it. "
-                   "Make me admin with approve rights, then try again.");
-        return false;
+        std::string msg = TdLibClient::errorMessage(resp);
+        if (msg.find("USER_ALREADY_PARTICIPANT") != std::string::npos)
+            return true;
+        if (msg.find("INVITE_REQUEST_SENT") != std::string::npos) {
+            if (tg_.approveChatJoinRequest(vc, account_id)) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                return true;
+            }
+            return fail(
+                "Assistant sent a join request but I could not "
+                "approve it. Make me admin with approve rights, "
+                "then try again. (INVITE_REQUEST_SENT)");
+        }
+        if ((msg.find("INVITE_HASH_EXPIRED") != std::string::npos ||
+             msg.find("INVITE_HASH_INVALID") != std::string::npos) &&
+            !refetched) {
+            refetched = true;
+            continue;
+        }
+        if ((msg.find("CHANNELS_TOO_MUCH") != std::string::npos ||
+             msg.find("USER_CHANNELS_TOO_MUCH") != std::string::npos) &&
+            !left_inactive) {
+            left_inactive = true;
+            leaveInactiveChats(client, vc, 5);
+            continue;
+        }
+        int wait = floodWaitSec(msg);
+        if (wait > 0 && wait <= 10 && !flood_retried) {
+            flood_retried = true;
+            std::this_thread::sleep_for(std::chrono::seconds(wait));
+            continue;
+        }
+        return fail("Assistant could not join this group: " + msg);
     }
-    reply(ctx, "Assistant could not join this group: " + msg);
-    return false;
+}
+
+// /clearass (TgMusicBot clearAssistants, sudo): drop every
+// per-chat assistant assignment + eviction in the backend.
+void Dispatcher::onClearAss(const CommandContext& ctx) {
+    IpcResult r = vcCall(ctx, "vc.clearass", Json::objectOf({}));
+    if (!r.ok) {
+        reply(ctx, "Could not clear assistant assignments: " +
+                       r.describe());
+        return;
+    }
+    int64_t cleared = r.data.find("cleared_assignments")
+                          ? r.data.find("cleared_assignments")->asInt()
+                          : 0;
+    reply(ctx, "Cleared " + std::to_string(cleared) +
+                   " assistant assignment(s). Chats will pick a "
+                   "healthy assistant on next join.");
+}
+
+// /leaveall (TgMusicBot leaveAll, sudo): stop live calls in the
+// backend, then every pool assistant leaves every group/channel
+// it is in (active-call chats skipped by the walk itself after
+// the backend stop; pacing/flood handling in leaveInactiveChats).
+void Dispatcher::onLeaveAll(const CommandContext& ctx) {
+    reply(ctx, "Assistants leaving all chats...");
+    IpcResult r = vcCall(ctx, "vc.leaveall", Json::objectOf({}));
+    int64_t stopped = 0;
+    if (r.ok && r.data.find("calls_stopped"))
+        stopped = r.data.find("calls_stopped")->asInt();
+    std::vector<TdLibClient*> clients;
+    if (pool_) {
+        clients = pool_->assistants();
+    } else {
+        clients.push_back(&assistant_);
+    }
+    int left = 0;
+    for (TdLibClient* client : clients) {
+        if (client->available() && client->authorized())
+            left += leaveInactiveChats(*client, 0, 100000);
+    }
+    reply(ctx, "Assistants left " + std::to_string(left) +
+                   " chat(s); " + std::to_string(stopped) +
+                   " live call(s) stopped.");
 }
 
 void Dispatcher::onUserbot(const CommandContext& ctx) {
@@ -9734,6 +9975,7 @@ bool statusInChat(const std::string& status) {
 
 void Dispatcher::setAssistantId(int64_t id) {
     assistant_id_ = id;
+    assistant_account_ids_[0] = id;
     if (id == 0) return;
     // Connected transport never survives a restart (Parlay
     // ActivityTracker.start clears transport for the account).
@@ -9951,7 +10193,7 @@ void Dispatcher::handleInlineCompass(const TgInlineQuery& iq) {
             "compass-none", "No Compass suggestions",
             "Turn Compass on with /compass on in the bot DM",
             "No Compass suggestions are available.", "")});
-        tg_.answerInlineQuery(iq.id, results, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, results, 0, true, "", "", &err);
         return;
     }
     Json::Array out;
@@ -9985,7 +10227,7 @@ void Dispatcher::handleInlineCompass(const TgInlineQuery& iq) {
                                         Json(Json::Array{Json(row)})}}));
         out.push_back(result);
     }
-    tg_.answerInlineQuery(iq.id, Json(out), 0, "", "", &err);
+    tg_.answerInlineQueryEx(iq.id, Json(out), 0, true, "", "", &err);
 }
 
 bool Dispatcher::handleMembershipUpdate(const TgChatMemberUpdate& upd,
@@ -10494,7 +10736,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
     if (isBlUser(iq.from.id) ||
         (maintenanceOn() && !isSudo(iq.from.id))) {
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(Json::Array{}), 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{}), 0, true, "", "", &err);
         return;
     }
     if (lowerStr(trim(iq.query)) == "compass") {
@@ -10503,8 +10745,8 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
     }
     auto answer_empty = [&](int cache_time) {
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(Json::Array{}), cache_time, "",
-                              "", &err);
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{}), cache_time,
+                                true, "", "", &err);
     };
     if (lowerStr(trim(iq.query)) == "room") {
         // Confirm-to-create: only the initiating user can confirm;
@@ -10529,8 +10771,8 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
                 Json::objectOf({{"inline_keyboard",
                                  Json(Json::Array{row})}}));
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(Json::Array{art}), 0, "", "",
-                              &err);
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{art}), 0, true,
+                                "", "", &err);
         return;
     }
     std::string arg;
@@ -10590,7 +10832,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
                 "noresults", ui_texts::kInlineNoResults, "",
                 ui_texts::kInlineNoResults, "")});
             std::string err;
-            tg_.answerInlineQuery(iq.id, art, 3600, "", "", &err);
+            tg_.answerInlineQuery(iq.id, art, 60, "", "", &err);
             return;
         }
         // np/s/l/lib/del with nothing: empty results (§13).
@@ -10640,7 +10882,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             "l", ui_texts::inlineLyricsTitle(title), desc,
             artist + " — " + title + "\n\n" + cut, "")});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, art, 0, true, "", "", &err);
         return;
     }
     if (mode == "s") {
@@ -10671,7 +10913,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
         Json art = Json(
             Json::Array{inlineArticleResult("s", title, artist, msg, thumb)});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, art, 0, true, "", "", &err);
         return;
     }
     if (mode == "np") {
@@ -10688,7 +10930,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
                         : inlineCachedAudioResult(track, id, fid,
                                                   InlineKeyboard{})});
         std::string err;
-        tg_.answerInlineQuery(iq.id, res, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, res, 0, true, "", "", &err);
         return;
     }
     if (mode == "lib" || mode == "audio" || mode == "del") {
@@ -10759,7 +11001,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             }
         }
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(out), 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, Json(out), 0, true, "", "", &err);
         return;
     }
     // Search results: one result per track, audio when a
@@ -10777,12 +11019,12 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             "noresults", ui_texts::kInlineNoResults, "",
             ui_texts::kInlineNoResults, "")});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 3600, "", "", &err);
+        tg_.answerInlineQuery(iq.id, art, 60, "", "", &err);
         return;
     }
     storeInlineResults(iq.from.id, *results);
     std::string err;
-    tg_.answerInlineQuery(iq.id, Json(out), 3600, "", "", &err);
+    tg_.answerInlineQuery(iq.id, Json(out), 60, "", "", &err);
 }
 
 // One player verb for a chat, shared by the /menu panel and the card
@@ -13699,6 +13941,16 @@ bool TdLibTelegramSender::answerInlineQuery(
     const std::string& inline_query_id, const Json& results,
     int cache_time_sec, const std::string& switch_pm_text,
     const std::string& switch_pm_parameter, std::string* error_out) {
+    return answerInlineQueryEx(inline_query_id, results, cache_time_sec,
+                               false, switch_pm_text,
+                               switch_pm_parameter, error_out);
+}
+
+bool TdLibTelegramSender::answerInlineQueryEx(
+    const std::string& inline_query_id, const Json& results,
+    int cache_time_sec, bool is_personal,
+    const std::string& switch_pm_text,
+    const std::string& switch_pm_parameter, std::string* error_out) {
     int64_t qid = 0;
     try {
         qid = std::stoll(inline_query_id);
@@ -13726,7 +13978,7 @@ bool TdLibTelegramSender::answerInlineQuery(
     Json req = Json::objectOf({
         {"@type", Json("answerInlineQuery")},
         {"inline_query_id", Json(qid)},
-        {"is_personal", Json(false)},
+        {"is_personal", Json(is_personal)},
         {"button", button},
         {"results", Json(out)},
         {"cache_time", Json(static_cast<int64_t>(cache_time_sec))},

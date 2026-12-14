@@ -630,6 +630,12 @@ func (s *Server) Emit(event string, chatID int64, data any) {
 // on the core side answers ok:false, which is an error here — never
 // a silent join. The ctx deadline bounds the wait.
 func (s *Server) RequestJoin(ctx context.Context, chatID int64, localSDP string) (remoteSDP string, groupCallID int64, err error) {
+	return s.RequestJoinAssistant(ctx, chatID, "", localSDP)
+}
+
+// RequestJoinAssistant is RequestJoin routed to one pool
+// assistant session in the core (assistant_id "" = primary).
+func (s *Server) RequestJoinAssistant(ctx context.Context, chatID int64, assistantID, localSDP string) (remoteSDP string, groupCallID int64, err error) {
 	s.mu.Lock()
 	c := s.conn
 	s.mu.Unlock()
@@ -639,7 +645,7 @@ func (s *Server) RequestJoin(ctx context.Context, chatID int64, localSDP string)
 	id := s.nextJoinID.Add(1) - 1
 	frame, err := json.Marshal(map[string]any{
 		"type": "join_request", "request_id": id, "chat_id": chatID,
-		"local_sdp": localSDP,
+		"local_sdp": localSDP, "assistant_id": assistantID,
 	})
 	if err != nil {
 		return "", 0, err
@@ -689,6 +695,12 @@ func (s *Server) RequestJoin(ctx context.Context, chatID int64, localSDP string)
 // assistant participant actually leaves the voice chat. Reuses
 // the join pending-response map (same request_id space).
 func (s *Server) RequestLeave(ctx context.Context, chatID int64, groupCallID int64) error {
+	return s.RequestLeaveAssistant(ctx, chatID, "", groupCallID)
+}
+
+// RequestLeaveAssistant is RequestLeave routed to the assistant
+// that joined the call.
+func (s *Server) RequestLeaveAssistant(ctx context.Context, chatID int64, assistantID string, groupCallID int64) error {
 	s.mu.Lock()
 	c := s.conn
 	s.mu.Unlock()
@@ -698,7 +710,7 @@ func (s *Server) RequestLeave(ctx context.Context, chatID int64, groupCallID int
 	id := s.nextJoinID.Add(1) - 1
 	frame, err := json.Marshal(map[string]any{
 		"type": "leave_request", "request_id": id, "chat_id": chatID,
-		"group_call_id": groupCallID,
+		"group_call_id": groupCallID, "assistant_id": assistantID,
 	})
 	if err != nil {
 		return err

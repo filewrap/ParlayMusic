@@ -824,6 +824,7 @@ int main() {
     parlay::RateLimiter limiter(cfg.rate_limit);
     parlay::Dispatcher dispatcher(cfg, tg, ipc, store,
                                   sessions.assistant(), limiter, "");
+    dispatcher.setAssistantPool(&sessions);
     provider.dispatcher = &dispatcher;
     // Backend-driven duplex hooks: events enqueue Telegram work for
     // the main thread; join requests block on the main thread's
@@ -966,12 +967,34 @@ int main() {
                          "membership/activity intake off\n";
         }
     }
+    // Assistant pool extras (TODO1-B): pre-authorized dirs from
+    // TD_ASSISTANT_SESSION_DIRS, best-effort each.
+    if (sessions.assistantCount() > 1) {
+        int ok = sessions.authorizeExtraAssistants(60.0);
+        std::cout << "parlay-core: assistant pool " << (1 + ok) << "/"
+                  << sessions.assistantCount() << " authorized\n";
+        auto clients = sessions.assistants();
+        for (size_t i = 1; i < clients.size(); ++i) {
+            int64_t aid = 0;
+            std::string uname;
+            if (clients[i]->authorized() &&
+                clients[i]->getMe(aid, uname) && aid != 0) {
+                dispatcher.setAssistantAccountId(static_cast<int>(i),
+                                                 aid);
+                std::cout << "parlay-core: pool assistant "
+                          << parlay::TdLibDualSession::assistantIdAt(
+                                 static_cast<int>(i))
+                          << " account " << aid << "\n";
+            }
+        }
+    }
 
     LookupCache cache;
     while (!g_stop) {
         parlay::Json upd;
         parlay::SessionKind from = parlay::SessionKind::Assistant;
-        if (sessions.pollUpdate(upd, from, 1.0)) {
+        int assistant_index = 0;
+        if (sessions.pollUpdate(upd, from, assistant_index, 1.0)) {
             if (from == parlay::SessionKind::Bot)
                 dispatchTdUpdate(upd, sessions.bot(), bot_id, dispatcher,
                                  cache);
@@ -980,8 +1003,18 @@ int main() {
                 // activity (step 5) and group-call participant
                 // changes for live-voice speaker detection (step 3,
                 // dropped inside for every other update type).
-                dispatchAssistantUpdate(upd, sessions.assistant(),
-                                        dispatcher.assistantId(),
+                auto clients = sessions.assistants();
+                parlay::TdLibClient& src =
+                    (assistant_index >= 0 &&
+                     assistant_index <
+                         static_cast<int>(clients.size()))
+                        ? *clients[assistant_index]
+                        : sessions.assistant();
+                int64_t src_account =
+                    dispatcher.assistantAccountId(assistant_index);
+                if (src_account == 0)
+                    src_account = dispatcher.assistantId();
+                dispatchAssistantUpdate(upd, src, src_account,
                                         dispatcher, cache);
                 dispatcher.onAssistantUpdate(upd);
             }

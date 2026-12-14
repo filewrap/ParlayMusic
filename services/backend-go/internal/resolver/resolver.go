@@ -32,8 +32,8 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 	"time"
 
 	"parlay/backend-go/internal/model"
@@ -159,11 +159,15 @@ type Registry struct {
 	// values into (Q10); the map above is the dispatch table.
 	healthMu sync.Mutex
 	health   map[Source]*sourceHealth
-	youtube  *YouTubeResolver
-	deezer    *DeezerResolver
-	navidrome *NavidromeResolver
-	soulseek  *SoulseekResolver
-	netease   *NetEaseResolver
+	// inflight coalesces concurrent identical resolves
+	// (singleflight, TODO1-B C2): one ladder run, many waiters.
+	inflightMu sync.Mutex
+	inflight   map[string]*resolveCall
+	youtube    *YouTubeResolver
+	deezer     *DeezerResolver
+	navidrome  *NavidromeResolver
+	soulseek   *SoulseekResolver
+	netease    *NetEaseResolver
 }
 
 // NewRegistry builds the full resolver set. The yt-dlp daemon client
@@ -173,6 +177,7 @@ func NewRegistry() *Registry {
 	r := &Registry{
 		resolvers:   map[Source]Resolver{},
 		downloaders: map[Source]Downloader{},
+		inflight:    map[string]*resolveCall{},
 	}
 	r.ytdlp = NewYtDlpClient()
 	yt := NewYouTubeResolver(r.ytdlp)
@@ -200,15 +205,15 @@ func NewRegistry() *Registry {
 		r.resolvers[res.Source()] = res
 	}
 	for src, dl := range map[Source]Downloader{
-		SourceYouTube:   yt,
-		SourceJioSaavn:  js,
-		SourceDeezer:    dz,
-		SourceNetEase:   ne,
-		SourceSpotify:   sp,
-		SourceTikTok:    tt,
-		SourceNavidrome: nv,
-		SourceSoulseek:  sl,
-		SourcePublic:    pub,
+		SourceYouTube:    yt,
+		SourceJioSaavn:   js,
+		SourceDeezer:     dz,
+		SourceNetEase:    ne,
+		SourceSpotify:    sp,
+		SourceTikTok:     tt,
+		SourceNavidrome:  nv,
+		SourceSoulseek:   sl,
+		SourcePublic:     pub,
 		SourceSoundCloud: sc,
 		SourceApple:      ap,
 		SourceTidal:      td,
@@ -230,7 +235,6 @@ func (r *Registry) YtDlp() *YtDlpClient { return r.ytdlp }
 func (r *Registry) POStatus(ctx context.Context) pot.Status {
 	return r.youtube.POStatus(ctx)
 }
-
 
 // --- Source health memory ---
 // Free-text ladder used to repeat the full failure chain every
@@ -356,7 +360,59 @@ func (r *Registry) SetCache(c *Cache) { r.cache = c }
 // cacheable entries — resolved stream URLs with a known expiry).
 // Free-text queries skip the lookup (no stable key) but still
 // store their result under the resolved track's key.
+type resolveCall struct {
+	done  chan struct{}
+	track Track
+	err   error
+}
+
+// Resolve coalesces concurrent identical queries (singleflight)
+// and serves fresh negative-cache failures without re-running
+// the ladder; the work itself is resolveOnce.
 func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
+	key := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	r.inflightMu.Lock()
+	if r.inflight == nil {
+		r.inflight = map[string]*resolveCall{}
+	}
+	if call, ok := r.inflight[key]; ok {
+		r.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.track, call.err
+		case <-ctx.Done():
+			return Track{}, ctx.Err()
+		}
+	}
+	call := &resolveCall{done: make(chan struct{})}
+	r.inflight[key] = call
+	r.inflightMu.Unlock()
+	defer func() {
+		r.inflightMu.Lock()
+		delete(r.inflight, key)
+		r.inflightMu.Unlock()
+		close(call.done)
+	}()
+	if r.cache != nil {
+		if msg, hit := r.cache.GetNegative(query); hit {
+			call.err = engineUnavailable(ClassifyQuery(query), "cached resolve failure: %s", msg)
+			return Track{}, call.err
+		}
+	}
+	call.track, call.err = r.resolveOnce(ctx, query)
+	if r.cache != nil {
+		if call.err != nil {
+			if ttl := negativeTTLFor(call.err); ttl > 0 {
+				r.cache.PutNegative(query, call.err, ttl)
+			}
+		} else {
+			r.cache.ClearNegative(query)
+		}
+	}
+	return call.track, call.err
+}
+
+func (r *Registry) resolveOnce(ctx context.Context, query string) (Track, error) {
 	start := time.Now()
 	if r.cache != nil {
 		if track, hit := r.cache.GetQuery(query); hit {
@@ -398,7 +454,6 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	LogResolve(src, start, err)
 	return track, err
 }
-
 
 // ladderResolve resolves free text across sources IN PARALLEL
 // (2026-12-12 speed order): every ladder source starts at once
@@ -468,6 +523,7 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 		rank[s] = i
 	}
 	var best *result
+	bestScore := -1.0
 	var previewBest *result
 	var lastErr error
 	pending := len(order)
@@ -493,12 +549,18 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 				previewBest = &cp
 				continue
 			}
-			if best == nil || rank[res.src] < rank[best.src] {
+			// Cross-source scoring (S1): match quality first,
+			// source preference as a small tiebreak, so an
+			// exact recording elsewhere beats a wrong
+			// live/remix from the preferred source.
+			score := ScoreTrack(query, res.track) - float64(rank[res.src])*0.03
+			if best == nil || score > bestScore {
 				cp := res
 				best = &cp
+				bestScore = score
 			}
-			if rank[best.src] == 0 {
-				pending = 0 // top preference won
+			if bestScore >= 0.92 && rank[best.src] == 0 {
+				pending = 0 // exact match from top preference
 				break
 			}
 			// Grace: give preferred sources 1.5s more, then win.
@@ -535,7 +597,7 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 // next play re-resolves through the ladder).
 func (r *Registry) Invalidate(track Track) {
 	if r.cache != nil {
-		_ = r.cache.Delete(CacheKeyForTrack(track))
+		r.cache.DeleteTrack(track)
 	}
 }
 
@@ -651,7 +713,7 @@ func ClassifyQuery(query string) Source {
 	if ExtractYouTubeID(q) != "" {
 		return SourceYouTube
 	}
-	if ExtractSpotifyID(q) != "" {
+	if ExtractSpotifyID(q) != "" || IsSpotifyLink(q) {
 		return SourceSpotify
 	}
 	if ExtractDeezerURL(q) != "" {
@@ -935,23 +997,35 @@ func verifyStreamURL(ctx context.Context, url string) bool {
 // ResolveYouTubeYuki: our YouTube search finds the video id,
 // Yuki streams it (Transport=youtube). Key from YUKI_KEY env.
 func (r *Registry) ResolveYouTubeYuki(ctx context.Context, query string) (Track, error) {
-    key := os.Getenv("YUKI_KEY")
-    if key == "" { return Track{}, fmt.Errorf("yuki: YUKI_KEY not set") }
-    vid := ExtractYouTubeID(query)
-    var track Track
-    if vid == "" {
-        tracks, err := r.Search(ctx, SourceYouTube, query, 1)
-        if err != nil || len(tracks) == 0 { return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err) }
-        track = tracks[0]
-        vid = ExtractYouTubeID(track.URL)
-        if vid == "" { vid = ExtractYouTubeID(track.ID) }
-        if vid == "" && len(track.ID) == 11 { vid = track.ID }
-    } else {
-        track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
-    }
-    if vid == "" { return Track{}, fmt.Errorf("yuki: no video id for %q", query) }
-    track.Source = string(SourceYouTube)
-    track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
-    if track.ID == "" { track.ID = vid }
-    return track, nil
+	key := os.Getenv("YUKI_KEY")
+	if key == "" {
+		return Track{}, fmt.Errorf("yuki: YUKI_KEY not set")
+	}
+	vid := ExtractYouTubeID(query)
+	var track Track
+	if vid == "" {
+		tracks, err := r.Search(ctx, SourceYouTube, query, 1)
+		if err != nil || len(tracks) == 0 {
+			return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err)
+		}
+		track = tracks[0]
+		vid = ExtractYouTubeID(track.URL)
+		if vid == "" {
+			vid = ExtractYouTubeID(track.ID)
+		}
+		if vid == "" && len(track.ID) == 11 {
+			vid = track.ID
+		}
+	} else {
+		track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
+	}
+	if vid == "" {
+		return Track{}, fmt.Errorf("yuki: no video id for %q", query)
+	}
+	track.Source = string(SourceYouTube)
+	track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
+	if track.ID == "" {
+		track.ID = vid
+	}
+	return track, nil
 }

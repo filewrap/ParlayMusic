@@ -557,6 +557,11 @@ type CacheEntry struct {
 	Track     model.Track `json:"track"`
 	ExpiresAt int64       `json:"expires_at"` // unix seconds
 	CachedAt  int64       `json:"cached_at"`  // unix seconds
+	// Negative marks a cached resolve failure (TODO1-B):
+	// Track is empty, Error holds the failure text. Served
+	// only until ExpiresAt (short TTL), never as a track.
+	Negative bool   `json:"negative,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 // PutCacheEntry stores (or replaces) the cache entry for key.
@@ -583,6 +588,42 @@ func (s *Store) GetCacheEntry(key string) (CacheEntry, bool, error) {
 func (s *Store) DeleteCacheEntry(key string) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(bucketCache).Delete([]byte(key))
+	})
+}
+
+// ListCacheEntries returns every cache entry by key (janitor /
+// cap / invalidate-by-track scans; the bucket is cap-bounded).
+func (s *Store) ListCacheEntries() (map[string]CacheEntry, error) {
+	out := map[string]CacheEntry{}
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketCache).ForEach(func(k, v []byte) error {
+			var e CacheEntry
+			if err := json.Unmarshal(v, &e); err != nil {
+				// Corrupt entry: surface it as expired so the
+				// janitor deletes it instead of wedging scans.
+				out[string(k)] = CacheEntry{ExpiresAt: 0}
+				return nil
+			}
+			out[string(k)] = e
+			return nil
+		})
+	})
+	return out, err
+}
+
+// DeleteCacheEntries removes many keys in one transaction.
+func (s *Store) DeleteCacheEntries(keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCache)
+		for _, k := range keys {
+			if err := b.Delete([]byte(k)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

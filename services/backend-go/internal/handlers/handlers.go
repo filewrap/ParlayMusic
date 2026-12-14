@@ -245,6 +245,9 @@ func Register(s *uds.Server, d *app.Deps) {
 		"livevoice.transport":   h.liveTransport,
 		"livevoice.participant": h.liveParticipant,
 		"link.resolve":          h.linkResolve,
+		"vc.clearass":           h.vcClearAss,
+		"vc.leaveall":           h.vcLeaveAll,
+		"vc.assistants":         h.vcAssistants,
 	} {
 		s.Register(action, fn)
 	}
@@ -536,7 +539,9 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 	}
 	if h.transportFor(chatID) == "youtube" && startSec == 0 {
 		q := track.Title
-		if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
+		if track.Artist != "" && track.Artist != "Unknown" {
+			q = track.Artist + " " + track.Title
+		}
 		if yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q); err == nil {
 			track.StreamURL = yt.StreamURL
 			track.Source = yt.Source
@@ -791,7 +796,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				case voice.ClassRotate:
-					evicted := h.deps.Voice.EvictCurrentAssistant(berr.Error())
+					evicted := h.deps.Voice.EvictAssistantForChat(chatID, berr.Error())
 					log.Printf("handlers: advance chat %d bind failed with rotate-class error (%v); evicted assistant %q, ending session", chatID, berr, evicted)
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
@@ -1147,7 +1152,112 @@ func (h *Handlers) onConnectionChange(chatID int64, state voice.ConnectionState,
 	if !ok || call.State != voice.StateFailed || call.FailedStage != "connection" {
 		return // join noise, a stale event, or already rejoined
 	}
-	go h.endSessionFromCallEnd(chatID)
+	if state == voice.ConnectionClosed {
+		// The call itself ended (admin ended VC / assistant
+		// removed): recreating it would fight the user.
+		go h.endSessionFromCallEnd(chatID)
+		return
+	}
+	// Failed/Timeout is a transport drop, not a call ending:
+	// reconnect preserving room+queue (TODO1-B, deep-audit V4;
+	// TgMusicBot rotates/retries instead of clearing).
+	go h.reconnectPreservingQueue(chatID)
+}
+
+// reconnectAttempts bounds rejoin tries after a transport drop.
+const reconnectAttempts = 2
+
+// reconnectPreservingQueue rejoins the call (pool failover
+// inside Voice.Join) and rebinds the current track at its
+// snapshot position, queue untouched. Only when every attempt
+// fails does the session end (the old clear-everything path).
+func (h *Handlers) reconnectPreservingQueue(chatID int64) {
+	h.chatLock(chatID).Lock()
+	defer h.chatLock(chatID).Unlock()
+	call, ok := h.deps.Voice.Get(chatID)
+	if !ok || call.State != voice.StateFailed || call.FailedStage != "connection" {
+		return // already rejoined / superseded
+	}
+	snap, hasRoom := h.rooms.Snapshot(chatID)
+	if !hasRoom || snap.Track == nil {
+		// Nothing playing: no queue to preserve, end cleanly.
+		var ended *model.Track
+		h.endSession(chatID, room.AdvanceOutcome{EndedTrack: ended})
+		return
+	}
+	track := *snap.Track
+	pos := snap.PositionSec
+	if pos < 0 {
+		pos = 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for attempt := 1; attempt <= reconnectAttempts; attempt++ {
+		// Drop the dead call record/feed; Join creates a fresh
+		// handshake (possibly on another assistant).
+		_ = h.deps.Voice.Stop(chatID)
+		if _, err := h.deps.Voice.Join(ctx, chatID); err != nil {
+			log.Printf("handlers: reconnect chat %d attempt %d join failed: %v", chatID, attempt, err)
+			continue
+		}
+		// Room may have moved while joining (skip/stop under
+		// the same chat lock cannot, but a stale snapshot can):
+		cur, ok := h.rooms.Snapshot(chatID)
+		if !ok || cur.Track == nil || cur.Track.ID != track.ID {
+			log.Printf("handlers: reconnect chat %d rejoined; track changed, not rebinding stale %s", chatID, track.ID)
+			return
+		}
+		bindTrack := track
+		if bindTrack.StreamURL == "" && h.deps.Registry != nil {
+			if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil {
+				bindTrack = fresh
+			}
+		}
+		if _, err := h.bindTrackAt(ctx, chatID, bindTrack, pos); err != nil {
+			log.Printf("handlers: reconnect chat %d attempt %d rebind at %ds failed: %v", chatID, attempt, pos, err)
+			continue
+		}
+		h.applyMuteIfNeeded(chatID)
+		if snap.Paused {
+			_, _ = h.deps.Voice.Pause(chatID)
+		}
+		log.Printf("handlers: reconnect chat %d preserved queue (%d waiting), rebound %s at %ds", chatID, len(cur.Queue), track.ID, pos)
+		return
+	}
+	log.Printf("handlers: reconnect chat %d failed after %d attempts; ending session", chatID, reconnectAttempts)
+	ended := track
+	h.endSession(chatID, room.AdvanceOutcome{EndedTrack: &ended})
+}
+
+// vcClearAss: /clearass backend half (core command is sudo).
+func (h *Handlers) vcClearAss(ctx context.Context, req uds.Request) (any, error) {
+	dropped := h.deps.Voice.ClearAssistants()
+	return map[string]any{"cleared_assignments": dropped, "assistants": assistantViews(h)}, nil
+}
+
+// vcLeaveAll: /leaveall backend half — stop every live call;
+// the core additionally walks assistant dialogs.
+func (h *Handlers) vcLeaveAll(ctx context.Context, req uds.Request) (any, error) {
+	stopped := h.deps.Voice.LeaveAllCalls()
+	return map[string]any{"calls_stopped": stopped, "assistants": assistantViews(h)}, nil
+}
+
+// vcAssistants lists the pool for /clearass//leaveall replies.
+func (h *Handlers) vcAssistants(ctx context.Context, req uds.Request) (any, error) {
+	return map[string]any{"assistants": assistantViews(h)}, nil
+}
+
+func assistantViews(h *Handlers) []map[string]any {
+	var out []map[string]any
+	for _, a := range h.deps.Voice.Assistants() {
+		v := map[string]any{"id": a.ID, "evicted": a.Evicted, "joins": a.Joins}
+		if a.Evicted {
+			v["evict_reason"] = a.EvictReason
+			v["evicted_until_unix"] = a.EvictedUntil.Unix()
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 // endSessionFromCallEnd clears the whole chat state after the
@@ -1361,30 +1471,39 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 }
 
 func (h *Handlers) transportFor(chatID int64) string {
-    if h.deps.Store != nil {
-        if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" { return "youtube" }
-    }
-    return "parallel"
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" {
+			return "youtube"
+		}
+	}
+	return "parallel"
 }
+
 // convertTransport: autoplay/queue picks respect Transport setting.
 // YouTube transport re-resolves title+artist via Yuki and the track
 // itself carries source YouTube (card/events), not just the stream.
 func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track model.Track) model.Track {
-    if h.transportFor(chatID) != "youtube" || track.Source == "youtube" { return track }
-    q := track.Title
-    if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
-    yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
-    if err != nil {
-        log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
-        return track
-    }
-    return yt
+	if h.transportFor(chatID) != "youtube" || track.Source == "youtube" {
+		return track
+	}
+	q := track.Title
+	if track.Artist != "" && track.Artist != "Unknown" {
+		q = track.Artist + " " + track.Title
+	}
+	yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
+	if err != nil {
+		log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
+		return track
+	}
+	return yt
 }
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
-    if h.transportFor(chatID) == "youtube" {
-        t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
-        if err == nil { return t, nil }
-        log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
-    }
-    return h.deps.Registry.Resolve(ctx, query)
+	if h.transportFor(chatID) == "youtube" {
+		t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
+		if err == nil {
+			return t, nil
+		}
+		log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
+	}
+	return h.deps.Registry.Resolve(ctx, query)
 }
