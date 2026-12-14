@@ -40,7 +40,7 @@ const AISkipConfidence = 0.7
 
 // oauthScopes are the read-only scopes requested at login (the poller
 // never skips on the user's player).
-const oauthScopes = "user-read-currently-playing user-read-playback-state"
+const oauthScopes = "user-read-currently-playing user-read-playback-state user-modify-playback-state playlist-modify-public playlist-modify-private"
 
 // userToken is one decrypted per-user OAuth token (memory only —
 // plaintext never touches disk).
@@ -162,6 +162,11 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("spotify.now_playing", svc.handleNowPlaying)
 	s.Register("spotify.details", svc.handleDetails)
 	s.Register("spotify.analyze", svc.handleAnalyze)
+	// TODO1-D rustify companion.
+	s.Register("spotify.skippage", svc.handleSkippage)
+	s.Register("spotify.magic", svc.handleMagic)
+	s.Register("spotify.profanity", svc.handleProfanity)
+	s.Register("spotify.whitelist", svc.handleWhitelist)
 }
 
 // --- shared helpers ---------------------------------------------------

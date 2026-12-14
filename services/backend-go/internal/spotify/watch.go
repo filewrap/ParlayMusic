@@ -119,6 +119,17 @@ func (s *Service) pollUser(ctx context.Context, userID int64) {
 			}
 			state.verdict = decision.classifierVerdict
 		}
+		// TODO1-D rustify tick: skippage + magic playlist, then a
+		// real next-track attempt when a skip verdict stands
+		// (needs modify scopes; failure recorded, not claimed).
+		if reason := s.companionOnTrack(ctx, userID, track,
+			now.contextURI, tok.accessToken); reason != "" {
+			state.lastSkip = true
+			state.lastReason = &reason
+		}
+		if state.lastSkip {
+			_ = s.nextTrack(ctx, tok.accessToken)
+		}
 	}
 	s.npMu.Lock()
 	s.np[userID] = state
@@ -127,8 +138,9 @@ func (s *Service) pollUser(ctx context.Context, userID int64) {
 
 // currentlyPlaying is one /v1/me/player/currently-playing result.
 type currentlyPlaying struct {
-	track     model.Track
-	isPlaying bool
+	track      model.Track
+	isPlaying  bool
+	contextURI string // spotify:playlist:<id> etc (magic playlist)
 }
 
 // fetchCurrentlyPlaying fetches the user's currently-playing track.
@@ -159,7 +171,10 @@ func (s *Service) fetchCurrentlyPlaying(ctx context.Context, accessToken string)
 	}
 	var data struct {
 		IsPlaying bool `json:"is_playing"`
-		Item      *struct {
+		Context   *struct {
+			URI string `json:"uri"`
+		} `json:"context"`
+		Item *struct {
 			spotifyTrackJSON
 		} `json:"item"`
 	}
@@ -170,7 +185,11 @@ func (s *Service) fetchCurrentlyPlaying(ctx context.Context, accessToken string)
 		return nil, 0, nil
 	}
 	track := spotifyTrackFromJSON(data.Item.spotifyTrackJSON)
-	return &currentlyPlaying{track: track, isPlaying: data.IsPlaying}, 0, nil
+	cp := &currentlyPlaying{track: track, isPlaying: data.IsPlaying}
+	if data.Context != nil {
+		cp.contextURI = data.Context.URI
+	}
+	return cp, 0, nil
 }
 
 func (s *Service) handleWatch(ctx context.Context, req uds.Request) (any, error) {

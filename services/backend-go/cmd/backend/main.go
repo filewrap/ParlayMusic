@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"parlay/backend-go/internal/app"
+	"parlay/backend-go/internal/chatbot"
 	"parlay/backend-go/internal/compass"
 	"parlay/backend-go/internal/config"
 	"parlay/backend-go/internal/download"
@@ -340,6 +341,7 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	gui.Register(server, deps)
 	radio.Register(server, deps)
 	netease.Register(server, deps)
+	chatbot.Register(server, deps) // TODO1-D AI chatbot
 	quality.Register(server, deps)
 	upload.Register(server, deps)
 	if deps.ML != nil {

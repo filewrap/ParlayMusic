@@ -92,6 +92,9 @@ var (
 	// (flows/soulseek_chat.py subscribers/seen/reply_map).
 	bucketDownloadJournal = []byte("download_journal")
 	bucketSoulseekChat    = []byte("soulseek_chat")
+	// TODO1 group D generic KV: chatbot history, rustify companion
+	// prefs/history (skippage/magic/profanity whitelist).
+	bucketTodo1D = []byte("todo1d")
 )
 
 var topBuckets = [][]byte{
@@ -105,6 +108,7 @@ var topBuckets = [][]byte{
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
 	bucketSongCache, bucketUploads, bucketNetEaseAuth,
 	bucketMiniAppLibrary, bucketDownloadJournal, bucketSoulseekChat,
+	bucketMiniAppLibrary, bucketTodo1D,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -126,6 +130,7 @@ const (
 	// TODO1 group C buckets.
 	BucketDownloadJournal = "download_journal"
 	BucketSoulseekChat    = "soulseek_chat"
+	BucketTodo1D          = "todo1d"
 )
 
 var kvBuckets = map[string][]byte{
@@ -142,6 +147,7 @@ var kvBuckets = map[string][]byte{
 	BucketMiniAppLibrary:    bucketMiniAppLibrary,
 	BucketDownloadJournal:   bucketDownloadJournal,
 	BucketSoulseekChat:      bucketSoulseekChat,
+	BucketTodo1D:            bucketTodo1D,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

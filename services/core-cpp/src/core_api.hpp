@@ -100,6 +100,13 @@ public:
         error = "voice mute not available on this provider";
         return false;
     }
+    // TODO1-D MiniApp chat: op history|send|delete|react|read|
+    // members|ban|unban|dm with flat JSON args (Dispatcher::apiChat).
+    virtual bool chatOp(const std::string&, const Json&, Json&,
+                        std::string& error) {
+        error = "chat not available on this provider";
+        return false;
+    }
 };
 
 class CoreApi {
@@ -116,6 +123,7 @@ public:
 private:
     HttpResponse handleJoin(const HttpRequest& req) const;
     HttpResponse handleMute(const HttpRequest& req) const;
+    HttpResponse handleChat(const HttpRequest& req) const;
 
     VcStateProvider& provider_;
     std::string parlay_token_;

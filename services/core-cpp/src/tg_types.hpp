@@ -38,6 +38,9 @@ struct TgMessage {
     bool has_text = false;
     // Reply target (for /auth, /bug, broadcast source).
     int64_t reply_to_message_id = 0;
+    // Forum topic / message thread id (daslui /id thread, TODO1-D);
+    // 0 = not in a thread. TDLib message.message_thread_id.
+    int64_t thread_id = 0;
     int64_t reply_from_id = 0;
     bool has_reply_to = false;
     // Service events (NoxBeats on_new_members / on_video_chat).

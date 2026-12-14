@@ -135,6 +135,9 @@ export function client(token: string) {
     recent: (): Promise<{ recent: LibraryTrack[] }> => request("/api/recent"),
     addRecent: (track: LibraryTrack): Promise<{ recent: LibraryTrack[] }> =>
       request("/api/recent", { method: "POST", body: JSON.stringify({ track }) }),
+    // TODO1-D MiniApp chat/members/admin/DM.
+    chat: (op: string, body: Record<string, unknown>) =>
+      request(`/api/chat/${op}`, { method: "POST", body: JSON.stringify(body) }),
     sleep: (roomId: string): Promise<{ sleep: SleepTimer | null }> =>
       request(`/api/sleep?room_id=${encodeURIComponent(roomId)}`),
     setSleep: (roomId: string, minutes: number): Promise<{ sleep: SleepTimer | null }> =>

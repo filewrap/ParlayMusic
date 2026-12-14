@@ -56,6 +56,7 @@ import type {
   Track,
 } from "./lib/types";
 import YouTubePlayerView from "./components/YouTubePlayer";
+import ChatPanel from "./components/ChatPanel";
 
 const RoomScene = lazy(() => import("./components/RoomScene"));
 
@@ -553,6 +554,7 @@ export default function App() {
           </section>
         ) : (
           <>
+            {api && <ChatPanel chat={api.chat} />}
             {favorites.length > 0 && (
               <section className="glass card">
                 <h2>Favorites</h2>

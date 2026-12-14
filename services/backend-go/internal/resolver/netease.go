@@ -240,3 +240,19 @@ func ExtractNetEaseID(input string) int64 {
 	}
 	return 0
 }
+
+// ProgrammeSearch is the Music163 programme/podcast surface
+// (TODO1-D): DJ radio search + top radio's programmes.
+func (r *NetEaseResolver) ProgrammeSearch(query string, limit int) (
+	[]netease.DJRadio, []netease.Programme, error) {
+	radios, err := r.client.SearchDJRadio(query, limit)
+	if err != nil || len(radios) == 0 {
+		return radios, nil, err
+	}
+	programmes, err := r.client.Programmes(radios[0].ID, limit)
+	if err != nil {
+		// Radios alone are still a real answer.
+		return radios, nil, nil
+	}
+	return radios, programmes, nil
+}

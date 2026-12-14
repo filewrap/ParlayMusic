@@ -58,6 +58,7 @@ HttpResponse CoreApi::handle(const HttpRequest& req) const {
     // GET-only.
     if (req.path == "/v1/join") return handleJoin(req);
     if (req.path == "/v1/mute") return handleMute(req);
+    if (req.path.rfind("/v1/chat/", 0) == 0) return handleChat(req);
     if (req.method != "GET")
         return errorResponse(405, "method not allowed");
 
@@ -209,6 +210,37 @@ HttpResponse CoreApi::handleMute(const HttpRequest& req) const {
                                              {"now_playing", np_out},
                                          })},
                             }));
+}
+
+
+// POST /v1/chat/<op> — TODO1-D MiniApp chat (Parvati webapp chat
+// client). Same X-Parlay-Token gate as join/mute: only the backend
+// gateway (which authenticated the MiniApp user via initData) may
+// call this; user_id in the body is that authenticated user.
+HttpResponse CoreApi::handleChat(const HttpRequest& req) const {
+    if (req.method != "POST")
+        return ipcErrorResponse(405, "method_not_allowed",
+                                "method not allowed");
+    if (!parlay_token_.empty()) {
+        auto it = req.headers.find("x-parlay-token");
+        if (it == req.headers.end() || it->second != parlay_token_)
+            return ipcErrorResponse(401, "unauthorized",
+                                    "missing or wrong X-Parlay-Token");
+    }
+    std::string op = req.path.substr(9);  // after /v1/chat/
+    Json body;
+    try {
+        body = req.body.empty() ? Json::objectOf({}) : Json::parse(req.body);
+    } catch (...) {
+        return ipcErrorResponse(400, "bad_request", "invalid JSON body");
+    }
+    Json out;
+    std::string err;
+    if (!provider_.chatOp(op, body, out, err))
+        return ipcErrorResponse(502, "engine_unavailable",
+                                err.empty() ? "chat op failed" : err);
+    return jsonResponse(200, Json::objectOf({{"ok", Json(true)},
+                                             {"data", out}}));
 }
 
 }  // namespace parlay

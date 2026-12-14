@@ -144,6 +144,7 @@ func (s *Server) EnableListenRoom(svc *listenroom.Service, botToken string, orig
 	mux.HandleFunc("POST /api/recent", g.cors(g.authed(g.handleRecentAdd)))
 	mux.HandleFunc("GET /api/sleep", g.cors(g.authed(g.handleSleepGet)))
 	mux.HandleFunc("POST /api/sleep", g.cors(g.authed(g.handleSleepSet)))
+	mux.HandleFunc("POST /api/chat/{op}", g.cors(g.authed(g.handleMiniAppChat))) // TODO1-D MiniApp chat
 	mux.HandleFunc("GET /api/rooms/{id}/ws", g.handleWS)
 	mux.HandleFunc("OPTIONS /api/{rest...}", g.cors(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

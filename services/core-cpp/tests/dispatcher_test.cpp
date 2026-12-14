@@ -115,6 +115,24 @@ public:
     };
     std::vector<InlineCall> inlines;
     std::string member_status_for_other = "member";
+    std::vector<std::string> member_status_calls;  // TODO1-D
+    bool setMemberStatus(int64_t chat, int64_t user,
+                         const std::string& kind, int64_t,
+                         std::string* = nullptr) override {
+        member_status_calls.push_back(kind + ":" +
+                                      std::to_string(chat) + ":" +
+                                      std::to_string(user));
+        return true;
+    }
+    bool pinMessage(int64_t, int64_t, bool,
+                    std::string* = nullptr) override { return true; }
+    bool deleteMessages(int64_t,
+                        const std::vector<int64_t>& ids,
+                        std::string* = nullptr) override {
+        member_status_calls.push_back("purge:" +
+                                      std::to_string(ids.size()));
+        return true;
+    }
     std::vector<parlay::ProfileAudio> profile_audios;
     std::string message_file_id;  // getMessageAudioFileId answer
     int64_t next_id = 1000;
@@ -4946,6 +4964,59 @@ int main() {
               "R7: np inline result carries no deep-link button");
     }
 
+
+    {
+        // TODO1-D: moderation warn x3 -> kick, notes/filters plain
+        // text, welcome toggle, lang 13, inbox link, callback dedupe.
+        Rig rig;
+        rig.tg.admins = {111, 112, 113, 114, 115, 116};
+        auto replyMsg = [](const std::string& text, int64_t target) {
+            parlay::TgMessage m = makeMsg(-1001, 111, text);
+            m.has_reply_to = true;
+            m.reply_to_message_id = 50;
+            m.reply_from_id = target;
+            return m;
+        };
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        CHECK(!rig.tg.member_status_calls.empty() &&
+                  rig.tg.member_status_calls.back() == "kick:-1001:222",
+              "D: third warn kicks");
+        { auto m = replyMsg("/ban 1h", 333); m.chat.id = -2005; m.from.id = 116;
+          rig.d.handleMessage(m); }
+        CHECK(rig.tg.member_status_calls.back() == "ban:-2005:333",
+              "D: ban by reply");
+        rig.d.handleMessage(makeMsg(-2001, 112, "/save rules Be nice"));
+        rig.d.handleMessage(makeMsg(-2001, 444, "#rules"));
+        CHECK(contains(rig.tg.replies.back(), "Be nice"),
+              "D: #note trigger replies");
+        rig.d.handleMessage(makeMsg(-2002, 113, "/filter hello Hi there"));
+        rig.d.handleMessage(makeMsg(-2002, 444, "well hello everyone"));
+        CHECK(contains(rig.tg.replies.back(), "Hi there"),
+              "D: keyword filter auto-reply");
+        rig.d.handleMessage(makeMsg(-2003, 114, "/welcome on"));
+        CHECK(contains(rig.tg.replies.back(), "Welcome on"),
+              "D: welcome toggle");
+        rig.d.handleMessage(makeMsg(-2004, 115, "/lang"));
+        CHECK(contains(rig.tg.replies.back(), "hi") &&
+                  contains(rig.tg.replies.back(), "zh"),
+              "D: lang lists 13 locales");
+        parlay::TgMessage dm = makeMsg(555, 555, "/inbox");
+        dm.chat.type = "private";
+        rig.d.handleMessage(dm);
+        CHECK(contains(rig.tg.replies.back(), "start=inbox_"),
+              "D: inbox link minted");
+        parlay::TgCallbackQuery cq;
+        cq.id = "1"; cq.chat_id = -1001; cq.from.id = 444;
+        cq.data = "pl:noop:x"; cq.has_message = true; cq.message_id = 9;
+        size_t toasts_before = rig.tg.toasts.size();
+        rig.d.handleCallback(cq);
+        rig.d.handleCallback(cq);  // identical tap inside 800ms
+        CHECK(rig.tg.toasts.size() > toasts_before &&
+                  contains(rig.tg.toasts.back().text, "Slow down"),
+              "D: callback dedupe drops double tap");
+    }
 
     std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
     if (failures == 0) {

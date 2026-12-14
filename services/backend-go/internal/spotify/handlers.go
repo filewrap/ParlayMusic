@@ -327,7 +327,9 @@ func (s *Service) decideSkip(ctx context.Context, track model.Track, userID *int
 	title, artist := track.Title, track.Artist
 	// 2. Wordlist fast path when no Gemini key is configured.
 	if s.geminiKey() == "" {
-		if word := profanityCheck(strings.TrimSpace(title + " " + artist)); word != "" {
+		if word := profanityCheck(strings.TrimSpace(title + " " + artist)); word != "" &&
+			!s.profanityWhitelisted(requester, word) &&
+			s.loadPrefs(requester).ProfanityMode != "off" {
 			return &skipDecision{
 				skip: true, reason: strptr("profanity"), matchedWord: word,
 				classifierProvider: "wordlist", classifierVerdict: "profanity",
@@ -359,6 +361,10 @@ func (s *Service) decideSkip(ctx context.Context, track model.Track, userID *int
 	}
 	switch result.verdict {
 	case "profanity":
+		if s.profanityWhitelisted(requester, result.matched) ||
+			s.loadPrefs(requester).ProfanityMode != "skip" {
+			break // whitelisted, or notify/off mode: verdict only
+		}
 		d.skip = true
 		d.reason = strptr("profanity")
 		d.matchedWord = result.matched

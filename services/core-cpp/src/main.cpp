@@ -87,6 +87,14 @@ struct DispatcherProvider : parlay::VcStateProvider {
         }
         return dispatcher->muteVoice(chat_id, muted, err);
     }
+    bool chatOp(const std::string& op, const parlay::Json& args,
+                parlay::Json& out, std::string& err) override {
+        if (!dispatcher) {
+            err = "telegram stack not started";
+            return false;
+        }
+        return dispatcher->apiChat(op, args, out, err);
+    }
 };
 
 void waitForSignal() {
@@ -300,6 +308,8 @@ parlay::TgMessage tdMessage(parlay::TdLibClient& bot,
     parlay::TgMessage msg;
     const parlay::Json* id = m.find("id");
     msg.message_id = id ? id->asInt() : 0;
+    const parlay::Json* thread_id = m.find("message_thread_id");
+    msg.thread_id = thread_id ? thread_id->asInt() : 0;
     const parlay::Json* chat_id = m.find("chat_id");
     int64_t cid = chat_id ? chat_id->asInt() : 0;
     msg.chat = tdChat(bot, cid, cache);

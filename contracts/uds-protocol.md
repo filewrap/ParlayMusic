@@ -311,6 +311,13 @@ keep working.
 | 141 | `upload.status` | — | `upload_dir`, `library_dir`, `pending`, `max_bytes`, `web_upload` | 15 s |
 | 142 | `link.resolve` | `url` | `kind`, `deezer_id`, `deezer_url`, `title`, `artist`, `source`, `url` | 30 s |
 | 143 | `vc.quality_live` | `chat_id` | `now_playing` (registered earlier, missing from this table until port group B) | 30 s |
+| 144 | `ai.chat` | `chat_id`, `user_id`, `text` | `text`, `model` (TODO1-D Parvati chatbot; OpenAI-compat env chain, 12-msg history, 2 s cooldown) | 60 s |
+| 145 | `ai.reset` | `chat_id` | `cleared` | 10 s |
+| 146 | `spotify.skippage` | `user_id`, `args` | `text` (TODO1-D rustify replay-window auto-skip) | 30 s |
+| 147 | `spotify.magic` | `user_id`, `args` | `text` (play-once magic playlist) | 30 s |
+| 148 | `spotify.profanity` | `user_id`, `args` | `text` (skip\|notify\|off mode) | 30 s |
+| 149 | `spotify.whitelist` | `user_id`, `args` | `text` (profanity word whitelist add\|remove\|list) | 30 s |
+| 150 | `netease.programme` | `query`, `limit` | `text`, `radios`, `programmes` (Music163 DJ programme/podcast) | 30 s |
 
 \* `listenroom.action` group playback confirms against the VC
 runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.

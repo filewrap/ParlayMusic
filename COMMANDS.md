@@ -325,3 +325,29 @@ a plain audio result, not cached audio — the Track carries no
 - Chat toggles now applied: `paginate_purge_old` deletes the old
   search page while paging; `chat_music_download` off delivers a
   link card instead of the audio file in group chats.
+
+## TODO1 group D (2026-12-14, optional surfaces)
+
+| Command | Args | Who | Implements |
+|---|---|---|---|
+| `/lang` | `[en\|ar\|de\|es\|fr\|hi\|ja\|my\|pa\|pt\|ru\|tr\|zh]` | admin to set | 13 locales (NoxBeats set); core control replies localized, untranslated cards fall back to English |
+| `/warn` `/warnings` `/resetwarn` | reply or `<id\|@user>` | admin | Parvati moderation; 3rd warn kicks |
+| `/ban` `/unban` `/kick` `/promote` `/demote` | reply or target, ban optional duration `1h` | admin | TDLib `setChatMemberStatus` |
+| `/pin` `/unpin` | reply | admin | TDLib pin/unpin |
+| `/purge` | reply to first message | admin | batch delete reply→command range (≤500 ids) |
+| `/welcome` | `on\|off\|preview\|set <text {user}>` | admin to change | new-member greeting |
+| `/save` `/get` `/notes` `/clearnote` | `<name> [text]` | admin to save | notes; `#name` in group shows it |
+| `/filter` `/filters` `/stopfilter` `/clearfilters` | `<keyword> <reply>` | admin to change | keyword auto-reply (plain text needs admin/privacy-off) |
+| `/chatbot` `/gchatbot` `/resetbot` `/clearchat` | `on\|off` | admin in group | AI text chatbot (`ai.chat`, OpenAI-compat env chain AI_*/GROQ_*/OPENROUTER_*/OPENAI_*, 12-msg history, 2s cooldown); DM plain text / group mention-or-reply |
+| `/inbox` | `[rotate\|off]` | E | feel-me anonymous person inbox link (`/start inbox_<nick>`) |
+| `/votechat` | `here\|off` | admin | daslui thread voting: DM Spotify link → Accept/Decline card in voting chat/thread, first voter decides; `/id` shows thread id |
+| `/antispam` | `on\|off` | sudo | >5 rate-limit denials/60s → blacklist (owner/sudo/chat-admin exempt) |
+| `/skippage` | `<days>\|off` | E | rustify replay-window auto-skip verdict + real next-track attempt |
+| `/magic` | `<playlist link\|id>\|off` | E | rustify play-once magic playlist removal |
+| `/profanity` | `skip\|notify\|off` | E | rustify profanity mode |
+| `/addwhitelist` `/rmwhitelist` `/listwhitelist` | `<word>` | E | profanity word whitelist |
+| `/programme` (`/program`, `/podcast`) | `<query>` | E | Music163 NetEase DJ programme/podcast search |
+| `/guest` | — | E | Music163 guest mode: Bot API guest queries do not reach the TDLib core; inline mode is the working equivalent |
+| `/pause <dur>` `/mute <dur>` | `30s`/`5m`/`1h` | admin | timed auto-resume/auto-unmute revert |
+| MiniApp chat | — | initData user | `POST /api/chat/{history,send,delete,react,read,members,ban,unban,dm}` → core `POST /v1/chat/<op>` (Parvati MiniApp chat/members/admin/DM); ban/unban need chat admin |
+| Callback rate limit | — | — | identical tap <800ms dropped with toast; >20 taps/10s per user+domain dropped |

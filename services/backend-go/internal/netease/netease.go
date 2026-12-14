@@ -84,6 +84,7 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("netease.search", svc.handleSearch)
 	s.Register("netease.download", svc.handleDownload)
 	s.Register("netease.lyrics", svc.handleLyrics)
+	s.Register("netease.programme", svc.handleProgramme) // TODO1-D
 	// QR re-login + cookie watcher (item 11, login.go).
 	s.Register("netease.login.qr", svc.handleLoginQR)
 	s.Register("netease.login.poll", svc.handleLoginPoll)
