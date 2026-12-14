@@ -172,7 +172,7 @@ func roomPlayback(server *uds.Server) func(ctx context.Context, chatID int64, ac
 			if track == nil {
 				return nil, fmt.Errorf("no track resolved")
 			}
-			raw, err := dispatchJSON(ctx, server, "vc.play", chatID, userID, map[string]any{
+			_, err := dispatchJSON(ctx, server, "vc.play", chatID, userID, map[string]any{
 				"chat_id": chatID, "query": track.SourceURL, "requested_by": userID, "force": action == "force_play",
 			})
 			if err != nil {
