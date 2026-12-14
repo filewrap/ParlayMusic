@@ -550,6 +550,8 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onPing(c); });
     add({"stats"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStats(c); });
+    add({"streamstats", "stream"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onStreamStats(c); });
     add({"eval", "ev", "sh", "exec"}, Scope::Any, Perm::Owner,
         [this](const CommandContext& c) { onEval(c); });
     add({"logs"}, Scope::Any, Perm::Sudo,
@@ -9144,6 +9146,39 @@ void Dispatcher::onPing(const CommandContext& ctx) {
         replyHtml(ctx, final_card);
 }
 
+void Dispatcher::onStreamStats(const CommandContext& ctx) {
+    int64_t chat = vcTarget(ctx);
+    auto render = [this, chat]() {
+        Json body = Json::objectOf({{"chat_id", Json(chat)}});
+        CommandContext fake; fake.message.chat.id = chat;
+        IpcResult r = vcCall(fake, "stream_stats", body);
+        ui_texts::QualityInfo q; fetchQuality(chat, q);
+        int64_t frames = 0; std::string state = "idle"; bool paused=false;
+        if (r.ok) {
+            if (auto* v=r.data.find("frames")) frames=v->asInt();
+            if (auto* v=r.data.find("state")) state=v->asString();
+            if (auto* v=r.data.find("paused")) paused=v->asBool();
+        }
+        int kbps = q.effective.bitrate_bps/1000;
+        return std::string("<b>Live Stream Stats</b>\n") +
+          "VC: " + (callActive(chat)?"joined":"not joined") + " · " + state + (paused?" · paused":"") + "\n" +
+          "Packets/frames sent: " + std::to_string(frames) + "\n" +
+          "Audio sent: " + std::to_string(frames/100) + "s\n" +
+          "Configured bitrate: " + std::to_string(kbps) + " kbps (" + std::to_string(kbps*1000/8) + " B/s)\n" +
+          "Frame: " + std::to_string(q.effective.frame_ms) + "ms · Complexity " + std::to_string(q.effective.complexity) + "\n" +
+          "<i>Updating live. Playback continues.</i>";
+    };
+    int64_t id = replyHtml(ctx, render());
+    if (id <= 0) return;
+    int64_t msg_chat = ctx.message.chat.id;
+    std::thread([this, render, msg_chat, id]() {
+        for (int i=0;i<20;i++) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::string err;
+            if (!tg_.editMessageText(msg_chat, id, render(), InlineKeyboard{}, &err)) break;
+        }
+    }).detach();
+}
 void Dispatcher::onStats(const CommandContext& ctx) {
     int64_t up = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(

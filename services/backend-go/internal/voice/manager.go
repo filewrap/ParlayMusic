@@ -1675,6 +1675,11 @@ func (m *Manager) Get(chatID int64) (Call, bool) {
 	return *call, true
 }
 
+func (m *Manager) StreamStats(chatID int64) (frames int64, state string, paused bool, ok bool) {
+ m.mu.Lock(); defer m.mu.Unlock(); c,ok:=m.calls[chatID]; if !ok {return 0,"idle",false,false}
+ if c.feed!=nil {frames=c.feed.FramesSent()}
+ return frames, fmt.Sprint(c.State), c.Paused, true
+}
 // ChatIDs returns the chat ids with a call record.
 func (m *Manager) ChatIDs() []int64 {
 	m.mu.Lock()

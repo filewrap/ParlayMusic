@@ -240,6 +240,7 @@ func Register(s *uds.Server, d *app.Deps) {
 		"vc.bass":               h.vcBass,
 		"tools.speedtest":       h.toolsSpeedtest,
 		"vc.now_playing":        h.vcNowPlaying,
+		"vc.stream_stats":       h.vcStreamStats,
 		"vc.progress":           h.vcProgress,
 		"vc.panel":              h.vcPanel,
 		"vc.lyrics":             h.vcLyrics,
@@ -1536,4 +1537,11 @@ func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query strin
 		log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
 	}
 	return h.deps.Registry.Resolve(ctx, query)
+}
+
+func (h *Handlers) vcStreamStats(ctx context.Context, req uds.Request) (any,error){
+ chatID,err:=h.mustChatID(req); if err!=nil {return nil,err}
+ frames,state,paused,ok:=h.deps.Voice.StreamStats(chatID)
+ snap,_:=h.rooms.Snapshot(chatID)
+ return map[string]any{"frames":frames,"packets":frames,"pcm_bytes":frames*1920,"audio_sec":float64(frames)/100,"state":state,"paused":paused,"active":ok,"position_sec":snap.PositionSec},nil
 }

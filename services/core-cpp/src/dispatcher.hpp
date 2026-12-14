@@ -1609,6 +1609,7 @@ private:
     void onBug(const CommandContext& ctx);
     void onPrivacy(const CommandContext& ctx);
     void onPing(const CommandContext& ctx);
+    void onStreamStats(const CommandContext& ctx);
     void onStats(const CommandContext& ctx);
     void onEval(const CommandContext& ctx);
     void onLogs(const CommandContext& ctx);
