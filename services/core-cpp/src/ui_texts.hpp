@@ -2282,24 +2282,14 @@ inline std::string qualityCardText(const QualityInfo& q) {
     std::string out = "<h2>Audio Quality</h2>\n\n";
     // Explanation bullets above the values (user order
     // 2026-12-12): short, one line each, always visible.
-    out += "<details><summary>What do values do</summary>
-"
-           "• DSP — audio processing on/off; off ignores the rest.
-"
-           "• Bitrate — data per second; higher is clearer.
-"
-           "• Frame size — chunk length in ms; 20ms is balanced.
-"
-           "• Complexity — encoder effort; 10 is best quality.
-"
-           "• VBR — variable rate, better quality per data.
-"
-           "• FEC — repair data for weak networks.
-"
-           "• DTX — sends less during silence.
-</details>
-
-";
+    out += "<details><summary>What do values do</summary>\n"
+           "\u2022 DSP \u2014 audio processing on/off; off ignores the rest.\n"
+           "\u2022 Bitrate \u2014 data per second; higher is clearer.\n"
+           "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.\n"
+           "\u2022 Complexity \u2014 encoder effort; 10 is best quality.\n"
+           "\u2022 VBR \u2014 variable rate, better quality per data.\n"
+           "\u2022 FEC \u2014 repair data for weak networks.\n"
+           "\u2022 DTX \u2014 sends less during silence.\n</details>\n\n";
     if (q.dsp_enabled) {
         out += "<b>DSP:</b> on\n";
     } else {
