@@ -63,6 +63,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <queue>
 #include <vector>
 #include <string>
@@ -342,7 +345,14 @@ private:
     Json last_update_;
     std::string last_sent_request_;
     std::queue<Json> pending_updates_;
-    int64_t next_extra_ = 1;
+    // TDLib forbids simultaneous td_json_client_receive calls.
+    // Main thread polls updates while IPC worker threads call()
+    // (join/ensure-assistant); serialize receive and route
+    // responses by @extra so no caller steals another's reply.
+    mutable std::mutex receive_mutex_;
+    mutable std::mutex state_mutex_;
+    std::map<std::string, Json> pending_responses_;
+    std::atomic<int64_t> next_extra_{1};
 };
 
 // Dual TDLib sessions in one process: the bot session (MTProto updates

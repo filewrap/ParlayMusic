@@ -156,7 +156,10 @@ void TdLibClient::send(const std::string& json) {
 
 std::string TdLibClient::receive(double timeout_sec) {
     if (!client_) return "";
-    const char* r = td_json_client_receive(client_, timeout_sec);
+    std::lock_guard<std::mutex> lock(receive_mutex_);
+    if (!client_) return "";
+    const char* r = td_json_client_receive(
+        client_, std::min(timeout_sec, 0.25));
     return r ? std::string(r) : std::string();
 }
 
@@ -195,40 +198,51 @@ std::string TdLibClient::pump(double timeout_sec, bool* was_update) {
             }
         }
         if (was_update) *was_update = true;
-        last_update_ = parsed;
+        { std::lock_guard<std::mutex> lock(state_mutex_);
+          last_update_ = parsed; }
         return raw;
     }
     if (type && type->asString().rfind("update", 0) == 0) {
         if (was_update) *was_update = true;
+        std::lock_guard<std::mutex> lock(state_mutex_);
         last_update_ = parsed;
         pending_updates_.push(parsed);
+    } else if (const Json* ex = parsed.find("@extra")) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        pending_responses_[ex->asString()] = parsed;
     }
     return raw;
 }
 
 bool TdLibClient::pollUpdate(Json& out, double timeout_sec) {
-    if (!pending_updates_.empty()) {
+    auto take = [&]() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (pending_updates_.empty()) return false;
         out = pending_updates_.front();
         pending_updates_.pop();
         return true;
-    }
+    };
+    if (take()) return true;
     bool was_update = false;
     pump(timeout_sec, &was_update);
-    if (!pending_updates_.empty()) {
-        out = pending_updates_.front();
-        pending_updates_.pop();
-        return true;
-    }
-    return false;
+    return take();
 }
 
 Json TdLibClient::call(const Json& req_in, double timeout_sec) {
     if (!client_) return Json();
     Json req = req_in;
     std::string extra = "parlay-" + nowStamp() + "-" +
-                        std::to_string(next_extra_++);
+                        std::to_string(next_extra_.fetch_add(1));
     req.set("@extra", Json(extra));
     send(req.dump());
+    auto take_response = [&]() -> Json {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = pending_responses_.find(extra);
+        if (it == pending_responses_.end()) return Json();
+        Json r = it->second;
+        pending_responses_.erase(it);
+        return r;
+    };
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::duration<double>(timeout_sec);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -237,6 +251,7 @@ Json TdLibClient::call(const Json& req_in, double timeout_sec) {
                                           std::chrono::steady_clock::now())
                 .count();
         if (remaining <= 0) break;
+        if (Json ready = take_response(); !ready.isNull()) return ready;
         bool was_update = false;
         std::string raw = pump(std::min(remaining, 1.0), &was_update);
         if (raw.empty()) continue;
@@ -248,8 +263,11 @@ Json TdLibClient::call(const Json& req_in, double timeout_sec) {
             continue;
         }
         const Json* ex = parsed.find("@extra");
-        if (ex && ex->asString() == extra) return parsed;
-        // A response for another (concurrent) request: ignore.
+        if (ex && ex->asString() == extra) {
+            take_response();
+            return parsed;
+        }
+        // Another request's response: pump() stored it by @extra.
     }
     return Json();  // timeout: null
 }
