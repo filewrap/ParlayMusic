@@ -102,6 +102,11 @@ var allContractActions = []string{
 	// Row 143: vc.quality_live was registered but missing from
 	// this list on the base branch (count test already red).
 	"vc.quality_live",
+	// Rows 144-150 (TODO1 group D: AI chatbot, rustify companion,
+	// Music163 programme).
+	"ai.chat", "ai.reset",
+	"spotify.skippage", "spotify.magic", "spotify.profanity",
+	"spotify.whitelist", "netease.programme",
 }
 
 // TestRegisterAllExactlyOnce runs the exact production wiring
@@ -113,8 +118,8 @@ var allContractActions = []string{
 // (including the old download/handlers vc.play_file duplicate,
 // which would have shown count 2).
 func TestRegisterAllExactlyOnce(t *testing.T) {
-	if len(allContractActions) != 143 {
-		t.Fatalf("allContractActions has %d entries, want 143 — update it with contracts/uds-protocol.md §4", len(allContractActions))
+	if len(allContractActions) != 150 {
+		t.Fatalf("allContractActions has %d entries, want 150 — update it with contracts/uds-protocol.md §4", len(allContractActions))
 	}
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "parlay.toml")
@@ -155,7 +160,7 @@ func TestRegisterAllExactlyOnce(t *testing.T) {
 	// Exactly 143 contract actions + the protocol-level ping (144 registered).
 	actions := server.Actions()
 	if len(actions) != 144 {
-		t.Fatalf("registered %d actions, want 144 (143 contract + ping): %v", len(actions), actions)
+		t.Fatalf("registered %d actions, want 151 (150 contract + ping): %v", len(actions), actions)
 	}
 	for _, action := range allContractActions {
 		if n := server.RegistrationCount(action); n != 1 {

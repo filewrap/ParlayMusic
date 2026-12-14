@@ -314,6 +314,55 @@ public:
     }
     // getMessage -> audio remote file id + size/duration (item 12
     // file-id capture after a send). Default: unsupported.
+    // TODO1-D moderation (Parvati admin.rs): setChatMemberStatus
+    // kinds ban|kick|unban|promote|demote; until_date unix (0 =
+    // forever, ban only). Default: unsupported (test doubles opt in).
+    virtual bool setMemberStatus(int64_t, int64_t, const std::string&,
+                                 int64_t, std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool pinMessage(int64_t, int64_t, bool,
+                            std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    // Batch delete (purge): ids deleted best-effort in one call.
+    virtual bool deleteMessages(int64_t, const std::vector<int64_t>&,
+                                std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    // Send into a forum thread (daslui voting thread). Default:
+    // plain send ignoring the thread (test doubles).
+    virtual int64_t sendMessageHtmlThread(int64_t chat_id,
+                                          const std::string& text,
+                                          const InlineKeyboard& kb,
+                                          int64_t /*thread_id*/,
+                                          std::string* error_out = nullptr) {
+        return sendMessageHtml(chat_id, text, kb, 0, error_out);
+    }
+    // TODO1-D MiniApp chat (Parvati webapp chat/members): raw TDLib
+    // getChatHistory / getSupergroupMembers / addMessageReaction /
+    // viewMessages, JSON out. Default: unsupported.
+    virtual bool chatHistory(int64_t, int, Json&,
+                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool chatMembers(int64_t, int, Json&,
+                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool reactMessage(int64_t, int64_t, const std::string&,
+                              std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool viewMessages(int64_t, const std::vector<int64_t>&) {
+        return false;
+    }
     virtual bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
                                        std::string& file_id_out,
                                        int64_t& size_out,
@@ -425,6 +474,27 @@ public:
                       const std::string& caption, const InlineKeyboard& kb,
                       std::string* error_out = nullptr) override;
     std::string getUserMention(int64_t user_id) override;
+    bool setMemberStatus(int64_t chat_id, int64_t user_id,
+                         const std::string& kind, int64_t until_date,
+                         std::string* error_out = nullptr) override;
+    bool pinMessage(int64_t chat_id, int64_t message_id, bool unpin,
+                    std::string* error_out = nullptr) override;
+    bool deleteMessages(int64_t chat_id,
+                        const std::vector<int64_t>& message_ids,
+                        std::string* error_out = nullptr) override;
+    int64_t sendMessageHtmlThread(int64_t chat_id, const std::string& text,
+                                  const InlineKeyboard& kb,
+                                  int64_t thread_id,
+                                  std::string* error_out = nullptr) override;
+    bool chatHistory(int64_t chat_id, int limit, Json& out,
+                     std::string* error_out = nullptr) override;
+    bool chatMembers(int64_t chat_id, int limit, Json& out,
+                     std::string* error_out = nullptr) override;
+    bool reactMessage(int64_t chat_id, int64_t message_id,
+                      const std::string& emoji,
+                      std::string* error_out = nullptr) override;
+    bool viewMessages(int64_t chat_id,
+                      const std::vector<int64_t>& message_ids) override;
     std::string createChatInviteLink(int64_t chat_id,
                                      std::string* error_out = nullptr) override;
     bool unbanChatMember(int64_t chat_id, int64_t user_id) override;
@@ -645,6 +715,14 @@ public:
     // minus the Telegram permission check and reply. False + error
     // when nothing is playing or the backend mute/unmute fails.
     bool muteVoice(int64_t chat_id, bool mute, std::string& error);
+    // TODO1-D MiniApp chat (Parvati webapp chat/members/admin/DM):
+    // one entry for core_api /v1/chat/* — op history|send|delete|
+    // react|read|members|ban|unban|dm, args flat JSON, result JSON.
+    // Caller (backend gateway) has already authenticated the MiniApp
+    // user; user_id here is that user, checked for chat admin on
+    // ban/unban and for membership-known chats on send/history.
+    bool apiChat(const std::string& op, const Json& args, Json& out,
+                 std::string& error);
 
     // Pure /speedtest helpers (no I/O; unit-tested in
     // dispatcher_test.cpp): Mbps from a byte count + elapsed seconds,
@@ -1471,6 +1549,34 @@ private:
     void onLogger(const CommandContext& ctx);
     void onRestart(const CommandContext& ctx);
     // Handlers: RTMP.
+    // --- TODO1 group D (optional locales/moderation/etc) ---
+    void onModeration(const CommandContext& ctx);
+    void onWelcome(const CommandContext& ctx);
+    void onNotes(const CommandContext& ctx);
+    void onFilters(const CommandContext& ctx);
+    void onChatbot(const CommandContext& ctx);
+    void onInbox(const CommandContext& ctx);
+    void onVoteChat(const CommandContext& ctx);
+    void onAntispam(const CommandContext& ctx);
+    void onCompanion(const CommandContext& ctx);  // skippage/magic/profanity
+    void onProgramme(const CommandContext& ctx);  // Music163 programme
+    void onGuest(const CommandContext& ctx);      // Music163 guest info
+    // Plain group text hooks: #note, keyword filters, addressed
+    // chatbot. True when consumed. (Privacy mode: plain text only
+    // reaches the bot when it is admin or privacy is off.)
+    bool handlePlainGroupText(const TgMessage& msg);
+    // DM chatbot text (when /chatbot on). True when consumed.
+    bool handleChatbotText(const TgMessage& msg);
+    std::string chatLang(int64_t chat_id);
+    std::string trChat(int64_t chat_id, const std::string& key);
+    int64_t moderationTarget(const CommandContext& ctx,
+                             std::string& rest_args);
+    void noteRateDenial(const CommandContext& ctx);  // anti-spam
+    bool callbackRateLimited(const TgCallbackQuery& cq);
+    void scheduleRevert(int64_t chat_id, const std::string& kind,
+                        int seconds);
+    void tickReverts();
+    static int parseDurationSec(const std::string& s);
     void onSetRtmp(const CommandContext& ctx);
     void onStream(const CommandContext& ctx);
     void onStreamStop(const CommandContext& ctx);
@@ -1612,6 +1718,17 @@ private:
     std::set<std::string> inline_cache_inflight_;
     std::map<std::string, std::chrono::steady_clock::time_point>
         inline_cache_failures_;
+    // TODO1-D state (main thread only): timed pause/mute reverts
+    // (chat -> (kind, deadline)), callback dedupe/budget, anti-spam
+    // rate-denial windows (user -> denial timestamps).
+    std::map<int64_t, std::pair<std::string,
+             std::chrono::steady_clock::time_point>> reverts_;
+    std::map<std::string, std::chrono::steady_clock::time_point>
+        cb_last_;
+    std::map<std::string, std::vector<
+             std::chrono::steady_clock::time_point>> cb_budget_;
+    std::map<int64_t, std::vector<
+             std::chrono::steady_clock::time_point>> spam_denials_;
     std::atomic<bool> bg_stop_{false};
     std::thread bg_thread_;
 };

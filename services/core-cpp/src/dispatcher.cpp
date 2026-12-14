@@ -25,6 +25,7 @@
 #include "rich_message.hpp"  // Rich Messages engine (TDLib only)
 #include "rich_ui.hpp"       // production rich cards (tables/details/badges)
 #include "telemetry.hpp"
+#include "locales.hpp"
 
 namespace parlay {
 namespace {
@@ -578,6 +579,38 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onUpload(c); });
     add({"import"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onImport(c); });
+    // TODO1 group D: moderation, welcome/notes/filters, chatbot,
+    // inbox, thread voting, anti-spam, companion, programme, guest.
+    add({"warn", "warnings", "resetwarn", "ban", "unban", "kick",
+         "promote", "demote", "pin", "unpin", "purge"},
+        Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onModeration(c); });
+    add({"welcome"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onWelcome(c); });
+    add({"save", "get", "notes", "clearnote"}, Scope::Group,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onNotes(c); });
+    add({"filter", "filters", "stopfilter", "clearfilters"},
+        Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onFilters(c); });
+    add({"chatbot", "gchatbot", "resetbot", "clearchat"}, Scope::Any,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onChatbot(c); });
+    add({"inbox", "myinbox"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onInbox(c); });
+    add({"votechat"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onVoteChat(c); });
+    add({"antispam"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onAntispam(c); });
+    add({"skippage", "magic", "profanity", "addwhitelist",
+         "rmwhitelist", "listwhitelist"},
+        Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onCompanion(c); });
+    add({"programme", "program", "podcast"}, Scope::Any,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onProgramme(c); });
+    add({"guest"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onGuest(c); });
     // RTMP.
     add({"setrtmp"}, Scope::Private, Perm::Everyone,
         [this](const CommandContext& c) { onSetRtmp(c); });
@@ -821,6 +854,25 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 ctx.message.message_id = 0;
                 ctx.command = "start";
                 replyHtml(ctx, ui_texts::fmt(ui_texts::kSudoJoined, {{"user", ui_texts::htmlEscape(u.first_name)}}));
+            } else if (!u.is_bot) {
+                // TODO1-D welcome (Parvati): per-chat on/off/custom.
+                auto w = store_.get("welcome:" +
+                                    std::to_string(msg.chat.id));
+                if (w && *w != "off") {
+                    CommandContext ctx;
+                    ctx.message = msg;
+                    ctx.message.message_id = 0;
+                    ctx.command = "welcome";
+                    std::string text = *w == "on"
+                                           ? trChat(msg.chat.id, "welcome")
+                                           : *w;
+                    size_t pos = text.find("{user}");
+                    if (pos != std::string::npos)
+                        text.replace(pos, 6, u.first_name.empty()
+                                                 ? "there"
+                                                 : u.first_name);
+                    reply(ctx, text);
+                }
             }
         }
     }
@@ -1010,6 +1062,64 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         replyKb(ctx, ui_texts::deleteConfirmTrackText(path),
                 ui_texts::deleteConfirmKeyboard(path));
         return;
+    }
+    // TODO1-D DM plain text: daslui vote submission (Spotify link
+    // -> voting chat/thread card) and the AI chatbot, before the
+    // start-card fallback.
+    if (msg.chat.type == "private" && !text0.empty() &&
+        text0.front() != '/') {
+        if (auto vc = store_.get("votechat");
+            vc && text0.find("open.spotify.com/track/") !=
+                      std::string::npos) {
+            size_t a = text0.find("open.spotify.com/track/") + 23;
+            std::string tid;
+            for (size_t i = a; i < text0.size() &&
+                               (std::isalnum((unsigned char)text0[i]));
+                 ++i)
+                tid += text0[i];
+            int64_t vchat = 0, vthread = 0;
+            size_t colon = vc->find(':');
+            try {
+                vchat = std::stoll(vc->substr(0, colon));
+                if (colon != std::string::npos)
+                    vthread = std::stoll(vc->substr(colon + 1));
+            } catch (...) {
+            }
+            if (!tid.empty() && vchat != 0) {
+                store_.set("vote:spotify:" + tid, std::to_string(vchat));
+                InlineKeyboard kb = {{
+                    InlineButton::callback(
+                        "Accept", "pl:vote:approve:spotify:" + tid,
+                        ButtonStyle::Success),
+                    InlineButton::callback(
+                        "Decline", "pl:vote:decline:spotify:" + tid,
+                        ButtonStyle::Danger),
+                }};
+                std::string err;
+                int64_t sent = tg_.sendMessageHtmlThread(
+                    vchat,
+                    "Vote: queue this track?\nhttps://open.spotify.com/track/" +
+                        tid + "\nRequested by " +
+                        ui_texts::htmlEscape(displayName(msg.from)),
+                    kb, vthread, &err);
+                CommandContext ctx;
+                ctx.message = msg;
+                ctx.command = "votechat";
+                reply(ctx, sent > 0
+                               ? "Sent to the voting chat — first "
+                                 "voter decides."
+                               : "Could not post to the voting chat: " +
+                                     err);
+                return;
+            }
+        }
+        if (handleChatbotText(msg)) return;
+    }
+    // TODO1-D plain group text: #notes, keyword filters, addressed
+    // chatbot (needs admin/privacy-off for plain text to arrive).
+    if ((msg.chat.type == "group" || msg.chat.type == "supergroup") &&
+        !text0.empty() && text0.front() != '/') {
+        if (handlePlainGroupText(msg)) return;
     }
     // In a DM, any non-command text gets the start card (§2, Tina).
     if (msg.chat.type == "private" &&
@@ -1329,6 +1439,7 @@ bool Dispatcher::checkRateLimit(const CommandContext& ctx) {
                              ? "Rate limit exceeded, try again shortly."
                              : d.reason;
     reply(ctx, reason);
+    noteRateDenial(ctx);  // TODO1-D anti-spam escalation
     return false;
 }
 
@@ -3042,6 +3153,7 @@ void Dispatcher::tickProgressCards() {
 }
 
 void Dispatcher::processPendingWork() {
+    tickReverts();  // TODO1-D timed pause/mute
     std::vector<std::function<void()>> work;
     {
         std::lock_guard<std::mutex> lk(work_mu_);
@@ -3724,6 +3836,28 @@ void Dispatcher::onStart(const CommandContext& ctx) {
                 ui_texts::helpMenuKeyboard());
         return;
     }
+    // feel-me inbox deep link: /start inbox_<nick> (TODO1-D).
+    if (arg.rfind("inbox_", 0) == 0) {
+        auto target = store_.get("inboxtok:" + arg.substr(6));
+        if (target) {
+            int64_t target_id = 0;
+            try { target_id = std::stoll(*target); } catch (...) {}
+            if (target_id == uid) {
+                reply(ctx, "That is your own inbox link.");
+                return;
+            }
+            if (target_id != 0) {
+                store_.set("sharetarget:" + std::to_string(uid),
+                           std::to_string(target_id));
+                reply(ctx, "Send one song (audio/voice) and it will "
+                           "reach this person anonymously. Send "
+                           "\"cancel\" to stop.");
+                return;
+            }
+        }
+        reply(ctx, "That inbox link is off or expired.");
+        return;
+    }
     // Share deep link: /start share_<token> (share-rust mints
     // share_…) — also accept the hyphen form the inventory writes.
     if (arg.rfind("share_", 0) == 0 || arg.rfind("share-", 0) == 0) {
@@ -4380,9 +4514,16 @@ void Dispatcher::onPause(const CommandContext& ctx) {
         else
             replyHtml(ctx, state_line);
     }
+    // TODO1-D timed pause: /pause 5m auto-resumes (Arc room_state).
+    int secs = parseDurationSec(trim(ctx.args));
+    if (secs > 0) {
+        scheduleRevert(vcTarget(ctx), "pause", secs);
+        reply(ctx, "Auto-resume in " + trim(ctx.args) + ".");
+    }
 }
 
 void Dispatcher::onResume(const CommandContext& ctx) {
+    reverts_.erase(vcTarget(ctx));  // manual resume cancels auto-revert
     if (!canManageVc(ctx)) return;
     if (!callActive(vcTarget(ctx))) {
         reply(ctx, "Nothing is playing.");
@@ -5380,6 +5521,16 @@ void Dispatcher::onMute(const CommandContext& ctx) {
         return;
     }
     replyHtml(ctx, mute ? ui_texts::kCtlMuted : ui_texts::kCtlUnmuted);
+    // TODO1-D timed mute: /mute 30s auto-unmutes.
+    if (mute) {
+        int secs = parseDurationSec(trim(ctx.args));
+        if (secs > 0) {
+            scheduleRevert(chat, "mute", secs);
+            reply(ctx, "Auto-unmute in " + trim(ctx.args) + ".");
+        }
+    } else {
+        reverts_.erase(chat);
+    }
 }
 
 void Dispatcher::onJoin(const CommandContext& ctx) {
@@ -7430,22 +7581,30 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
 }
 
 void Dispatcher::onLang(const CommandContext& ctx) {
+    // TODO1-D locales 13 (NoxBeats set). Core control strings are
+    // localized; untranslated card text falls back to English.
     auto args = splitArgs(ctx.args);
     int64_t chat = vcTarget(ctx);
     ui_texts::ChatSettings s = settingsFor(chat);
     std::string degraded = settingsLive(chat) ? "" : kSettingsDegradedSuffix;
     if (args.empty()) {
-        reply(ctx, "Current language: " + s.language +
-                       ". This build ships English only; /lang <code> "
-                       "stores your choice for when more locales land." +
+        std::string list;
+        for (auto& c : locales::codes())
+            list += (list.empty() ? "" : ", ") + c + " (" +
+                    locales::name(c) + ")";
+        reply(ctx, "Current language: " + s.language + " (" +
+                       locales::name(s.language) +
+                       ").\nAvailable: " + list +
+                       "\nUsage: /lang <code>. Core control replies "
+                       "use it; untranslated cards stay English." +
                        degraded);
         return;
     }
     std::string code = lowerStr(args[0]);
-    if (code != "en") {
+    if (!locales::supported(code)) {
         reply(ctx, "Language \"" + code +
-                       "\" is not shipped in this build (English only). "
-                       "Your choice was not stored.");
+                       "\" is not one of the 13 shipped locales. "
+                       "Run /lang for the list.");
         return;
     }
     if (!adminCheck(ctx)) return;
@@ -7454,7 +7613,11 @@ void Dispatcher::onLang(const CommandContext& ctx) {
                    "is unreachable. Your change was not stored.");
         return;
     }
-    reply(ctx, "Language set to " + code + ".");
+    std::string text = locales::tr(code, "lang_set");
+    size_t pos = text.find("{name}");
+    if (pos != std::string::npos)
+        text.replace(pos, 6, locales::name(code));
+    reply(ctx, text);
 }
 
 void Dispatcher::onAdminmode(const CommandContext& ctx) {
@@ -8707,7 +8870,12 @@ void Dispatcher::onMenu(const CommandContext& ctx) {
 }
 
 void Dispatcher::onId(const CommandContext& ctx) {
-    replyHtml(ctx, ui_texts::idText(ctx.message.chat.id, 0));
+    // daslui /id incl. thread id (TODO1-D).
+    std::string text = ui_texts::idText(ctx.message.chat.id, 0);
+    text += "\nYour ID: " + std::to_string(ctx.message.from.id);
+    if (ctx.message.thread_id != 0)
+        text += "\nThread ID: " + std::to_string(ctx.message.thread_id);
+    replyHtml(ctx, text);
 }
 
 void Dispatcher::onKeyboard(const CommandContext& ctx) {
@@ -10204,6 +10372,7 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         answerCb(cq, "🖐️", false);
         return;
     }
+    if (callbackRateLimited(cq)) return;  // TODO1-D
     // Parlay companion callbacks: opaque owner-bound p:<token>.
     if (cq.data.rfind("p:", 0) == 0 && cq.data.size() > 2) {
         if (cq.chat_id < 0) noteLastChat(cq.from.id, cq.chat_id);
@@ -16060,5 +16229,959 @@ void Dispatcher::cbListenRoom(const TgCallbackQuery& cq,
         answerCb(cq, "Room action failed.", true);
     }
 }
+
+
+// --- TODO1 group D ---------------------------------------------------
+// Optional surfaces from FEATURE-GAP-AUDIT-2026-12-13 / NOT-ADDED:
+// locales 13, Parvati moderation + welcome/notes/filters + AI
+// chatbot, rustify companion controls, Music163 guest/programme,
+// anti-spam, feel-me inbox, daslui thread voting, timed pause/mute
+// revert, callback rate limiting. MiniApp chat API is apiChat below.
+
+std::string Dispatcher::chatLang(int64_t chat_id) {
+    std::string code = settingsFor(chat_id).language;
+    return locales::supported(code) ? code : "en";
+}
+std::string Dispatcher::trChat(int64_t chat_id, const std::string& key) {
+    return locales::tr(chatLang(chat_id), key);
+}
+
+int Dispatcher::parseDurationSec(const std::string& s0) {
+    std::string s = lowerStr(trim(s0));
+    if (s.empty()) return -1;
+    int mult = 1;
+    char last = s.back();
+    if (last == 's') s.pop_back();
+    else if (last == 'm') { mult = 60; s.pop_back(); }
+    else if (last == 'h') { mult = 3600; s.pop_back(); }
+    if (!isDigits(s)) return -1;
+    long v = std::stol(s) * mult;
+    if (v <= 0 || v > 86400) return -1;
+    return static_cast<int>(v);
+}
+
+void Dispatcher::scheduleRevert(int64_t chat_id, const std::string& kind,
+                                int seconds) {
+    reverts_[chat_id] = {kind, std::chrono::steady_clock::now() +
+                                   std::chrono::seconds(seconds)};
+}
+
+void Dispatcher::tickReverts() {
+    auto now = std::chrono::steady_clock::now();
+    std::vector<std::pair<int64_t, std::string>> due;
+    for (auto it = reverts_.begin(); it != reverts_.end();) {
+        if (it->second.second <= now) {
+            due.emplace_back(it->first, it->second.first);
+            it = reverts_.erase(it);
+        } else ++it;
+    }
+    for (auto& [chat, kind] : due) {
+        CommandContext ctx;
+        ctx.message.chat.id = chat;
+        ctx.message.message_id = 0;
+        if (kind == "pause") {
+            ctx.command = "resume";
+            IpcResult r = ipc_.post(
+                "resume", Json::objectOf({{"chat_id", Json(chat)}}), 15);
+            if (r.ok) reply(ctx, trChat(chat, "resumed"));
+        } else if (kind == "mute") {
+            ctx.command = "unmute";
+            std::string err;
+            if (muteVoice(chat, false, err))
+                reply(ctx, trChat(chat, "unmuted"));
+        }
+    }
+}
+
+// Anti-spam (tmb-rust >5/60s auto-ban, adapted): the source counted
+// raw downloader requests; counting raw music commands would ban
+// normal group use, so the counted event is a rate-limit DENIAL —
+// >5 denials in 60s = hammering past the limiter. Owner/sudo exempt.
+// Ban = persistent blacklist (existing /unblacklist lifts it).
+void Dispatcher::noteRateDenial(const CommandContext& ctx) {
+    int64_t user = ctx.message.from.id;
+    if (user == 0 || isOwner(user) || isSudo(user)) return;
+    if (store_.get("antispam:off")) return;
+    // Chat admins are exempt (they moderate, they do not get
+    // auto-blacklisted for bursting commands in their own group).
+    auto admins = cachedAdmins(ctx.message.chat.id);
+    if (std::find(admins.begin(), admins.end(), user) != admins.end())
+        return;
+    auto now = std::chrono::steady_clock::now();
+    auto& v = spam_denials_[user];
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [&](auto t) { return now - t > std::chrono::seconds(60); }),
+            v.end());
+    v.push_back(now);
+    if (v.size() > 5) {
+        v.clear();
+        store_.sadd("bl_users", std::to_string(user));
+        reply(ctx, "Anti-spam: you kept sending commands past the rate "
+                   "limit, so you are now blacklisted. An admin can lift "
+                   "it with /unblacklist.");
+        logToLogger("Anti-spam blacklisted user " + std::to_string(user));
+    }
+}
+
+void Dispatcher::onAntispam(const CommandContext& ctx) {
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off") {
+        store_.set("antispam:off", "1");
+        reply(ctx, "Anti-spam off.");
+    } else if (a == "on") {
+        store_.del("antispam:off");
+        reply(ctx, "Anti-spam on: more than 5 rate-limit denials in "
+                   "60s blacklists the sender (owner/sudo exempt).");
+    } else {
+        reply(ctx, std::string("Anti-spam is ") +
+                       (store_.get("antispam:off") ? "off" : "on") +
+                       ". Usage: /antispam on|off");
+    }
+}
+
+// Callback rate limiting (Parvati 3s dedupe user+chat; rustify
+// per-action budgets): identical tap (user+chat+data) inside 800ms
+// is a double-tap and drops; >20 taps/10s per user+domain drops.
+// Dropped taps still answer (toast), never spin.
+bool Dispatcher::callbackRateLimited(const TgCallbackQuery& cq) {
+    // Retry taps are intentional re-taps after state changes
+    // (dl:retry Check Again), never double-tap spam.
+    if (cq.data.find(":retry:") != std::string::npos) return false;
+    auto now = std::chrono::steady_clock::now();
+    std::string key = std::to_string(cq.from.id) + ":" +
+                      std::to_string(cq.chat_id) + ":" + cq.data;
+    auto it = cb_last_.find(key);
+    if (it != cb_last_.end() &&
+        now - it->second < std::chrono::milliseconds(800)) {
+        answerCb(cq, "Slow down — that tap was already handled.");
+        return true;
+    }
+    cb_last_[key] = now;
+    if (cb_last_.size() > 4096) cb_last_.clear();
+    std::string domain = cq.data;
+    size_t a = domain.find(':');
+    size_t b = a == std::string::npos ? a : domain.find(':', a + 1);
+    if (b != std::string::npos) domain = domain.substr(0, b);
+    std::string bkey = std::to_string(cq.from.id) + ":" + domain;
+    auto& v = cb_budget_[bkey];
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [&](auto t) { return now - t > std::chrono::seconds(10); }),
+            v.end());
+    v.push_back(now);
+    if (v.size() > 20) {
+        answerCb(cq, "Too many taps — wait a few seconds.", true);
+        return true;
+    }
+    return false;
+}
+
+// Target of a moderation command: replied-to sender, else first arg
+// as id/@username. rest_args gets the remaining text (reason/title).
+int64_t Dispatcher::moderationTarget(const CommandContext& ctx,
+                                     std::string& rest_args) {
+    rest_args = trim(ctx.args);
+    if (ctx.message.has_reply_to && ctx.message.reply_from_id != 0)
+        return ctx.message.reply_from_id;
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) return 0;
+    int64_t id = tg_.getChatId(args[0]);
+    if (id == 0) return 0;
+    size_t pos = ctx.args.find(args[0]);
+    rest_args = pos == std::string::npos
+                    ? ""
+                    : trim(ctx.args.substr(pos + args[0].size()));
+    return id;
+}
+
+void Dispatcher::onModeration(const CommandContext& ctx) {
+    const std::string& cmd = ctx.command;
+    int64_t chat = ctx.message.chat.id;
+    if (isPrivate(ctx)) {
+        reply(ctx, "Moderation commands work in a group.");
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (cmd == "pin" || cmd == "unpin") {
+        if (!ctx.message.has_reply_to || ctx.message.reply_to_message_id == 0) {
+            reply(ctx, "Reply to the message to " + cmd + ".");
+            return;
+        }
+        std::string err;
+        bool ok = tg_.pinMessage(chat, ctx.message.reply_to_message_id,
+                                 cmd == "unpin", &err);
+        reply(ctx, ok ? (cmd == "pin" ? "Pinned." : "Unpinned.")
+                      : "Could not " + cmd + ": " + err +
+                            " (I need pin rights).");
+        return;
+    }
+    if (cmd == "purge") {
+        // Delete from the replied-to message up to this command
+        // (TDLib ids are not contiguous; deleteMessages ignores
+        // unknown ids). Capped at 500 ids per purge.
+        if (!ctx.message.has_reply_to || ctx.message.reply_to_message_id == 0) {
+            reply(ctx, "Reply to the first message to purge from.");
+            return;
+        }
+        int64_t from = ctx.message.reply_to_message_id;
+        int64_t to = ctx.message.message_id;
+        if (to < from) std::swap(from, to);
+        if (to - from > 500) from = to - 500;
+        std::vector<int64_t> ids;
+        for (int64_t i = from; i <= to; ++i) ids.push_back(i);
+        std::string err;
+        bool ok = tg_.deleteMessages(chat, ids, &err);
+        reply(ctx, ok ? "Purged messages in that range (unknown ids "
+                        "are skipped by Telegram)."
+                      : "Purge failed: " + err);
+        return;
+    }
+    std::string rest;
+    int64_t target = moderationTarget(ctx, rest);
+    if (target == 0) {
+        reply(ctx, "Usage: /" + cmd +
+                       " (reply to a message, or /" + cmd +
+                       " <user id|@username>)");
+        return;
+    }
+    if (target == bot_id_ || isOwner(target)) {
+        reply(ctx, "I will not moderate the owner or myself.");
+        return;
+    }
+    std::string name = tg_.getUserMention(target);
+    auto fill = [&](const std::string& key, const std::string& count) {
+        std::string t = trChat(chat, key);
+        size_t p = t.find("{user}");
+        if (p != std::string::npos) t.replace(p, 6, name);
+        p = t.find("{count}");
+        if (p != std::string::npos) t.replace(p, 7, count);
+        return t;
+    };
+    std::string err;
+    if (cmd == "warn") {
+        std::string key = "warn:" + std::to_string(chat) + ":" +
+                          std::to_string(target);
+        int count = 1;
+        if (auto cur = store_.get(key)) {
+            try { count = std::stoi(*cur) + 1; } catch (...) {}
+        }
+        store_.set(key, std::to_string(count));
+        reply(ctx, fill("warned", std::to_string(count)) +
+                       (rest.empty() ? "" : " Reason: " + rest));
+        if (count >= 3) {
+            store_.del(key);
+            if (tg_.setMemberStatus(chat, target, "kick", 0, &err))
+                reply(ctx, fill("kicked", "") + " (3 warnings)");
+        }
+        return;
+    }
+    if (cmd == "warnings") {
+        auto cur = store_.get("warn:" + std::to_string(chat) + ":" +
+                              std::to_string(target));
+        reply(ctx, name + " has " + (cur ? *cur : std::string("0")) +
+                       "/3 warnings here.");
+        return;
+    }
+    if (cmd == "resetwarn") {
+        store_.del("warn:" + std::to_string(chat) + ":" +
+                   std::to_string(target));
+        reply(ctx, "Warnings cleared for " + name + ".");
+        return;
+    }
+    // ban [duration] | unban | kick | promote | demote
+    int64_t until = 0;
+    if (cmd == "ban" && !rest.empty()) {
+        int secs = parseDurationSec(splitArgs(rest)[0]);
+        if (secs > 0) until = static_cast<int64_t>(std::time(nullptr)) + secs;
+    }
+    if (tg_.setMemberStatus(chat, target, cmd, until, &err)) {
+        if (cmd == "ban") reply(ctx, fill("banned", ""));
+        else if (cmd == "kick") reply(ctx, fill("kicked", ""));
+        else if (cmd == "unban") reply(ctx, "Unbanned " + name + ".");
+        else if (cmd == "promote") reply(ctx, "Promoted " + name + " to admin.");
+        else if (cmd == "demote") reply(ctx, "Demoted " + name + ".");
+    } else {
+        reply(ctx, "Could not " + cmd + " " + name + ": " + err +
+                       " (I need the matching admin right).");
+    }
+}
+
+void Dispatcher::onWelcome(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string args = trim(ctx.args);
+    std::string low = lowerStr(args);
+    std::string key = "welcome:" + std::to_string(chat);
+    if (args.empty()) {
+        auto cur = store_.get(key);
+        reply(ctx, std::string("Welcome is ") +
+                       (cur && *cur != "off" ? "on" : "off") +
+                       ". Usage: /welcome on|off|preview|set <text with {user}>");
+        return;
+    }
+    if (low == "preview") {
+        auto cur = store_.get(key);
+        std::string text = (cur && *cur != "off" && *cur != "on")
+                               ? *cur
+                               : trChat(chat, "welcome");
+        size_t p = text.find("{user}");
+        if (p != std::string::npos)
+            text.replace(p, 6, displayName(ctx.message.from));
+        reply(ctx, text);
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (low == "on") { store_.set(key, "on"); reply(ctx, "Welcome on."); }
+    else if (low == "off") { store_.set(key, "off"); reply(ctx, "Welcome off."); }
+    else if (low.rfind("set ", 0) == 0) {
+        store_.set(key, trim(args.substr(4)));
+        reply(ctx, "Welcome text saved. {user} is replaced with the "
+                   "new member's name.");
+    } else reply(ctx, "Usage: /welcome on|off|preview|set <text>");
+}
+
+void Dispatcher::onNotes(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string hash = "notes:" + std::to_string(chat);
+    if (ctx.command == "notes") {
+        auto all = store_.hgetall(hash);
+        if (all.empty()) { reply(ctx, "No notes saved here."); return; }
+        std::string out = "Notes:";
+        for (auto& [k, v] : all) out += "\n#" + k;
+        reply(ctx, out + "\nSend #name to show one, or /get name.");
+        return;
+    }
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) {
+        reply(ctx, "Usage: /save <name> <text> · /get <name> · "
+                   "/notes · /clearnote <name>");
+        return;
+    }
+    std::string name = lowerStr(args[0]);
+    if (!name.empty() && name[0] == '#') name = name.substr(1);
+    if (ctx.command == "get") {
+        auto v = store_.hget(hash, name);
+        reply(ctx, v ? *v : "No note named #" + name + ".");
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (ctx.command == "clearnote") {
+        store_.hdel(hash, name);
+        reply(ctx, "Note #" + name + " deleted.");
+        return;
+    }
+    // /save name text...
+    size_t pos = ctx.args.find(args[0]);
+    std::string text = pos == std::string::npos
+                           ? ""
+                           : trim(ctx.args.substr(pos + args[0].size()));
+    if (text.empty()) { reply(ctx, "Usage: /save <name> <text>"); return; }
+    store_.hset(hash, name, text);
+    reply(ctx, "Saved note #" + name + ".");
+}
+
+void Dispatcher::onFilters(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string hash = "filters:" + std::to_string(chat);
+    if (ctx.command == "filters") {
+        auto all = store_.hgetall(hash);
+        if (all.empty()) { reply(ctx, "No keyword filters here."); return; }
+        std::string out = "Filters (keyword → auto-reply):";
+        for (auto& [k, v] : all) out += "\n• " + k;
+        reply(ctx, out);
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (ctx.command == "clearfilters") {
+        for (auto& [k, v] : store_.hgetall(hash)) store_.hdel(hash, k);
+        reply(ctx, "All filters cleared.");
+        return;
+    }
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) {
+        reply(ctx, "Usage: /filter <keyword> <reply text> · /filters · "
+                   "/stopfilter <keyword> · /clearfilters");
+        return;
+    }
+    std::string kw = lowerStr(args[0]);
+    if (ctx.command == "stopfilter") {
+        store_.hdel(hash, kw);
+        reply(ctx, "Filter \"" + kw + "\" removed.");
+        return;
+    }
+    size_t pos = ctx.args.find(args[0]);
+    std::string text = pos == std::string::npos
+                           ? ""
+                           : trim(ctx.args.substr(pos + args[0].size()));
+    if (text.empty()) { reply(ctx, "Usage: /filter <keyword> <reply text>"); return; }
+    store_.hset(hash, kw, text);
+    reply(ctx, "Filter set: when a message contains \"" + kw +
+                   "\" I reply with that text. (Plain text reaches me "
+                   "only if I am admin or privacy mode is off.)");
+}
+
+void Dispatcher::onChatbot(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string a = lowerStr(trim(ctx.args));
+    if (ctx.command == "resetbot" || ctx.command == "clearchat") {
+        IpcResult r = ipc_.post("ai.reset",
+                                Json::objectOf({{"chat_id", Json(chat)},
+                                                {"user_id", Json(ctx.message.from.id)}}),
+                                10);
+        reply(ctx, r.ok ? "Chatbot memory cleared for this chat."
+                        : "Could not clear: " + r.error_message);
+        return;
+    }
+    std::string key = std::string(ctx.command == "gchatbot"
+                                      ? "gchatbot:"
+                                      : "chatbot:") +
+                      std::to_string(chat);
+    if (a.empty()) {
+        reply(ctx, std::string("AI chatbot is ") +
+                       (store_.get(key) ? "on" : "off") + " here. Usage: /" +
+                       ctx.command + " on|off" +
+                       (ctx.command == "gchatbot"
+                            ? " (group: I answer when mentioned or replied to)"
+                            : " (DM: I answer plain messages)"));
+        return;
+    }
+    if (!isPrivate(ctx) && !adminCheck(ctx)) return;
+    if (a == "on") { store_.set(key, "1"); reply(ctx, "AI chatbot on."); }
+    else if (a == "off") { store_.del(key); reply(ctx, "AI chatbot off."); }
+    else reply(ctx, "Usage: /" + ctx.command + " on|off");
+}
+
+bool Dispatcher::handleChatbotText(const TgMessage& msg) {
+    bool dm = msg.chat.type == "private";
+    std::string key = std::string(dm ? "chatbot:" : "gchatbot:") +
+                      std::to_string(msg.chat.id);
+    if (!store_.get(key)) return false;
+    if (!dm) {
+        // Group: only when addressed — @bot mention or reply to me.
+        std::string low = lowerStr(msg.text);
+        bool mentioned = !bot_username_.empty() &&
+                         low.find("@" + lowerStr(bot_username_)) !=
+                             std::string::npos;
+        bool reply_to_me = msg.has_reply_to && bot_id_ != 0 &&
+                           msg.reply_from_id == bot_id_;
+        if (!mentioned && !reply_to_me) return false;
+    }
+    CommandContext ctx;
+    ctx.message = msg;
+    ctx.command = "chatbot";
+    IpcResult r = ipc_.post("ai.chat",
+                            Json::objectOf({{"chat_id", Json(msg.chat.id)},
+                                            {"user_id", Json(msg.from.id)},
+                                            {"text", Json(msg.text)}}),
+                            60);
+    if (!r.ok) {
+        reply(ctx, "Chatbot unavailable: " + r.error_message);
+        return true;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty()
+                   ? text->asString()
+                   : "I have nothing to say to that.");
+    return true;
+}
+
+// Plain group text: #note trigger, keyword filters, addressed
+// chatbot. Order: note > filter > chatbot.
+bool Dispatcher::handlePlainGroupText(const TgMessage& msg) {
+    std::string text = trim(msg.text);
+    if (text.empty() || text[0] == '/') return false;
+    CommandContext ctx;
+    ctx.message = msg;
+    ctx.command = "notes";
+    if (text[0] == '#') {
+        std::string name = lowerStr(splitArgs(text.substr(1)).empty()
+                                        ? ""
+                                        : splitArgs(text.substr(1))[0]);
+        auto v = store_.hget("notes:" + std::to_string(msg.chat.id), name);
+        if (v) { reply(ctx, *v); return true; }
+    }
+    std::string low = lowerStr(text);
+    for (auto& [kw, reply_text] :
+         store_.hgetall("filters:" + std::to_string(msg.chat.id))) {
+        if (low.find(kw) != std::string::npos) {
+            ctx.command = "filter";
+            reply(ctx, reply_text);
+            return true;
+        }
+    }
+    return handleChatbotText(msg);
+}
+
+// feel-me person inbox: a stable nickname link; opening it arms the
+// existing anonymous share-target flow. /inbox off rotates it away.
+void Dispatcher::onInbox(const CommandContext& ctx) {
+    int64_t user = ctx.message.from.id;
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off" || a == "rotate") {
+        if (auto old = store_.get("inboxnick:" + std::to_string(user)))
+            store_.del("inboxtok:" + *old);
+        store_.del("inboxnick:" + std::to_string(user));
+        if (a == "off") {
+            reply(ctx, "Your inbox link is off. /inbox makes a new one.");
+            return;
+        }
+    }
+    auto nick = store_.get("inboxnick:" + std::to_string(user));
+    if (!nick) {
+        nick = mintRunId();
+        store_.set("inboxnick:" + std::to_string(user), *nick);
+        store_.set("inboxtok:" + *nick, std::to_string(user));
+    }
+    reply(ctx, "Your anonymous music inbox:\nhttps://t.me/" +
+                   bot_username_ + "?start=inbox_" + *nick +
+                   "\nAnyone opening it can send you one song "
+                   "anonymously; you can give feedback or report "
+                   "(report blocks the sender). /inbox rotate makes a "
+                   "new link, /inbox off disables it.");
+}
+
+// daslui thread voting: /votechat here (in the voting chat/thread)
+// or /votechat off. DM Spotify links then post an Accept/Decline
+// card into that chat/thread; first voter decides (existing cbVote).
+void Dispatcher::onVoteChat(const CommandContext& ctx) {
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off") {
+        store_.del("votechat");
+        reply(ctx, "Thread voting off.");
+        return;
+    }
+    if (a == "here") {
+        if (!adminCheck(ctx)) return;
+        store_.set("votechat", std::to_string(ctx.message.chat.id) + ":" +
+                                   std::to_string(ctx.message.thread_id));
+        reply(ctx, "Voting chat set to this chat" +
+                       (ctx.message.thread_id
+                            ? " thread " +
+                                  std::to_string(ctx.message.thread_id)
+                            : std::string()) +
+                       ". DM me a Spotify track link and it will be "
+                       "posted here for an Accept/Decline vote.");
+        return;
+    }
+    auto cur = store_.get("votechat");
+    reply(ctx, cur ? "Voting chat: " + *cur +
+                         " (chat:thread). /votechat here|off"
+                   : "Thread voting is off. Run /votechat here inside "
+                     "the voting chat or thread.");
+}
+
+// rustify companion controls -> backend spotify.* actions.
+void Dispatcher::onCompanion(const CommandContext& ctx) {
+    std::string action;
+    Json body = Json::objectOf({{"user_id", Json(ctx.message.from.id)}});
+    std::string args = trim(ctx.args);
+    if (ctx.command == "skippage") action = "spotify.skippage";
+    else if (ctx.command == "magic") action = "spotify.magic";
+    else if (ctx.command == "profanity") action = "spotify.profanity";
+    else {
+        action = "spotify.whitelist";
+        std::string verb = ctx.command == "addwhitelist" ? "add"
+                           : ctx.command == "rmwhitelist" ? "remove"
+                                                           : "list";
+        args = verb + (args.empty() ? "" : " " + args);
+    }
+    if (!args.empty()) body.set("args", Json(args));
+    IpcResult r = ipc_.post(action, body, 30);
+    if (!r.ok) {
+        reply(ctx, "Companion unavailable: " + r.error_message);
+        return;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty() ? text->asString()
+                                                 : "Done.");
+}
+
+// Music163 programme/podcast (dj radio programmes).
+void Dispatcher::onProgramme(const CommandContext& ctx) {
+    std::string q = trim(ctx.args);
+    if (q.empty()) {
+        reply(ctx, "Usage: /programme <search words> — NetEase DJ "
+                   "radio programmes/podcasts.");
+        return;
+    }
+    IpcResult r = ipc_.post("netease.programme",
+                            Json::objectOf({{"query", Json(q)},
+                                            {"limit", Json(10)}}),
+                            30);
+    if (!r.ok) {
+        reply(ctx, "Programme search failed: " + r.error_message);
+        return;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty()
+                   ? text->asString()
+                   : "No programmes found.");
+}
+
+// Music163 guest mode: Bot API guest queries have no TDLib update in
+// this core (the bot session is TDLib, not Bot API polling), so the
+// honest surface is inline mode, which covers the same use.
+void Dispatcher::onGuest(const CommandContext& ctx) {
+    reply(ctx, "Guest queries are a Bot API surface; this bot runs on "
+               "TDLib, which does not deliver guest queries. The same "
+               "use works through inline mode: type @" + bot_username_ +
+               " <song> in any chat to search and send a track, or "
+               "@" + bot_username_ + " np for now playing.");
+}
+
+// MiniApp chat/members/admin/DM (Parvati webapp.rs chat client).
+bool Dispatcher::apiChat(const std::string& op, const Json& args,
+                         Json& out, std::string& error) {
+    auto getI = [&](const char* k) {
+        const Json* v = args.find(k);
+        return v ? v->asInt() : int64_t{0};
+    };
+    auto getS = [&](const char* k) {
+        const Json* v = args.find(k);
+        return v ? v->asString() : std::string();
+    };
+    int64_t chat = getI("chat_id");
+    int64_t user = getI("user_id");
+    if (op == "dm") {
+        int64_t to = getI("to_user_id");
+        std::string text = getS("text");
+        if (to == 0 || text.empty()) { error = "to_user_id and text required"; return false; }
+        std::string err;
+        int64_t id = tg_.sendMessageHtml(to, ui_texts::htmlEscape(text),
+                                         InlineKeyboard{}, 0, &err);
+        if (id < 0) { error = err; return false; }
+        out = Json::objectOf({{"message_id", Json(id)}});
+        return true;
+    }
+    if (chat == 0) { error = "chat_id required"; return false; }
+    if (op == "history") {
+        int limit = static_cast<int>(getI("limit"));
+        if (limit <= 0 || limit > 100) limit = 50;
+        return tg_.chatHistory(chat, limit, out, &error);
+    }
+    if (op == "members") {
+        int limit = static_cast<int>(getI("limit"));
+        if (limit <= 0 || limit > 200) limit = 100;
+        return tg_.chatMembers(chat, limit, out, &error);
+    }
+    if (op == "send") {
+        std::string text = getS("text");
+        if (text.empty()) { error = "text required"; return false; }
+        std::string err;
+        int64_t id = tg_.sendMessageHtmlThread(
+            chat, ui_texts::htmlEscape(text), InlineKeyboard{},
+            getI("thread_id"), &err);
+        if (id < 0) { error = err; return false; }
+        out = Json::objectOf({{"message_id", Json(id)}});
+        return true;
+    }
+    if (op == "delete") {
+        std::string err;
+        if (!tg_.deleteMessages(chat, {getI("message_id")}, &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{"deleted", Json(true)}});
+        return true;
+    }
+    if (op == "react") {
+        std::string err;
+        if (!tg_.reactMessage(chat, getI("message_id"), getS("emoji"), &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{"reacted", Json(true)}});
+        return true;
+    }
+    if (op == "read") {
+        tg_.viewMessages(chat, {getI("message_id")});
+        out = Json::objectOf({{"read", Json(true)}});
+        return true;
+    }
+    if (op == "ban" || op == "unban") {
+        // Admin actions need the MiniApp user to be a chat admin.
+        if (user == 0 || (!isSudo(user) && !isChatAdmin(chat, user))) {
+            error = "chat admin required";
+            return false;
+        }
+        std::string err;
+        if (!tg_.setMemberStatus(chat, getI("target_user_id"), op, 0, &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{op == "ban" ? "banned" : "unbanned",
+                               Json(true)}});
+        return true;
+    }
+    error = "unknown chat op";
+    return false;
+}
+
+
+
+// --- TODO1-D TdLib sender: moderation / pin / purge / thread /
+// MiniApp chat. All plain TDLib calls on the bot session.
+namespace {
+Json memberIdJson(int64_t user_id) {
+    return Json::objectOf({{"@type", Json("messageSenderUser")},
+                           {"user_id", Json(user_id)}});
+}
+}  // namespace
+
+bool TdLibTelegramSender::setMemberStatus(int64_t chat_id, int64_t user_id,
+                                          const std::string& kind,
+                                          int64_t until_date,
+                                          std::string* error_out) {
+    Json status;
+    if (kind == "ban") {
+        status = Json::objectOf(
+            {{"@type", Json("chatMemberStatusBanned")},
+             {"until_date", Json(until_date)}});
+    } else if (kind == "unban" || kind == "kick" || kind == "demote") {
+        // Left = not a member (unban/kick); demote to plain member.
+        status = Json::objectOf(
+            {{"@type", Json(kind == "demote" ? "chatMemberStatusMember"
+                                             : "chatMemberStatusLeft")}});
+    } else if (kind == "promote") {
+        status = Json::objectOf({
+            {"@type", Json("chatMemberStatusAdministrator")},
+            {"can_be_edited", Json(true)},
+            {"rights",
+             Json::objectOf({
+                 {"@type", Json("chatAdministratorRights")},
+                 {"can_manage_chat", Json(true)},
+                 {"can_change_info", Json(false)},
+                 {"can_post_messages", Json(false)},
+                 {"can_edit_messages", Json(false)},
+                 {"can_delete_messages", Json(true)},
+                 {"can_invite_users", Json(true)},
+                 {"can_restrict_members", Json(true)},
+                 {"can_pin_messages", Json(true)},
+                 {"can_manage_topics", Json(false)},
+                 {"can_promote_members", Json(false)},
+                 {"can_manage_video_chats", Json(true)},
+                 {"can_post_stories", Json(false)},
+                 {"can_edit_stories", Json(false)},
+                 {"can_delete_stories", Json(false)},
+                 {"can_manage_direct_messages", Json(false)},
+                 {"can_manage_tags", Json(false)},
+                 {"is_anonymous", Json(false)},
+             })},
+        });
+    } else {
+        if (error_out) *error_out = "unknown member status " + kind;
+        return false;
+    }
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("setChatMemberStatus")},
+                        {"chat_id", Json(chat_id)},
+                        {"member_id", memberIdJson(user_id)},
+                        {"status", status}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::pinMessage(int64_t chat_id, int64_t message_id,
+                                     bool unpin, std::string* error_out) {
+    Json req = unpin
+                   ? Json::objectOf({{"@type", Json("unpinChatMessage")},
+                                     {"chat_id", Json(chat_id)},
+                                     {"message_id", Json(message_id)}})
+                   : Json::objectOf(
+                         {{"@type", Json("pinChatMessage")},
+                          {"chat_id", Json(chat_id)},
+                          {"message_id", Json(message_id)},
+                          {"disable_notification", Json(false)},
+                          {"only_for_self", Json(false)}});
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::deleteMessages(
+    int64_t chat_id, const std::vector<int64_t>& message_ids,
+    std::string* error_out) {
+    // TDLib caps deleteMessages batches; chunk at 100.
+    for (size_t i = 0; i < message_ids.size(); i += 100) {
+        Json::Array ids;
+        for (size_t j = i; j < message_ids.size() && j < i + 100; ++j)
+            ids.push_back(Json(message_ids[j]));
+        Json resp = bot_.call(
+            Json::objectOf({{"@type", Json("deleteMessages")},
+                            {"chat_id", Json(chat_id)},
+                            {"message_ids", Json(ids)},
+                            {"revoke", Json(true)}}),
+            30.0);
+        if (resp.isNull() || TdLibClient::isError(resp)) {
+            if (error_out) *error_out = TdLibClient::errorMessage(resp);
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t TdLibTelegramSender::sendMessageHtmlThread(
+    int64_t chat_id, const std::string& text, const InlineKeyboard& kb,
+    int64_t thread_id, std::string* error_out) {
+    if (thread_id == 0)
+        return sendMessageHtml(chat_id, text, kb, 0, error_out);
+    // Classic formattedText into the forum topic: sendMessage with
+    // message_thread_id. Rich messages have no thread field in the
+    // sender seam today, so thread sends are classic HTML.
+    Json parsed = bot_.call(
+        Json::objectOf({{"@type", Json("parseTextEntities")},
+                        {"text", Json(text)},
+                        {"parse_mode",
+                         Json::objectOf({{"@type",
+                                          Json("textParseModeHTML")}})}}),
+        30.0);
+    Json formatted = parsed.isNull() || TdLibClient::isError(parsed)
+                         ? Json::objectOf({{"@type", Json("formattedText")},
+                                           {"text", Json(text)},
+                                           {"entities", Json(Json::Array{})}})
+                         : parsed;
+    Json req = Json::objectOf({
+        {"@type", Json("sendMessage")},
+        {"chat_id", Json(chat_id)},
+        {"message_thread_id", Json(thread_id)},
+        {"input_message_content",
+         Json::objectOf({{"@type", Json("inputMessageText")},
+                         {"text", formatted},
+                         {"disable_web_page_preview", Json(true)}})},
+    });
+    if (!kb.empty())
+        req.set("reply_markup", rich::inlineKeyboardMarkupJson(kb));
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return -1;
+    }
+    const Json* id = resp.find("id");
+    return id ? id->asInt() : 0;
+}
+
+bool TdLibTelegramSender::chatHistory(int64_t chat_id, int limit,
+                                      Json& out, std::string* error_out) {
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("getChatHistory")},
+                        {"chat_id", Json(chat_id)},
+                        {"from_message_id", Json(0)},
+                        {"offset", Json(0)},
+                        {"limit", Json(limit)},
+                        {"only_local", Json(false)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    Json::Array msgs;
+    const Json* arr = resp.find("messages");
+    if (arr) {
+        for (auto& m : arr->asArray()) {
+            if (m.isNull()) continue;
+            std::string text;
+            const Json* content = m.find("content");
+            const Json* t = content ? content->find("text") : nullptr;
+            const Json* tt = t ? t->find("text") : nullptr;
+            if (tt) text = tt->asString();
+            const Json* sender = m.find("sender_id");
+            const Json* uid = sender ? sender->find("user_id") : nullptr;
+            const Json* mid = m.find("id");
+            const Json* date = m.find("date");
+            msgs.push_back(Json::objectOf({
+                {"message_id", Json(mid ? mid->asInt() : int64_t{0})},
+                {"from_user_id", Json(uid ? uid->asInt() : int64_t{0})},
+                {"date", Json(date ? date->asInt() : int64_t{0})},
+                {"text", Json(text)},
+            }));
+        }
+    }
+    // TDLib returns newest first; MiniApp wants chronological.
+    std::reverse(msgs.begin(), msgs.end());
+    out = Json::objectOf({{"messages", Json(msgs)}});
+    return true;
+}
+
+bool TdLibTelegramSender::chatMembers(int64_t chat_id, int limit,
+                                      Json& out, std::string* error_out) {
+    // Supergroup id = chat id without the -100 prefix.
+    int64_t sg = chat_id;
+    std::string s = std::to_string(chat_id);
+    if (s.rfind("-100", 0) == 0) {
+        try { sg = std::stoll(s.substr(4)); } catch (...) {}
+    }
+    Json resp = bot_.call(
+        Json::objectOf(
+            {{"@type", Json("getSupergroupMembers")},
+             {"supergroup_id", Json(sg)},
+             {"filter", Json::objectOf({{"@type",
+                                         Json("supergroupMembersFilterRecent")}})},
+             {"offset", Json(0)},
+             {"limit", Json(limit)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    Json::Array members;
+    const Json* arr = resp.find("members");
+    if (arr) {
+        for (auto& m : arr->asArray()) {
+            const Json* mid = m.find("member_id");
+            const Json* uid = mid ? mid->find("user_id") : nullptr;
+            const Json* status = m.find("status");
+            const Json* st = status ? status->find("@type") : nullptr;
+            members.push_back(Json::objectOf({
+                {"user_id", Json(uid ? uid->asInt() : int64_t{0})},
+                {"status", Json(st ? st->asString() : std::string())},
+            }));
+        }
+    }
+    const Json* total = resp.find("total_count");
+    out = Json::objectOf(
+        {{"members", Json(members)},
+         {"total_count", Json(total ? total->asInt() : int64_t{0})}});
+    return true;
+}
+
+bool TdLibTelegramSender::reactMessage(int64_t chat_id, int64_t message_id,
+                                       const std::string& emoji,
+                                       std::string* error_out) {
+    Json resp = bot_.call(
+        Json::objectOf(
+            {{"@type", Json("addMessageReaction")},
+             {"chat_id", Json(chat_id)},
+             {"message_id", Json(message_id)},
+             {"reaction_type",
+              Json::objectOf({{"@type", Json("reactionTypeEmoji")},
+                              {"emoji", Json(emoji)}})},
+             {"is_big", Json(false)},
+             {"update_recent_reactions", Json(true)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::viewMessages(
+    int64_t chat_id, const std::vector<int64_t>& message_ids) {
+    Json::Array ids;
+    for (auto id : message_ids) ids.push_back(Json(id));
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("viewMessages")},
+                        {"chat_id", Json(chat_id)},
+                        {"message_ids", Json(ids)},
+                        {"force_read", Json(true)}}),
+        30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
+}
+
 
 }  // namespace parlay
