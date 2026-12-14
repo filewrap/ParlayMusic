@@ -755,7 +755,7 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 // track whose bind just failed, marked stuck for the watchdog
 // (item 14), which advances past it on its next tick — the queue
 // drains one broken track per watchdog tick instead of wedging.
-const maxBindAttempts = 16
+const maxBindAttempts = 4
 
 // advancePlayback runs one room Advance and drives voice + events
 // from the outcome. It is the single advance path for vc.skip,

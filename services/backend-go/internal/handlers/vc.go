@@ -257,7 +257,9 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
 	before := snap
-	_, snap, err = h.advancePlayback(ctx, chatID, "", true)
+	actx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	_, snap, err = h.advancePlayback(actx, chatID, "", true)
 	if (err != nil || snap.Track == nil) && before.Track != nil &&
 		h.hasLiveCall(chatID) {
 		// Atomic skip: no next track bound, old feed still
@@ -271,12 +273,7 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 			// advance once with autoplay history cleared; if
 			// still no next track, end session and leave
 			// instead of silently keeping current playing.
-			h.rooms.ClearAutoplayHistory(chatID)
-			_, snap2, err2 := h.advancePlayback(ctx, chatID, "", true)
-			if err2 == nil && snap2.Track != nil {
-				return nowPlayingResp(snap2), nil
-			}
-			log.Printf("handlers: skip chat %d no next track after retry; ending session", chatID)
+			log.Printf("handlers: skip chat %d no next track; ending session", chatID)
 			h.endSession(chatID, room.AdvanceOutcome{EndedTrack: before.Track})
 			idle, _ := h.rooms.Snapshot(chatID)
 			return nowPlayingResp(idle), nil

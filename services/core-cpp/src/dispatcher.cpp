@@ -1914,10 +1914,7 @@ void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
     std::string title, reason;
     errorCardParts(r, title, reason);
     std::string classic = "<b>" + title + "</b>\n\n" + reason;
-    replyRich(ctx, rich_ui::errorCard(
-                       title, reason,
-                       "Code: " + r.error_code + "\n" + r.error_message,
-                       classic));
+    replyRich(ctx, rich_ui::errorCard(title, reason, "", classic));
 }
 
 bool Dispatcher::editPlayStatusError(int64_t chat, int64_t status_id,
@@ -4781,6 +4778,10 @@ void Dispatcher::onResume(const CommandContext& ctx) {
 }
 
 void Dispatcher::onSkip(const CommandContext& ctx) {
+    static std::map<int64_t,int64_t> last_skip;
+    int64_t now_s = (int64_t)std::time(nullptr);
+    if (now_s - last_skip[vcTarget(ctx)] < 3) return;
+    last_skip[vcTarget(ctx)] = now_s;
     if (!canManageVc(ctx)) return;
     if (!callActive(vcTarget(ctx))) {
         reply(ctx, "Nothing is playing.");
@@ -4856,6 +4857,10 @@ void Dispatcher::onAutoplaySkip(const CommandContext& ctx) {
 }
 
 void Dispatcher::onStop(const CommandContext& ctx) {
+    static std::map<int64_t,int64_t> last_stop;
+    int64_t now_s = (int64_t)std::time(nullptr);
+    if (now_s - last_stop[vcTarget(ctx)] < 5) return;
+    last_stop[vcTarget(ctx)] = now_s;
     if (!canManageVc(ctx)) return;
     settleAllQueueCards(vcTarget(ctx), "Queue cleared");
     bool was_active = callActive(vcTarget(ctx));
@@ -4887,7 +4892,7 @@ void Dispatcher::onStop(const CommandContext& ctx) {
                                  ui_texts::kStoppedCard,
                                  {{"user", ui_texts::htmlEscape(
                                                stop_user)}}))
-            : replyHtml(ctx, ui_texts::kCtlNotStreaming);
+            : -1;
         if (id > 0)
             scheduleDeleteAfter(ctx.message.chat.id, id, 10);
     }
