@@ -79,8 +79,8 @@ func (s *Service) handleSoulseek(ctx context.Context, req uds.Request) (any, err
 		}
 	}
 	track := model.Track{Artist: artist, Title: title, Source: string(resolver.SourceSoulseek), DurationSec: int64(body.DurationSec)}
-	return s.runJob(ctx, req, "download.soulseek", query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+	return s.runJob(ctx, req, "download.soulseek", query, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +109,7 @@ func (s *Service) handleSoulseekAlbum(ctx context.Context, req uds.Request, body
 	if albumTitle == "" {
 		albumTitle = "album"
 	}
-	return s.runJob(ctx, req, "download.soulseek", albumTitle, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.soulseek", albumTitle, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		titles := make([]string, len(album.Tracks))
 		for i, t := range album.Tracks {
 			artist := strings.TrimSpace(t.Artist)
@@ -119,7 +119,7 @@ func (s *Service) handleSoulseekAlbum(ctx context.Context, req uds.Request, body
 			titles[i] = strings.TrimSpace(artist + " - " + t.Title)
 		}
 		run.SetTitles(titles)
-		albumDir := filepath.Join(s.destDir(), resolver.SanitizeFilename(strings.TrimSpace(album.Artist+" - "+albumTitle)))
+		albumDir := filepath.Join(dest, resolver.SanitizeFilename(strings.TrimSpace(album.Artist+" - "+albumTitle)))
 		if err := ensureDir(albumDir); err != nil {
 			return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("cannot create album dir: %v", err))
 		}

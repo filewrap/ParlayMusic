@@ -32,6 +32,7 @@ import (
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
+	"parlay/backend-go/internal/settings"
 	"parlay/backend-go/internal/thumbs"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
@@ -122,6 +123,10 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
+	// Human pick: buffered autoplay candidates were seeded by
+	// the old track; drop them (maybePrefetch refills below
+	// when this track starts).
+	h.autoplay.Invalidate(chatID)
 	// Optional play-body room fields (§4.4: the core's speed/bass
 	// chat fields ride into the room on vc.play).
 	if p.Volume != nil {
@@ -252,10 +257,7 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 		// playing (prove-then-swap never killed it). Restore
 		// state/position/feeding to match the audio instead
 		// of clearing state over a live feed (2026-12-12).
-		var reqBy int64
-		if len(before.Queue) > 0 {
-			reqBy = before.Queue[0].RequestedBy
-		}
+		reqBy := before.RequestedBy
 		if rerr := h.rooms.RestorePlaying(chatID, *before.Track, reqBy, before.PositionSec); rerr == nil {
 			h.setFeeding(chatID, before.Track.ID)
 			// Skip must skip (user report 2026-12-13): retry
@@ -301,6 +303,7 @@ func (h *Handlers) vcStop(ctx context.Context, req uds.Request) (any, error) {
 	h.clearFeeding(chatID)
 	h.clearStuck(chatID)
 	h.prefetchCancel(chatID)
+	h.autoplay.Invalidate(chatID)
 	if h.live.Engaged(chatID) {
 		// Parlay /stop semantics: stopping music hands the
 		// output back to the paused AI and the call stays
@@ -354,7 +357,9 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 		// Rebind at a proportional byte offset (Range request;
 		// MP3 frame sync lands within a frame of target).
 		if _, ok := h.deps.Voice.Get(chatID); ok {
-			if _, berr := h.bindTrackAt(ctx, chatID, before, *p.PositionSec); berr != nil {
+			// Bind at the room's clamped position (end guard),
+			// not the raw request.
+			if _, berr := h.bindTrackAt(ctx, chatID, before, snap.PositionSec); berr != nil {
 				// Seek failure must NOT restart the track or
 				// bubble an error: the old feed was never
 				// stopped (prove-then-swap in voice), playback
@@ -362,7 +367,7 @@ func (h *Handlers) vcSeek(ctx context.Context, req uds.Request) (any, error) {
 				// room clock goes back to where it was.
 				log.Printf("handlers: vc.seek chat %d to %ds failed (%v); keeping current playback", chatID, *p.PositionSec, berr)
 				if prevSnap.PositionSec >= 0 {
-					_, _ = h.rooms.SeekTo(chatID, prevSnap.PositionSec)
+					_, _ = h.rooms.RestorePosition(chatID, prevSnap.PositionSec)
 				}
 				snap, _ = h.rooms.Snapshot(chatID)
 				return nowPlayingResp(snap), nil
@@ -426,6 +431,8 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		Action      string       `json:"action"`
 		ChatID      int64        `json:"chat_id"`
 		Position    *int         `json:"position"`
+		From        *int         `json:"from"`
+		To          *int         `json:"to"`
 		Track       *model.Track `json:"track"`
 		Query       string       `json:"query"`
 		RequestedBy int64        `json:"requested_by"`
@@ -482,6 +489,7 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		if err := h.rooms.Enqueue(chatID, track, by); err != nil {
 			return nil, mapRoomErr(err)
 		}
+		h.autoplay.Invalidate(chatID)
 		queue, _ := h.rooms.Queue(chatID)
 		return map[string]any{"queue": queue}, nil
 	case "remove":
@@ -492,15 +500,36 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		if err != nil {
 			return nil, mapRoomErr(err)
 		}
+		h.autoplay.Invalidate(chatID)
 		return map[string]any{"queue": queue}, nil
 	case "clear":
 		queue, err := h.rooms.ClearQueue(chatID)
 		if err != nil {
 			return nil, mapRoomErr(err)
 		}
+		h.autoplay.Invalidate(chatID)
+		return map[string]any{"queue": queue}, nil
+	case "move":
+		// Atomic backend move (waiting positions, 0-based):
+		// replaces the core's list->remove-all->re-add rebuild.
+		if p.From == nil || p.To == nil {
+			return nil, errBadRequest("from and to are required")
+		}
+		queue, err := h.rooms.Move(chatID, *p.From, *p.To)
+		if err != nil {
+			return nil, mapRoomErr(err)
+		}
+		h.autoplay.Invalidate(chatID)
+		return map[string]any{"queue": queue}, nil
+	case "shuffle":
+		queue, err := h.rooms.ShuffleWaiting(chatID)
+		if err != nil {
+			return nil, mapRoomErr(err)
+		}
+		h.autoplay.Invalidate(chatID)
 		return map[string]any{"queue": queue}, nil
 	default:
-		return nil, errBadRequest("unknown queue action %q (want add|remove|clear|list)", p.Action)
+		return nil, errBadRequest("unknown queue action %q (want add|remove|clear|list|move|shuffle)", p.Action)
 	}
 }
 
@@ -533,6 +562,7 @@ func (h *Handlers) vcPlayNext(ctx context.Context, req uds.Request) (any, error)
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
+	h.autoplay.Invalidate(chatID)
 	// "Play Now" actually plays it now (user order 2026-12-12):
 	// move to front, join the call if needed, advance onto it.
 	// Already playing it: nothing to do. A dead button that only
@@ -638,10 +668,57 @@ func (h *Handlers) vcAutoplay(ctx context.Context, req uds.Request) (any, error)
 	if p.Enabled == nil {
 		return nil, errBadRequest("enabled is required")
 	}
-	snap, err := h.rooms.SetAutoplay(chatID, *p.Enabled)
+	// One preference, two views: write settings + room together
+	// under the settings lock so chat.settings and vc.autoplay
+	// can never disagree (settings clobber seam).
+	if err := settings.SetAutoplayPreference(h.deps.Store, h.rooms, chatID, *p.Enabled); err != nil {
+		return nil, errInternal("autoplay preference failed: %v", err)
+	}
+	h.autoplay.Invalidate(chatID)
+	snap, _ := h.rooms.Snapshot(chatID)
+	return nowPlayingResp(snap), nil
+}
+
+// vcPrevious walks back to the previous track: the room pops
+// its play-history stack, the displaced track waits next, and
+// the previous track binds like a skip target. A bind failure
+// restores the displaced track (or idle) so the room never
+// stands on a track with no feed.
+func (h *Handlers) vcPrevious(ctx context.Context, req uds.Request) (any, error) {
+	chatID, err := h.mustChatID(req)
+	if err != nil {
+		return nil, err
+	}
+	h.chatLock(chatID).Lock()
+	defer h.chatLock(chatID).Unlock()
+	before, _ := h.rooms.Snapshot(chatID)
+	if before.PreviousTrackID == "" {
+		return nil, errNotFound("no previous track in this chat")
+	}
+	if err := h.ensureCall(ctx, chatID); err != nil {
+		h.events.VoiceError(chatID, "join_failed", err.Error())
+		return nil, errEngineUnavailable("voice join failed: %v", err)
+	}
+	snap, prev, err := h.rooms.Previous(chatID)
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
+	h.autoplay.Invalidate(chatID)
+	if _, berr := h.bindTrack(ctx, chatID, prev); berr != nil {
+		h.events.VoiceError(chatID, "stream_error", berr.Error())
+		if before.Track != nil {
+			_ = h.rooms.RestorePlaying(chatID, *before.Track, before.RequestedBy, before.PositionSec)
+			h.setFeeding(chatID, before.Track.ID)
+		} else {
+			_, _ = h.rooms.ClearCurrent(chatID)
+		}
+		return nil, errEngineUnavailable("voice bind failed for previous track: %v", berr)
+	}
+	h.applyMuteIfNeeded(chatID)
+	h.events.TrackStarted(chatID, prev)
+	h.recordStarted(chatID, prev, snap.RequestedBy, "previous")
+	snap, _ = h.rooms.Snapshot(chatID)
+	h.maybePrefetch(chatID, snap)
 	return nowPlayingResp(snap), nil
 }
 
@@ -725,7 +802,15 @@ func (h *Handlers) vcVolume(ctx context.Context, req uds.Request) (any, error) {
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
-	return nowPlayingResp(snap), nil
+	// Live-apply like speed/bass: volume used to wait for the
+	// next bind, so the slider did nothing audible mid-track.
+	live, detail := h.applyDSPParam(chatID)
+	resp := nowPlayingResp(snap)
+	resp["live_applied"] = live
+	if detail != "" {
+		resp["detail"] = detail
+	}
+	return resp, nil
 }
 
 // applyDSPParam pushes the room's full DSP options (speed, bass,
@@ -1122,6 +1207,7 @@ func (h *Handlers) panelAction(ctx context.Context, chatID int64, action string)
 		if snap, err = h.rooms.SetVolume(chatID, snap.Volume+delta); err != nil {
 			return nil, mapRoomErr(err)
 		}
+		h.applyDSPParam(chatID)
 		message = fmt.Sprintf("Volume %d.", snap.Volume)
 	case "loop":
 		target := 0

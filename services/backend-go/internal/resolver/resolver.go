@@ -32,8 +32,8 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 	"time"
 
 	"parlay/backend-go/internal/model"
@@ -157,9 +157,9 @@ type Registry struct {
 	cache       *Cache
 	// Typed handles for the resolvers Configure() wires [backend]
 	// values into (Q10); the map above is the dispatch table.
-	healthMu sync.Mutex
-	health   map[Source]*sourceHealth
-	youtube  *YouTubeResolver
+	healthMu  sync.Mutex
+	health    map[Source]*sourceHealth
+	youtube   *YouTubeResolver
 	deezer    *DeezerResolver
 	navidrome *NavidromeResolver
 	soulseek  *SoulseekResolver
@@ -200,15 +200,15 @@ func NewRegistry() *Registry {
 		r.resolvers[res.Source()] = res
 	}
 	for src, dl := range map[Source]Downloader{
-		SourceYouTube:   yt,
-		SourceJioSaavn:  js,
-		SourceDeezer:    dz,
-		SourceNetEase:   ne,
-		SourceSpotify:   sp,
-		SourceTikTok:    tt,
-		SourceNavidrome: nv,
-		SourceSoulseek:  sl,
-		SourcePublic:    pub,
+		SourceYouTube:    yt,
+		SourceJioSaavn:   js,
+		SourceDeezer:     dz,
+		SourceNetEase:    ne,
+		SourceSpotify:    sp,
+		SourceTikTok:     tt,
+		SourceNavidrome:  nv,
+		SourceSoulseek:   sl,
+		SourcePublic:     pub,
 		SourceSoundCloud: sc,
 		SourceApple:      ap,
 		SourceTidal:      td,
@@ -230,7 +230,6 @@ func (r *Registry) YtDlp() *YtDlpClient { return r.ytdlp }
 func (r *Registry) POStatus(ctx context.Context) pot.Status {
 	return r.youtube.POStatus(ctx)
 }
-
 
 // --- Source health memory ---
 // Free-text ladder used to repeat the full failure chain every
@@ -399,7 +398,6 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 	return track, err
 }
 
-
 // ladderResolve resolves free text across sources IN PARALLEL
 // (2026-12-12 speed order): every ladder source starts at once
 // with its own timeout (NetEase no-URL stalls capped at 6s, never
@@ -535,7 +533,7 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 // next play re-resolves through the ladder).
 func (r *Registry) Invalidate(track Track) {
 	if r.cache != nil {
-		_ = r.cache.Delete(CacheKeyForTrack(track))
+		r.cache.InvalidateTrack(track)
 	}
 }
 
@@ -935,23 +933,35 @@ func verifyStreamURL(ctx context.Context, url string) bool {
 // ResolveYouTubeYuki: our YouTube search finds the video id,
 // Yuki streams it (Transport=youtube). Key from YUKI_KEY env.
 func (r *Registry) ResolveYouTubeYuki(ctx context.Context, query string) (Track, error) {
-    key := os.Getenv("YUKI_KEY")
-    if key == "" { return Track{}, fmt.Errorf("yuki: YUKI_KEY not set") }
-    vid := ExtractYouTubeID(query)
-    var track Track
-    if vid == "" {
-        tracks, err := r.Search(ctx, SourceYouTube, query, 1)
-        if err != nil || len(tracks) == 0 { return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err) }
-        track = tracks[0]
-        vid = ExtractYouTubeID(track.URL)
-        if vid == "" { vid = ExtractYouTubeID(track.ID) }
-        if vid == "" && len(track.ID) == 11 { vid = track.ID }
-    } else {
-        track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
-    }
-    if vid == "" { return Track{}, fmt.Errorf("yuki: no video id for %q", query) }
-    track.Source = string(SourceYouTube)
-    track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
-    if track.ID == "" { track.ID = vid }
-    return track, nil
+	key := os.Getenv("YUKI_KEY")
+	if key == "" {
+		return Track{}, fmt.Errorf("yuki: YUKI_KEY not set")
+	}
+	vid := ExtractYouTubeID(query)
+	var track Track
+	if vid == "" {
+		tracks, err := r.Search(ctx, SourceYouTube, query, 1)
+		if err != nil || len(tracks) == 0 {
+			return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err)
+		}
+		track = tracks[0]
+		vid = ExtractYouTubeID(track.URL)
+		if vid == "" {
+			vid = ExtractYouTubeID(track.ID)
+		}
+		if vid == "" && len(track.ID) == 11 {
+			vid = track.ID
+		}
+	} else {
+		track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
+	}
+	if vid == "" {
+		return Track{}, fmt.Errorf("yuki: no video id for %q", query)
+	}
+	track.Source = string(SourceYouTube)
+	track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
+	if track.ID == "" {
+		track.ID = vid
+	}
+	return track, nil
 }

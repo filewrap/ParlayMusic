@@ -205,7 +205,7 @@ func TestHandleProgressAndCancel(t *testing.T) {
 func TestRunJobAsyncReturnsImmediately(t *testing.T) {
 	_, svc, _ := testDeps(t)
 	done := make(chan struct{})
-	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "async job", true, func(ctx context.Context, run *Run) (map[string]any, error) {
+	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "async job", true, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		defer close(done)
 		return map[string]any{"file_path": "/tmp/x.mp3"}, nil
 	})
@@ -246,8 +246,13 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dest, "keep.mp3"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run) (map[string]any, error) {
+	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		if err := os.WriteFile(filepath.Join(dest, "partial.mp3"), []byte("partial"), 0o644); err != nil {
+			return nil, err
+		}
+		// A concurrent job's finished file landing in the shared
+		// dest mid-job must survive this job's failure cleanup.
+		if err := os.WriteFile(filepath.Join(filepath.Dir(dest), "concurrent.mp3"), []byte("other"), 0o644); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("provider exploded")
@@ -260,6 +265,32 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dest, "keep.mp3")); err != nil {
 		t.Fatal("pre-existing file must survive a failed job")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "concurrent.mp3")); err != nil {
+		t.Fatal("concurrent job's file must survive another job's failure cleanup")
+	}
+}
+
+// Success promotes staged files into dest and rewrites paths.
+func TestRunJobPromotesStagedFile(t *testing.T) {
+	_, svc, dataDir := testDeps(t)
+	dest := filepath.Join(dataDir, "downloads")
+	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "ok job", false, func(ctx context.Context, run *Run, staging string) (map[string]any, error) {
+		path := filepath.Join(staging, "song.mp3")
+		if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+			return nil, err
+		}
+		return map[string]any{"file_path": path}, nil
+	})
+	if err != nil {
+		t.Fatalf("runJob: %v", err)
+	}
+	want := filepath.Join(dest, "song.mp3")
+	if got.(map[string]any)["file_path"] != want {
+		t.Fatalf("file_path = %v, want %v", got.(map[string]any)["file_path"], want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("promoted file missing: %v", err)
 	}
 }
 

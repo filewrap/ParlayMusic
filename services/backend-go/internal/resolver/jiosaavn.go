@@ -126,7 +126,6 @@ func jioSaavnTrack(r jioSaavnRaw) Track {
 	return t
 }
 
-
 // --- Official JioSaavn API (primary; proxy URLs 404 from VPS) ---
 // The jsvn-tgvc proxy returns unsigned aac.saavncdn.com URLs that
 // 404 from this host (verified 2026-12-11, every quality, any
@@ -189,7 +188,7 @@ func (s jioOfficialSong) track() Track {
 		ID: "jsvn:" + s.ID, Title: cleanTitle(s.Title), Artist: artist,
 		Source: string(SourceJioSaavn), DurationSec: int64(durSec),
 		DurationStr: FormatDurationStr(durSec, false),
-		URL: s.PermaURL, Thumbnail: img,
+		URL:         s.PermaURL, Thumbnail: img,
 		StreamURL: decryptJioSaavnURL(s.MoreInfo.EncryptedMediaURL),
 	}
 }

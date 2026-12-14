@@ -116,6 +116,25 @@ func (idx *Index) Record(track model.Track, filePath string, size int64) {
 	idx.persistLocked(e)
 }
 
+// MovePath re-points the entry recorded at oldPath to newPath
+// (download staging promotion): byPath, the entry itself, and
+// the persisted record all follow the file.
+func (idx *Index) MovePath(oldPath, newPath string) {
+	if oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	e, ok := idx.byPath[oldPath]
+	if !ok {
+		return
+	}
+	delete(idx.byPath, oldPath)
+	e.FilePath = newPath
+	idx.byPath[newPath] = e
+	idx.persistLocked(e)
+}
+
 // lookupKey returns the index keys to try for a track id: the id
 // itself, plus the bare id when it carries a "yt:" prefix and vice
 // versa (download tracks keep the downloader id as-is, resolver

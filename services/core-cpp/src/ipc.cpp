@@ -240,6 +240,7 @@ std::string IpcClient::canonicalAction(const std::string& action) {
         // vc.* short names (engine_router / dispatcher vcCall)
         {"play", "vc.play"},         {"pause", "vc.pause"},
         {"resume", "vc.resume"},     {"skip", "vc.skip"},
+        {"previous", "vc.previous"},
         {"stop", "vc.stop"},         {"seek", "vc.seek"},
         {"queue", "vc.queue"},       {"loop", "vc.loop"},
         {"shuffle", "vc.shuffle"},   {"autoplay", "vc.autoplay"},

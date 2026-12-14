@@ -78,6 +78,10 @@ import (
 // room goes idle.
 const MaxAutoplayHistory = 100
 
+// MaxPlayHistory caps the ordered played-track stack behind
+// /previous (oldest entries drop off).
+const MaxPlayHistory = 50
+
 // Errors the Manager returns. Handlers map them to contract error
 // codes: ErrNothingPlaying -> not_found, ErrPositionOutOfRange /
 // ErrQueueFull / ErrInvalid -> bad_request, ErrNoPick /
@@ -102,14 +106,36 @@ var (
 	// ErrStale means the room changed while a pick was in flight
 	// (a /play or /stop won); the pick is discarded.
 	ErrStale = errors.New("room changed while picking")
+	// ErrDuplicateTrack means a single-track admission named a
+	// track already playing or waiting in this room (Yukki
+	// admit(): a non-force duplicate is rejected, not queued
+	// twice). Force play (stop-then-play in the core) and
+	// internal re-queues (loop-queue, /previous) bypass it.
+	ErrDuplicateTrack = errors.New("track is already in the queue")
+	// ErrNoPrevious means /previous found no earlier track.
+	ErrNoPrevious = errors.New("no previous track in this chat")
 )
 
-// Picker picks the next autoplay track for last, excluding every id
-// in exclude (last + queue + history). It returns the zero Track
-// with a nil error when the mix is empty or every candidate is
-// excluded (ErrNoPick is the caller's reading of that), and a
-// non-nil error when the fetch itself failed.
-type Picker func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error)
+// PickRequest is everything the autoplay picker needs for one
+// pick: the seed track, the exclude id set (last + queue +
+// history), recent played/queued tracks (titles for same-song
+// filtering), and the chat's autoplay language/mood settings
+// ("" = any). ChatID keys the picker's per-chat candidate buffer.
+type PickRequest struct {
+	ChatID  int64
+	Last    model.Track
+	Exclude map[string]bool
+	Recent  []model.Track
+	Lang    string
+	Mood    string
+}
+
+// Picker picks the next autoplay track for req.Last. It returns
+// the zero Track with a nil error when the mix is empty or every
+// candidate is excluded/filtered (ErrNoPick is the caller's
+// reading of that), and a non-nil error when the fetch itself
+// failed.
+type Picker func(ctx context.Context, req PickRequest) (model.Track, error)
 
 // AdvanceKind is what Advance did.
 type AdvanceKind int
@@ -170,6 +196,13 @@ type PlayOutcome struct {
 type roomState struct {
 	st        model.RoomState
 	startedAt time.Time
+	// gen bumps on every persisted mutation. An autoplay pick
+	// captures it before running outside the lock and applies
+	// only if it is unchanged afterwards — stop->play->stop
+	// during the pick returns the room to idle+empty, which a
+	// state-shape recheck alone cannot tell from "nothing
+	// happened", and the stale pick would resurrect playback.
+	gen uint64
 }
 
 // Manager owns every chat's room.
@@ -283,6 +316,7 @@ func positionLocked(rs *roomState) int64 {
 // clock keeps running after the write. The legacy Current field
 // is never written again: the stored shape is the one-list model.
 func (m *Manager) persistLocked(rs *roomState) error {
+	rs.gen++
 	st := rs.st
 	st.PositionSec = positionLocked(rs)
 	st.UpdatedAt = time.Now().Unix()
@@ -337,6 +371,14 @@ func snapshotLocked(rs *roomState) model.NowPlaying {
 		track := rs.st.Queue[0].Track
 		np.Track = &track
 		np.StreamURL = track.StreamURL
+		np.RequestedBy = rs.st.Queue[0].RequestedBy
+	}
+	for i := len(rs.st.PlayHistory) - 1; i >= 0; i-- {
+		id := rs.st.PlayHistory[i].Track.ID
+		if np.Track == nil || id != np.Track.ID {
+			np.PreviousTrackID = id
+			break
+		}
 	}
 	return np
 }
@@ -493,6 +535,9 @@ func (m *Manager) Play(chatID int64, track model.Track, by int64) (PlayOutcome, 
 	defer m.mu.Unlock()
 	rs := m.getOrCreateLocked(chatID)
 	if !rs.st.Playing {
+		if containsTrackLocked(rs, track.ID) {
+			return PlayOutcome{}, fmt.Errorf("%w: %s", ErrDuplicateTrack, track.Title)
+		}
 		m.prependAndActivateLocked(rs, track)
 		if err := m.persistLocked(rs); err != nil {
 			return PlayOutcome{}, err
@@ -520,7 +565,24 @@ func (m *Manager) Enqueue(chatID int64, track model.Track, by int64) error {
 	return m.persistLocked(rs)
 }
 
+// containsTrackLocked reports whether id is already in the
+// room's list (playing front or waiting).
+func containsTrackLocked(rs *roomState, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, item := range rs.st.Queue {
+		if item.Track.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) enqueueLocked(rs *roomState, track model.Track, by int64) error {
+	if containsTrackLocked(rs, track.ID) {
+		return fmt.Errorf("%w: %s", ErrDuplicateTrack, track.Title)
+	}
 	waiting := len(rs.st.Queue)
 	if rs.st.Playing && waiting > 0 {
 		waiting-- // the front track is active, not waiting
@@ -609,6 +671,170 @@ func (m *Manager) MoveToNext(chatID int64, trackID string) (model.NowPlaying, bo
 	return snapshotLocked(rs), true, nil
 }
 
+// Move reorders the waiting list: the item at waiting position
+// from lands at waiting position to (both 0-based, waiting-only —
+// the playing track can never be moved). One atomic mutation:
+// the old core-side list->remove-all->re-add rebuild lost
+// requesters and could strand the queue half-rebuilt on an IPC
+// failure. Out of range mutates nothing.
+func (m *Manager) Move(chatID int64, from, to int) ([]model.QueueItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok {
+		return nil, fmt.Errorf("%w: position %d out of range (empty queue)", ErrInvalid, from)
+	}
+	waiting := waitingLocked(rs)
+	if from < 0 || from >= len(waiting) || to < 0 || to >= len(waiting) {
+		return nil, fmt.Errorf("%w: move %d -> %d out of range (queue has %d items)", ErrInvalid, from, to, len(waiting))
+	}
+	if from != to {
+		start := 0
+		if rs.st.Playing {
+			start = 1
+		}
+		item := rs.st.Queue[start+from]
+		rs.st.Queue = append(rs.st.Queue[:start+from], rs.st.Queue[start+from+1:]...)
+		idx := start + to
+		rs.st.Queue = append(rs.st.Queue[:idx], append([]model.QueueItem{item}, rs.st.Queue[idx:]...)...)
+		if err := m.persistLocked(rs); err != nil {
+			return nil, err
+		}
+	}
+	return waitingLocked(rs), nil
+}
+
+// ShuffleWaiting shuffles the waiting list in place atomically,
+// without touching the shuffle flag (the /shuffle command's
+// one-shot reorder; SetShuffle is the persistent-flag form).
+func (m *Manager) ShuffleWaiting(chatID int64) ([]model.QueueItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok || len(waitingLocked(rs)) < 2 {
+		return nil, fmt.Errorf("%w: need at least two waiting tracks to shuffle", ErrInvalid)
+	}
+	start := 0
+	if rs.st.Playing {
+		start = 1
+	}
+	rand.Shuffle(len(rs.st.Queue)-start, func(i, j int) {
+		a, b := start+i, start+j
+		rs.st.Queue[a], rs.st.Queue[b] = rs.st.Queue[b], rs.st.Queue[a]
+	})
+	if err := m.persistLocked(rs); err != nil {
+		return nil, err
+	}
+	return waitingLocked(rs), nil
+}
+
+// notePlayedLocked pushes a finished/left track onto the ordered
+// play-history stack (the /previous source), capped.
+func notePlayedLocked(rs *roomState, item model.QueueItem) {
+	if item.Track.ID == "" {
+		return
+	}
+	item.Position = 0
+	item.Track.CardMessageID = 0
+	rs.st.PlayHistory = append(rs.st.PlayHistory, item)
+	if len(rs.st.PlayHistory) > MaxPlayHistory {
+		rs.st.PlayHistory = rs.st.PlayHistory[len(rs.st.PlayHistory)-MaxPlayHistory:]
+	}
+}
+
+// Previous walks back one track: the most recent played track
+// that is not the current one becomes the active front, and the
+// track it displaces (when one is playing) goes to the front of
+// the waiting list, so /skip returns to it. Repeated calls walk
+// further back. With nothing playing, the previous track starts
+// and the waiting list stays behind it. ErrNoPrevious when the
+// history holds nothing usable.
+func (m *Manager) Previous(chatID int64) (model.NowPlaying, model.Track, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok {
+		return model.NowPlaying{}, model.Track{}, ErrNoPrevious
+	}
+	currentID := ""
+	if rs.st.Playing && len(rs.st.Queue) > 0 {
+		currentID = rs.st.Queue[0].Track.ID
+	}
+	idx := -1
+	for i := len(rs.st.PlayHistory) - 1; i >= 0; i-- {
+		if rs.st.PlayHistory[i].Track.ID != currentID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return model.NowPlaying{}, model.Track{}, ErrNoPrevious
+	}
+	prev := rs.st.PlayHistory[idx]
+	rs.st.PlayHistory = append(rs.st.PlayHistory[:idx], rs.st.PlayHistory[idx+1:]...)
+	// A waiting copy of the previous track (loop-queue re-queue)
+	// must not duplicate the new front.
+	for i := 0; i < len(rs.st.Queue); i++ {
+		if rs.st.Queue[i].Track.ID == prev.Track.ID && !(rs.st.Playing && i == 0) {
+			rs.st.Queue = append(rs.st.Queue[:i], rs.st.Queue[i+1:]...)
+			break
+		}
+	}
+	rs.st.Loop = 0
+	if rs.st.Playing && len(rs.st.Queue) > 0 {
+		displaced := rs.st.Queue[0]
+		displaced.Track.CardMessageID = 0
+		rs.st.Queue = append([]model.QueueItem{prev, displaced}, rs.st.Queue[1:]...)
+	} else {
+		rs.st.Queue = append([]model.QueueItem{prev}, rs.st.Queue...)
+	}
+	m.activateFrontLocked(rs)
+	if err := m.persistLocked(rs); err != nil {
+		return model.NowPlaying{}, model.Track{}, err
+	}
+	return snapshotLocked(rs), prev.Track, nil
+}
+
+// AutoplayContext builds the PickRequest for a chat's current
+// front track (the candidate-buffer refill seed), or false when
+// the room has no active track or autoplay is off.
+func (m *Manager) AutoplayContext(chatID int64) (PickRequest, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok || !rs.st.Playing || len(rs.st.Queue) == 0 || !rs.st.AutoplayOn() {
+		return PickRequest{}, false
+	}
+	return m.pickRequestLocked(rs, rs.st.Queue[0].Track), true
+}
+
+// pickRequestLocked assembles a PickRequest: exclude = seed +
+// queue + autoplay history; recent = last played tracks + queue
+// (same-song title checks); lang/mood from chat settings.
+func (m *Manager) pickRequestLocked(rs *roomState, seed model.Track) PickRequest {
+	exclude := map[string]bool{seed.ID: true}
+	for _, id := range rs.st.AutoplayHistory {
+		exclude[id] = true
+	}
+	var recent []model.Track
+	for _, item := range rs.st.PlayHistory {
+		recent = append(recent, item.Track)
+	}
+	for _, item := range rs.st.Queue {
+		exclude[item.Track.ID] = true
+		recent = append(recent, item.Track)
+	}
+	if len(recent) > 25 {
+		recent = recent[len(recent)-25:]
+	}
+	req := PickRequest{ChatID: rs.st.ChatID, Last: seed, Exclude: exclude, Recent: recent}
+	if st, found, err := m.store.GetSettings(rs.st.ChatID); err == nil && found {
+		req.Lang = st.AutoplayLang
+		req.Mood = st.AutoplayMood
+	}
+	return req
+}
+
 // ClearQueue empties the waiting list only; the active track keeps
 // playing.
 func (m *Manager) ClearQueue(chatID int64) ([]model.QueueItem, error) {
@@ -685,8 +911,11 @@ func (m *Manager) RestorePlaying(chatID int64, track model.Track, requestedBy in
 	rs.st.Queue = append([]model.QueueItem{{Position: 0, RequestedBy: requestedBy, Track: track}}, rest...)
 	rs.st.Playing = true
 	rs.st.Paused = false
+	// The offset IS the position; the clock anchor is now.
+	// Anchoring startedAt in the past as well double-counted
+	// (positionLocked adds elapsed x speed on top of the offset).
 	rs.st.PositionSec = positionSec
-	rs.startedAt = time.Now().Add(-time.Duration(positionSec) * time.Second)
+	rs.startedAt = time.Now()
 	rs.st.LastTrackID = track.ID
 	return m.persistLocked(rs)
 }
@@ -752,6 +981,7 @@ func isDefaultLocked(rs *roomState) bool {
 		!st.Shuffle &&
 		!st.AutoplaySet &&
 		len(st.AutoplayHistory) == 0 &&
+		len(st.PlayHistory) == 0 &&
 		st.Volume == 100 &&
 		st.Speed == 1.0 &&
 		!st.Muted &&
@@ -804,6 +1034,11 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 	endedPos := positionLocked(rs)
 
 	// 1. Loop: replay the front track, consuming one replay.
+	// A skip never replays: it resets the loop and pops, even
+	// when the caller reached Advance directly (vc.skip does).
+	if fromSkip && rs.st.Loop > 0 {
+		rs.st.Loop = 0
+	}
 	if rs.st.Loop > 0 {
 		rs.st.Loop--
 		m.activateFrontLocked(rs)
@@ -824,6 +1059,7 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 	// matching the source: a skipped track returns later in
 	// the rotation instead of leaving it.
 	endedItem := rs.st.Queue[0]
+	notePlayedLocked(rs, endedItem)
 	m.popFrontLocked(rs)
 	if rs.st.LoopQueue {
 		endedItem.Track.CardMessageID = 0
@@ -861,13 +1097,11 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			m.mu.Unlock()
 			return AdvanceOutcome{Kind: AdvanceIdle, EndedTrack: &ended, Reason: "queue_empty", EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
 		}
-		exclude := map[string]bool{ended.ID: true}
-		for _, id := range rs.st.AutoplayHistory {
-			exclude[id] = true
-		}
+		req := m.pickRequestLocked(rs, ended)
 		picker := m.picker
+		gen := rs.gen
 		m.mu.Unlock()
-		pick, pickErr := picker(ctx, ended, exclude)
+		pick, pickErr := picker(ctx, req)
 		m.mu.Lock()
 		rs, ok = m.rooms[chatID]
 		if !ok || rs.st.Playing {
@@ -889,6 +1123,18 @@ func (m *Manager) Advance(ctx context.Context, chatID int64, endedID string, fro
 			}
 			m.mu.Unlock()
 			return AdvanceOutcome{Kind: AdvanceNext, Track: &track, PreviousTrackID: ended.ID, EndedTrack: &ended, RequestedBy: reqBy, EndedRequestedBy: endedReqBy, EndedPositionSec: endedPos}, nil
+		}
+		if rs.gen != gen || !rs.st.AutoplayOn() {
+			// The room changed under the pick and came back to
+			// idle+empty (stop->play->stop, autoplay toggled
+			// off): the stale pick must not resurrect playback.
+			m.goIdleLocked(rs)
+			if err := m.persistLocked(rs); err != nil {
+				m.mu.Unlock()
+				return AdvanceOutcome{}, err
+			}
+			m.mu.Unlock()
+			return AdvanceOutcome{Kind: AdvanceNoOp}, nil
 		}
 		if pickErr != nil || pick.ID == "" {
 			m.goIdleLocked(rs)
@@ -992,20 +1238,15 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 		return model.Track{}, model.Track{}, fmt.Errorf("%w: no autoplay picker configured", ErrPickerFailed)
 	}
 	last := rs.st.Queue[0].Track
-	exclude := map[string]bool{last.ID: true}
-	for _, id := range rs.st.AutoplayHistory {
-		exclude[id] = true
-	}
-	for _, item := range rs.st.Queue {
-		exclude[item.Track.ID] = true
-	}
+	req := m.pickRequestLocked(rs, last)
 	picker := m.picker
+	gen := rs.gen
 	m.mu.Unlock()
-	pick, err := picker(ctx, last, exclude)
+	pick, err := picker(ctx, req)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rs, ok = m.rooms[chatID]
-	if !ok || !rs.st.Playing || len(rs.st.Queue) == 0 || rs.st.Queue[0].Track.ID != last.ID || !rs.st.AutoplayOn() {
+	if !ok || rs.gen != gen || !rs.st.Playing || len(rs.st.Queue) == 0 || rs.st.Queue[0].Track.ID != last.ID || !rs.st.AutoplayOn() {
 		return model.Track{}, model.Track{}, ErrStale
 	}
 	if err != nil {
@@ -1016,6 +1257,7 @@ func (m *Manager) AutoplaySkip(ctx context.Context, chatID int64) (model.Track, 
 	}
 	rs.st.Loop = 0
 	pick.FromAutoplay = true
+	notePlayedLocked(rs, rs.st.Queue[0])
 	m.setFrontLocked(rs, pick)
 	if err := m.persistLocked(rs); err != nil {
 		return model.Track{}, model.Track{}, err
@@ -1039,6 +1281,9 @@ func (m *Manager) Stop(chatID int64) (model.NowPlaying, error) {
 			ChatID: chatID, Engine: "backend-go",
 			Queue: []model.QueueItem{}, Volume: 100, Speed: 1.0, Autoplay: true, AutoplayEnabled: true,
 		}, nil
+	}
+	if rs.st.Playing && len(rs.st.Queue) > 0 {
+		notePlayedLocked(rs, rs.st.Queue[0])
 	}
 	rs.st.Queue = nil
 	rs.st.Playing = false
@@ -1144,12 +1389,50 @@ func (m *Manager) Resume(chatID int64) (model.NowPlaying, error) {
 	return snapshotLocked(rs), nil
 }
 
-// SeekTo moves the position clock, clamped to [0, duration] when
-// the duration is known; unknown duration (0) accepts any >= 0. A
-// negative target is ErrPositionOutOfRange; idle is
-// ErrNothingPlaying. When playing, startedAt resets to now at the
-// new offset; when paused, only the frozen offset changes.
+// SeekTo moves the position clock. End guard (Yukki media.go):
+// a forward seek with <= 10s remaining is refused (skip is the
+// way out), and any target is clamped to duration-5 when the
+// duration is known — seeking to exactly duration races the
+// EOF/watchdog advance. Unknown duration (0) accepts any >= 0.
+// A negative target is ErrPositionOutOfRange; idle is
+// ErrNothingPlaying. When playing, startedAt resets to now at
+// the new offset; when paused, only the frozen offset changes.
 func (m *Manager) SeekTo(chatID int64, pos int64) (model.NowPlaying, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok || !rs.st.Playing || len(rs.st.Queue) == 0 {
+		return model.NowPlaying{}, ErrNothingPlaying
+	}
+	if pos < 0 {
+		return model.NowPlaying{}, ErrPositionOutOfRange
+	}
+	if dur := rs.st.Queue[0].Track.DurationSec; dur > 0 {
+		cur := positionLocked(rs)
+		if pos > cur && dur-cur <= 10 {
+			return model.NowPlaying{}, fmt.Errorf("%w: less than 10s remain in this track; use skip", ErrInvalid)
+		}
+		if limit := dur - 5; limit >= 0 && pos > limit {
+			pos = limit
+		} else if pos > dur {
+			pos = dur
+		}
+	}
+	rs.st.PositionSec = pos
+	if !rs.st.Paused {
+		rs.startedAt = time.Now()
+	}
+	if err := m.persistLocked(rs); err != nil {
+		return model.NowPlaying{}, err
+	}
+	return snapshotLocked(rs), nil
+}
+
+// RestorePosition puts the clock back at an exact position with
+// no end guard: the seek-bind-failure rollback, where the audio
+// never moved and the clock must match it again even inside the
+// last 10 seconds.
+func (m *Manager) RestorePosition(chatID int64, pos int64) (model.NowPlaying, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rs, ok := m.rooms[chatID]
@@ -1157,10 +1440,7 @@ func (m *Manager) SeekTo(chatID int64, pos int64) (model.NowPlaying, error) {
 		return model.NowPlaying{}, ErrNothingPlaying
 	}
 	if pos < 0 {
-		return model.NowPlaying{}, ErrPositionOutOfRange
-	}
-	if rs.st.Queue[0].Track.DurationSec > 0 && pos > rs.st.Queue[0].Track.DurationSec {
-		pos = rs.st.Queue[0].Track.DurationSec
+		pos = 0
 	}
 	rs.st.PositionSec = pos
 	if !rs.st.Paused {
@@ -1263,6 +1543,25 @@ func (m *Manager) SetAutoplay(chatID int64, enabled bool) (model.NowPlaying, err
 	return snapshotLocked(rs), nil
 }
 
+// SetAutoplayPreference records the autoplay preference even
+// when the room is idle/empty (creating the room when needed):
+// the settings write-through seam. SetAutoplay above is the
+// in-call control and keeps its ErrNothingPlaying rule; a
+// settings toggle on an idle chat must still land, or the next
+// /play creates a default room with autoplay on and silently
+// overrides the user's explicit off.
+func (m *Manager) SetAutoplayPreference(chatID int64, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs := m.getOrCreateLocked(chatID)
+	rs.st.Autoplay = enabled
+	rs.st.AutoplaySet = true
+	if !enabled {
+		rs.st.AutoplayHistory = nil
+	}
+	return m.persistLocked(rs)
+}
+
 // SetVolume sets the room volume, clamped to 0-200 (vc-go clamp
 // rule, §10-D15). Mute is separate: setting volume 0 does NOT set
 // is_muted. A chat with an empty list is ErrNothingPlaying.
@@ -1325,6 +1624,15 @@ func (m *Manager) SetSpeed(chatID int64, speed float64) (model.NowPlaying, error
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rs := m.getOrCreateLocked(chatID)
+	// Rebase the clock at the OLD speed first: positionLocked
+	// scales the whole elapsed span by the current speed, so
+	// storing a new speed without rebasing retroactively
+	// rescales time already played (1x->2x doubled the shown
+	// position mid-track).
+	if rs.st.Playing && !rs.st.Paused && !rs.startedAt.IsZero() {
+		rs.st.PositionSec = positionLocked(rs)
+		rs.startedAt = time.Now()
+	}
 	rs.st.Speed = speed
 	if err := m.persistLocked(rs); err != nil {
 		return model.NowPlaying{}, err

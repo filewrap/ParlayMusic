@@ -151,6 +151,37 @@ void Store::del(const std::string& key) {
     fileSave();
 }
 
+void Store::setExpiring(const std::string& key, const std::string& value,
+                        int ttl_sec) {
+    int64_t exp = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count() +
+                  ttl_sec;
+    set(key, "exp:" + std::to_string(exp) + "\n" + value);
+}
+
+std::optional<std::string> Store::getExpiring(const std::string& key) {
+    auto raw = get(key);
+    if (!raw) return std::nullopt;
+    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+    if (raw->rfind("exp:", 0) == 0) {
+        size_t nl = raw->find('\n');
+        if (nl != std::string::npos) {
+            int64_t exp = 0;
+            try {
+                exp = std::stoll(raw->substr(4, nl - 4));
+            } catch (...) {
+                exp = 0;
+            }
+            if (exp > now) return raw->substr(nl + 1);
+        }
+    }
+    del(key);  // expired or legacy non-expiring entry
+    return std::nullopt;
+}
+
 std::set<std::string> Store::smembers(const std::string& key) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     auto it = file_sets_.find(key);

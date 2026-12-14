@@ -170,33 +170,6 @@ func mapDownloadErr(err error) error {
 	return uds.NewHandlerError(uds.ErrDownloadFailed, err.Error())
 }
 
-// snapshotDir lists a directory's files (missing dir = empty).
-func snapshotDir(dir string) map[string]struct{} {
-	out := map[string]struct{}{}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return out
-	}
-	for _, e := range entries {
-		out[e.Name()] = struct{}{}
-	}
-	return out
-}
-
-// removeNewFiles deletes files created in dir since before (the
-// partial-file cleanup on failure, §2 intro).
-func removeNewFiles(dir string, before map[string]struct{}) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if _, ok := before[e.Name()]; !ok {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-		}
-	}
-}
-
 // runJob runs one download job under the registry. do performs the
 // provider work and returns the response data object (without
 // run_id — runJob adds it). On error the run fails with the humanised
@@ -204,7 +177,7 @@ func removeNewFiles(dir string, before map[string]struct{}) {
 // contract code. When async is set (E1) the job runs in the
 // background and runJob returns {run_id, phase: "searching"}
 // immediately; on async success a DownloadReady event fires.
-func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title string, async bool, do func(ctx context.Context, run *Run) (map[string]any, error)) (any, error) {
+func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title string, async bool, do func(ctx context.Context, run *Run, dest string) (map[string]any, error)) (any, error) {
 	dest := s.destDir()
 	// The core's client_run_id / chat_id ride in the same body the
 	// handler decoded; re-decode here so every runJob caller gets
@@ -234,18 +207,30 @@ func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title strin
 	return s.executeJob(req, run, dest, false, do)
 }
 
-func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool, do func(ctx context.Context, run *Run) (map[string]any, error)) (any, error) {
-	before := snapshotDir(dest)
+func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool, do func(ctx context.Context, run *Run, dest string) (map[string]any, error)) (any, error) {
+	// Per-job staging dir inside dest: failure cleanup removes
+	// ONLY this job's files. The old snapshot-diff of the shared
+	// dest deleted every new file, including a concurrent job's
+	// finished downloads (deep audit B D1).
+	staging := filepath.Join(dest, ".job-"+run.ID)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		run.Fail(s.registry, humanizeFailure(err))
+		return nil, mapDownloadErr(err)
+	}
 	// The job runs on the run's own context: for a synchronous run
 	// that derives from the request context (deadline/cancel
 	// propagate); for an async run it is the detached context the
 	// registry cancels. Providers check it between chunks/tracks.
-	data, err := do(run.Context(), run)
+	data, err := do(run.Context(), run, staging)
 	if err != nil {
-		removeNewFiles(dest, before)
+		_ = os.RemoveAll(staging)
 		run.Fail(s.registry, humanizeFailure(err))
 		return nil, mapDownloadErr(err)
 	}
+	if data != nil {
+		data = promoteStaged(data, staging, dest).(map[string]any)
+	}
+	_ = os.RemoveAll(staging)
 	run.Finish(s.registry)
 	if data == nil {
 		data = map[string]any{}
@@ -269,6 +254,80 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 		}
 	}
 	return data, nil
+}
+
+// promoteStaged moves every file the job produced from its
+// staging dir into dest (preserving relative paths, never
+// overwriting: a name clash gets a unique suffix), re-points
+// the library index, and rewrites staged paths in the result
+// data to their promoted paths.
+func promoteStaged(data any, staging, dest string) any {
+	moved := map[string]string{}
+	_ = filepath.WalkDir(staging, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(staging, path)
+		if rerr != nil {
+			return nil
+		}
+		target := filepath.Join(dest, rel)
+		if _, serr := os.Stat(target); serr == nil {
+			ext := filepath.Ext(target)
+			base := strings.TrimSuffix(target, ext)
+			for i := 1; ; i++ {
+				cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
+				if _, serr := os.Stat(cand); os.IsNotExist(serr) {
+					target = cand
+					break
+				}
+			}
+		}
+		if merr := os.MkdirAll(filepath.Dir(target), 0o755); merr != nil {
+			return nil
+		}
+		if rerr := os.Rename(path, target); rerr != nil {
+			return nil
+		}
+		moved[path] = target
+		library.SharedIndex().MovePath(path, target)
+		return nil
+	})
+	var rewrite func(v any) any
+	rewrite = func(v any) any {
+		switch t := v.(type) {
+		case string:
+			if to, ok := moved[t]; ok {
+				return to
+			}
+			if strings.HasPrefix(t, staging+string(filepath.Separator)) {
+				if to, ok := moved[t]; ok {
+					return to
+				}
+				rel, _ := filepath.Rel(staging, t)
+				return filepath.Join(dest, rel)
+			}
+			return t
+		case map[string]any:
+			for k, val := range t {
+				t[k] = rewrite(val)
+			}
+			return t
+		case []any:
+			for i, val := range t {
+				t[i] = rewrite(val)
+			}
+			return t
+		case []string:
+			for i, val := range t {
+				t[i] = rewrite(val).(string)
+			}
+			return t
+		default:
+			return v
+		}
+	}
+	return rewrite(data)
 }
 
 // finishFile applies the download prefs to a finished file and

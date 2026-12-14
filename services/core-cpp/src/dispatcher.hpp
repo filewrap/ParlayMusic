@@ -1219,6 +1219,8 @@ private:
     void onPause(const CommandContext& ctx);
     void onResume(const CommandContext& ctx);
     void onSkip(const CommandContext& ctx);
+    void onPrevious(const CommandContext& ctx);
+    void onRequestVote(const CommandContext& ctx);
     void onAutoplaySkip(const CommandContext& ctx);
     void onQueue(const CommandContext& ctx);
     void onStop(const CommandContext& ctx);
@@ -1583,6 +1585,8 @@ private:
     std::map<int32_t, int64_t> group_call_chats_;
     std::map<int64_t, int64_t> vc_participant_count_;
     std::map<int64_t, int64_t> vc_empty_since_;
+    std::mutex vc_empty_mu_;  // guards both maps (detached thread)
+    std::mutex vote_mu_;      // atomic vote claim in cbVote
     // user_id -> display name cache for participant feed
     // (getUserMention is a TDLib round-trip; speaking toggles
     // must not pay it every time).

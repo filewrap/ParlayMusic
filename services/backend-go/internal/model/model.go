@@ -97,6 +97,13 @@ type NowPlaying struct {
 	Volume          int         `json:"volume"`
 	Speed           float64     `json:"speed"`
 	StreamURL       string      `json:"stream_url,omitempty"`
+	// RequestedBy is who requested the active track (0 for
+	// autoplay/radio/unknown). Skip rollback restores it instead
+	// of borrowing the next queued track's requester.
+	RequestedBy int64 `json:"requested_by,omitempty"`
+	// PreviousTrackID is the most recent earlier track in this
+	// room (the /previous target), "" when there is none.
+	PreviousTrackID string `json:"previous_track_id,omitempty"`
 }
 
 // RoomState is the persisted per-room playback state (one row per
@@ -173,6 +180,12 @@ type RoomState struct {
 	// after the room goes idle so the core's last_track display
 	// and the autoplay picker keep working.
 	LastTrackID string `json:"last_track_id,omitempty"`
+	// PlayHistory is the ordered stack of tracks that already
+	// played in this room, oldest first, capped by the room
+	// manager. It backs /previous (walk back one track at a
+	// time) and gives the autoplay picker recent titles for
+	// same-song filtering. Additive: old records read back empty.
+	PlayHistory []QueueItem `json:"play_history,omitempty"`
 }
 
 // DefaultRoomState returns a fresh room for a chat: volume 100,

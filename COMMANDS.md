@@ -38,6 +38,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/playplaylist` | — | play_mode | playlist → `vc.play` |
 | `/pause`, `/resume` | — | admin | `vc.pause` / `vc.resume` |
 | `/skip`, `/next` | — | admin | `vc.skip` (resets loop) |
+| `/previous`, `/prev`, `/back` | — | admin | `vc.previous` (play-history stack; displaced track waits next; works after `/end`) |
+| `/request`, `/vote` | `<song>` | E | opens a queue vote (`queue.vote` tallies; Approve/Decline card; requester notified) |
 | `/stop`, `/end` | — | admin | `vc.stop` |
 | `/join` | — | admin | `vc.join` UDS; the backend drives the JoinRequest handshake and the core runs TDLib joinVideoChat on the assistant session |
 | `/live` | `[join \| stop \| status \| persona [1-30 \| voice] \| transport [auto\|token\|apikey]]` | admin_mode (status: everyone) | Gemini Live AI voice (step 3): `livevoice.join/leave/status/persona/transport` UDS; rich status card + styled buttons; music arbiter-pauses while AI holds output |
@@ -62,8 +64,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/clear` | — | admin | lists queue first, then `vc.queue` clear (so `/restore` works) |
 | `/restore` | — | admin | re-adds cleared queue, skips still-playing track |
 | `/remove` | `<n\|n-m\|n,m,...>` | admin | `vc.queue` remove (single, range, or list; 1-based up-next numbers) |
-| `/move` | `<a> <b>` | admin | no `move` verb in the contract — the core implements it as `vc.queue` list → remove → re-add at the target position |
-| `/shuffle` | — | admin | `vc.shuffle` |
+| `/move` | `<a> <b>` | admin | atomic backend `vc.queue` action=move (1-based up-next numbers) |
+| `/shuffle` | — | admin | atomic backend `vc.queue` action=shuffle (one-shot waiting-queue shuffle) |
 | `/pos` | — | E | current position |
 | `/autoplay` | `[on\|off\|lang\|mood]` | admin | Store only (core `autoplay` / `ap_lang` / `ap_mood` chat fields); never calls `vc.autoplay` — the backend room is not told |
 | `/autoplay-skip`, `/askip` | — | admin | `vc.autoplay_skip` |

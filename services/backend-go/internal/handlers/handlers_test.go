@@ -379,13 +379,13 @@ func TestVCSeek(t *testing.T) {
 	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 60 {
 		t.Fatalf("vc.seek 60: position=%d", got)
 	}
-	// Clamped to the duration (300).
+	// End guard: clamped to duration-5 (295), never onto the end.
 	resp, err = e.call(e.h.vcSeek, `{"position_sec":9999}`)
 	if err != nil {
 		t.Fatalf("vc.seek 9999: %v", err)
 	}
-	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 300 {
-		t.Fatalf("vc.seek 9999: position=%d, want 300", got)
+	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 295 {
+		t.Fatalf("vc.seek 9999: position=%d, want 295", got)
 	}
 	// Seek to 0 replays the clock (no call record: no rebind).
 	resp, err = e.call(e.h.vcSeek, `{"position_sec":0}`)
@@ -574,6 +574,10 @@ func TestVCNowPlayingProgress(t *testing.T) {
 		t.Fatalf("vc.progress queue-only: next=%v", m["next"])
 	}
 	// With a current track: now set, duration from the track.
+	// Duplicate admission: the queued copy goes first.
+	if _, err := e.h.rooms.Remove(testChatID, 0); err != nil {
+		t.Fatalf("Remove queued: %v", err)
+	}
 	e.playCurrent(t)
 	resp, err = e.call(e.h.vcProgress, `{}`)
 	if err != nil {
@@ -861,7 +865,7 @@ func TestFeedEndAdvance(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	// No autoplay pick in this test: the stub returns "no pick".
-	e.h.rooms.SetPicker(func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
+	e.h.rooms.SetPicker(func(ctx context.Context, req room.PickRequest) (model.Track, error) {
 		return model.Track{}, nil
 	})
 	e.h.setFeeding(testChatID, trackA.ID)
@@ -899,7 +903,7 @@ func TestFeedEndAdvance(t *testing.T) {
 func TestFeedEndErrorGoesIdle(t *testing.T) {
 	e := newTestEnv(t)
 	e.playCurrent(t)
-	e.h.rooms.SetPicker(func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
+	e.h.rooms.SetPicker(func(ctx context.Context, req room.PickRequest) (model.Track, error) {
 		return model.Track{}, nil
 	})
 	e.h.setFeeding(testChatID, trackA.ID)

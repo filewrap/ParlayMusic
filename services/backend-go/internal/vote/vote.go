@@ -18,10 +18,12 @@ package vote
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"parlay/backend-go/internal/app"
@@ -35,6 +37,10 @@ import (
 type Service struct {
 	store *store.Store
 	room  *room.Manager
+	// mu serialises the vote read-modify-write + threshold
+	// enqueue: two approves landing together must count both
+	// and queue exactly once (atomic claim-once).
+	mu sync.Mutex
 }
 
 // Register registers queue.vote on s.
@@ -111,6 +117,8 @@ func (s *Service) handleVote(ctx context.Context, req uds.Request) (any, error) 
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, fmt.Sprintf("%v", err))
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	th := threshold()
 	state, found, err := s.store.GetVote(chatID, body.Track.ID)
 	if err != nil {
@@ -161,12 +169,23 @@ func (s *Service) handleVote(ctx context.Context, req uds.Request) (any, error) 
 // via the shared room.Manager (vc.queue add semantics: never starts
 // playback). A track already in the queue is not appended twice.
 func (s *Service) enqueueOnThreshold(chatID int64, track model.Track, voterID int64) error {
-	if queue, ok := s.room.Queue(chatID); ok {
-		for _, item := range queue {
+	if snap, ok := s.room.Snapshot(chatID); ok {
+		if snap.Track != nil && snap.Track.ID == track.ID {
+			return nil // already playing: coalesced, not an error
+		}
+		for _, item := range snap.Queue {
 			if item.Track.ID == track.ID {
 				return nil
 			}
 		}
 	}
-	return s.room.Enqueue(chatID, track, voterID)
+	if err := s.room.Enqueue(chatID, track, voterID); err != nil {
+		// Duplicate admission racing the check above is still
+		// "queued", never a vote failure.
+		if errors.Is(err, room.ErrDuplicateTrack) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

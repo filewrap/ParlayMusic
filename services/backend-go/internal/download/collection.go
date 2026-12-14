@@ -30,7 +30,7 @@ func (s *Service) handleDeezerCollection(ctx context.Context, req uds.Request, b
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "collection id is required")
 	}
 	label := "deezer " + kind + " " + id
-	return s.runJob(ctx, req, "download.deezer", label, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.deezer", label, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		meta, err := resolver.CollectionMeta(ctx, kind, id)
 		if err != nil {
 			return nil, mapDownloadErr(err)
@@ -52,7 +52,6 @@ func (s *Service) handleDeezerCollection(ctx context.Context, req uds.Request, b
 			titles[i] = t.Artist + " - " + t.Title
 		}
 		run.SetTitles(titles)
-		dest := s.destDir()
 		var downloaded []string
 		var failed []any
 		for _, track := range tracks {

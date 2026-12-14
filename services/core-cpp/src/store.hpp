@@ -82,6 +82,16 @@ public:
     void set(const std::string& key, const std::string& value);
     void del(const std::string& key);
 
+    // Durable expiring KV for pending-input state: the expiry
+    // rides in the stored value ("exp:<unix>\n<value>"), so it
+    // survives restarts. getExpiring deletes and misses on an
+    // expired entry — and on a legacy entry written without an
+    // expiry, which is exactly the stale pending state that used
+    // to hijack the user's next message forever.
+    void setExpiring(const std::string& key, const std::string& value,
+                     int ttl_sec);
+    std::optional<std::string> getExpiring(const std::string& key);
+
     // Sets (members are strings).
     std::set<std::string> smembers(const std::string& key);
     void sadd(const std::string& key, const std::string& member);
