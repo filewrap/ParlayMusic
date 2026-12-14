@@ -173,33 +173,10 @@ func roomPlayback(server *uds.Server) func(ctx context.Context, chatID int64, ac
 				return nil, fmt.Errorf("no track resolved")
 			}
 			raw, err := dispatchJSON(ctx, server, "vc.play", chatID, userID, map[string]any{
-				"chat_id": chatID, "query": track.SourceURL, "requested_by": userID,
+				"chat_id": chatID, "query": track.SourceURL, "requested_by": userID, "force": action == "force_play",
 			})
 			if err != nil {
 				return nil, err
-			}
-			if action == "force_play" {
-				var resp struct {
-					Queued     bool             `json:"queued"`
-					NowPlaying model.NowPlaying `json:"now_playing"`
-				}
-				_ = json.Unmarshal(raw, &resp)
-				if resp.Queued {
-					// Preempt: move the queued track next, then skip.
-					for _, item := range resp.NowPlaying.Queue {
-						if item.Track.URL == track.SourceURL || item.Track.Title == track.Title {
-							if _, err := dispatchJSON(ctx, server, "vc.play_next", chatID, userID, map[string]any{
-								"chat_id": chatID, "track_id": item.Track.ID,
-							}); err != nil {
-								return nil, err
-							}
-							break
-						}
-					}
-					if _, err := dispatchJSON(ctx, server, "vc.skip", chatID, userID, map[string]any{"chat_id": chatID}); err != nil {
-						return nil, err
-					}
-				}
 			}
 		case "pause":
 			if _, err := dispatchJSON(ctx, server, "vc.pause", chatID, userID, map[string]any{"chat_id": chatID}); err != nil {

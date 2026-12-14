@@ -1397,7 +1397,7 @@ private:
     // already reported); true when the file is playing or queued.
     bool playRepliedFile(const CommandContext& ctx,
                          const std::string& file_id,
-                         const std::string& title, const std::string& kind);
+                         const std::string& title, const std::string& kind, bool force = false);
     // Shared post-play rendering for onPlay and playRepliedFile (the
     // vc.play / vc.play_file response is the same shape): duration-
     // limit stop, call-active marking, last-track bookkeeping, logger

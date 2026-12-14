@@ -3368,8 +3368,8 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         onPlayProgress(data);
         return;
     }
-    if (event == "TrackStarted" || event == "TrackAdvanced" ||
-        event == "TrackChanged") {
+    if (event == "TrackAdvanced") return; // TrackStarted renders card once
+    if (event == "TrackStarted" || event == "TrackChanged") {
         {
             auto hit = playnow_handled_.find(chat_id);
             if (hit != playnow_handled_.end()) {
@@ -4274,7 +4274,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
             if (!ensureAssistant(ctx, vcTarget(ctx))) return;
             // The replied-file path issues its own backend IPC
             // (vc.play_file) and its own telemetry line.
-            playRepliedFile(ctx, file_id, title, kind);
+            playRepliedFile(ctx, file_id, title, kind, force);
             return;
         }
         // Bare /play (item 9, TgMusicBot play.go:138): an admin in
@@ -4436,7 +4436,7 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
         int64_t dur =
             track->find("duration_sec") ? track->find("duration_sec")->asInt() : 0;
         if (dur > 0 && dur > cfg_.duration_limit_min * 60) {
-            vcCall(ctx, "stop",
+            vcCall(ctx, "skip",
                    Json::objectOf({{"chat_id", Json(chat)}}));
             if (status_msg_id > 0) {
                 // Too long: the status message becomes the refusal.
@@ -4657,7 +4657,7 @@ void Dispatcher::finishNowPlayingCard(const CommandContext& ctx,
 bool Dispatcher::playRepliedFile(const CommandContext& ctx,
                                  const std::string& file_id,
                                  const std::string& title,
-                                 const std::string& kind) {
+                                 const std::string& kind, bool force) {
     int64_t chat = vcTarget(ctx);
     // Status first, as for a query play: the download is the slow
     // step, and it must run on the main thread (TDLib calls are
@@ -4703,6 +4703,7 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
         {"title", Json(track_title)},
         {"kind", Json(kind)},
         {"requested_by", Json(ctx.message.from.id)},
+        {"force", Json(force)},
     });
     // The file is local now; the remaining work is the voice join.
     // (vc.play_file stays synchronous: it is record + join, no
@@ -11985,8 +11986,11 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
                                          {"track_id", Json(id)}}));
     if (!r.ok) {
         playnow_handled_.erase(chat_id);
+        std::string e; tg_.sendMessageHtml(chat_id, "<b>Could not play that</b>", InlineKeyboard{}, 0, &e);
         return false;
     }
+    if (const Json* adv = r.data.find("advanced"); adv && !adv->asBool())
+        playnow_handled_.erase(chat_id);
     // Play Now actually plays it (backend joins + advances onto
     // the track). Feedback always: toast, this card settles to
     // Now Playing, and the main Playing card refreshes.
@@ -12009,6 +12013,7 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
             refreshCardText(chat_id, cq.message_id, false, *np);
             store_.del("qcard:" + std::to_string(chat_id) + ":" + token);
             recordCard(chat_id, cq.message_id, false);
+            reportCardId(chat_id, id, cq.message_id);
             if (had_old && old_id != cq.message_id)
                 tg_.deleteMessage(chat_id, old_id);
         } else {

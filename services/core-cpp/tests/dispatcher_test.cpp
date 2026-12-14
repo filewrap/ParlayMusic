@@ -1786,8 +1786,9 @@ int main() {
         rig.ipc.play_response = play_np;
         rig.d.handleMessage(makeMsg(-1056, 111, "/playforce Test Song"));
         settle_play(rig);
-        CHECK(has_post(rig, "stop") && has_post(rig, "play"),
-              "playforce: vc.stop then vc.play issued");
+        CHECK(!has_post(rig, "stop") && has_post(rig, "play") &&
+                  contains(last_post_body(rig), "\"force\":true"),
+              "playforce: vc.play force=true, no stop, pending preserved");
         CHECK(rig.tg.replies.size() == 1 &&
                   contains(final_text(rig), "Now Playing"),
               "playforce: Now playing reply");

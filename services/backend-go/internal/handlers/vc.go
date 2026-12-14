@@ -127,6 +127,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
 
+	beforeSnap, _ := h.rooms.Snapshot(chatID)
 	var out room.PlayOutcome
 	if p.Force {
 		out, err = h.rooms.ForcePlay(chatID, track, by)
@@ -170,9 +171,11 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		}, nil
 	}
 	if _, berr := h.bindTrack(ctx, chatID, track); berr != nil {
-		// Roll the fresh start back to idle: no TrackStarted
-		// fired, the queue is intact, the error is honest.
-		_, _ = h.rooms.ClearCurrent(chatID)
+		if p.Force && beforeSnap.Track != nil {
+			_ = h.rooms.RestorePlaying(chatID, *beforeSnap.Track, beforeSnap.RequestedBy, beforeSnap.PositionSec)
+		} else {
+			_, _ = h.rooms.ClearCurrent(chatID)
+		}
 		h.events.VoiceError(chatID, "stream_error", berr.Error())
 		return nil, errEngineUnavailable("voice bind failed: %v", berr)
 	}
@@ -577,7 +580,9 @@ func (h *Handlers) vcPlayNext(ctx context.Context, req uds.Request) (any, error)
 	// move to front, join the call if needed, advance onto it.
 	// Already playing it: nothing to do. A dead button that only
 	// reorders is not Play Now.
+	advanced := false
 	if snap.Track == nil || snap.Track.ID != p.TrackID {
+		advanced = true
 		if err := h.ensureCall(ctx, chatID); err != nil {
 			h.events.VoiceError(chatID, "join_failed", err.Error())
 			return nil, errEngineUnavailable("voice join failed: %v", err)
@@ -590,6 +595,7 @@ func (h *Handlers) vcPlayNext(ctx context.Context, req uds.Request) (any, error)
 	resp := nowPlayingResp(snap)
 	resp["moved"] = moved
 	resp["playing_now"] = snap.Track != nil && snap.Track.ID == p.TrackID
+	resp["advanced"] = advanced
 	resp["track_id"] = p.TrackID
 	return resp, nil
 }
