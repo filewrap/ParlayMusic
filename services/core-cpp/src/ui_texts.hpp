@@ -796,7 +796,12 @@ inline const CmdHelp kCmdHelpTable[] = {
      "play_mode (admin-only play needs admin/auth/sudo)",
      "Start music in the voice chat, or queue it when something is playing."},
     {"vplay", "/vplay <song name, link or track id>",
-     "play_mode", "Play a video in the voice chat."},
+     "play_mode",
+     "Stream the exact video in the voice chat at up to 720p. "
+     "Never falls back to audio."},
+    {"chat", "/chat [on|off|status]", "sudo",
+     "Soulseek private messages in DM. Reply to a forwarded "
+     "message to answer that peer."},
     {"playforce", "/playforce <song name, link or track id>",
      "play_mode", "Play immediately, replacing the current track."},
     {"playplaylist", "/playplaylist [-s shuffle] [-v video]",

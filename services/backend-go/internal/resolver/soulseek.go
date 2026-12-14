@@ -77,6 +77,10 @@ func envInt(name string, def int) int {
 // SoulseekResolver resolves/downloads via slskd.
 type SoulseekResolver struct {
 	mu sync.Mutex
+	// searchMu serializes whole searches (pacing wait through
+	// response read) — music-bot client.py _search_lock. Without
+	// it two concurrent searches both pass the pacing gate.
+	searchMu sync.Mutex
 	// baseURL is the slskd base URL wired from [backend] slskd_url
 	// by Registry.Configure (Q10); empty means "read $SLSKD_URL /
 	// $SLSKD_HOST directly", the Phase 3 behaviour.
@@ -193,12 +197,12 @@ func (s *SoulseekResolver) Resolve(ctx context.Context, query string) (Track, er
 	q = strings.TrimPrefix(strings.ToLower(q), "soulseek:")
 	artist, title := splitArtistTitle(q)
 	track := Track{Artist: artist, Title: title, Source: string(SourceSoulseek)}
-	candidates, err := s.searchAndScore(ctx, q, artist, title, 0, false)
+	candidates, diag, err := s.searchLadder(ctx, artist, title, 0, false, nil, nil)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(candidates) == 0 {
-		return Track{}, engineUnavailable(SourceSoulseek, "Soulseek search for %q found nothing usable", query)
+		return Track{}, diag.emptyReason(query)
 	}
 	best := candidates[0]
 	track.ID = "slsk:" + best.Result.Username + ":" + best.Result.Basename()
@@ -218,7 +222,7 @@ func (s *SoulseekResolver) Search(ctx context.Context, query string, limit int) 
 		limit = 5
 	}
 	artist, title := splitArtistTitle(strings.TrimSpace(query))
-	candidates, err := s.searchAndScore(ctx, strings.TrimSpace(query), artist, title, 0, false)
+	candidates, _, err := s.searchLadder(ctx, artist, title, 0, false, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -241,62 +245,63 @@ func (s *SoulseekResolver) Search(ctx context.Context, query string, limit int) 
 	return tracks, nil
 }
 
-// Download searches, scores, enqueues the best copy and waits for
-// slskd to finish it, then returns the file under the slskd download
-// dir (copied into destDir when it differs).
+// Download is the lossless-only download (see DownloadWithOptions).
 func (s *SoulseekResolver) Download(ctx context.Context, track Track, destDir string, onProgress ProgressFunc) (DownloadResult, error) {
+	return s.DownloadWithOptions(ctx, track, destDir, SoulseekOptions{}, onProgress)
+}
+
+// DownloadWithOptions searches via the query ladder, scores, and
+// enqueues the best copy (music-bot matcher.find_track +
+// downloader peer attempts): at most soulseekMaxPeerAttempts peer
+// transfers, best recording's copies exhausted first, slow-source
+// abandonment capped at soulseekMaxSlowSwitches. A lossless miss
+// with an acceptable lossy copy present returns
+// *LossyAvailableError unless opts.AcceptLossy opted in — the
+// lossy gate (mp3 >= 256 kbps / m4a) is never silently crossed.
+func (s *SoulseekResolver) DownloadWithOptions(ctx context.Context, track Track, destDir string, opts SoulseekOptions, onProgress ProgressFunc) (DownloadResult, error) {
 	runID := NewRunID()
 	if !s.slskdAvailable(ctx) {
 		return DownloadResult{}, &EngineUnavailable{Source: SourceSoulseek,
 			Why: fmt.Sprintf("slskd unreachable at %s", s.slskdBaseURL())}
 	}
-	acceptLossy := false
-	candidates, err := s.searchAndScore(ctx, track.Artist+" "+track.Title, track.Artist, track.Title, int(track.DurationSec), acceptLossy)
+	query := strings.TrimSpace(track.Artist + " " + track.Title)
+	candidates, diag, err := s.searchLadder(ctx, track.Artist, track.Title,
+		int(track.DurationSec), opts.AcceptLossy, opts.Exclude, nil)
 	if err != nil {
 		return DownloadResult{}, err
 	}
-	if len(candidates) == 0 && !acceptLossy {
-		return DownloadResult{}, engineUnavailable(SourceSoulseek, "Soulseek search for %q found nothing usable", track.Artist+" "+track.Title)
-	}
 	if len(candidates) == 0 {
-		return DownloadResult{}, engineUnavailable(SourceSoulseek, "Soulseek search for %q found nothing usable", track.Artist+" "+track.Title)
+		return DownloadResult{}, diag.emptyReason(query)
 	}
 	var lastErr error
-	// Slow-source recovery (music-bot selection.py): a peer measured
-	// below the rate floor is abandoned for the next copy of the
-	// same recording, at most soulseekMaxSlowSwitches times — after
-	// that the current peer is kept (switching forever helps no
-	// one). The quality caps are never traded for speed: over-cap
-	// copies are excluded in scoring, before any of this.
 	slowSwitches := 0
+	attempts := 0
 	for _, cand := range candidates {
 		for _, src := range cand.Sources {
-			if err := s.enqueue(ctx, src.Username, []slskdFile{{Filename: src.Filename, Size: src.Size}}); err != nil {
-				lastErr = err
-				continue
+			if attempts >= soulseekMaxPeerAttempts {
+				break
 			}
-			state, err := s.waitForFile(ctx, src.Username, src.Filename, runID, onProgress,
+			attempts++
+			path, terr := s.transferOne(ctx, src, destDir, onProgress,
 				slowSwitches < soulseekMaxSlowSwitches)
-			if strings.Contains(state, "Slow") {
-				slowSwitches++
-			}
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if !strings.Contains(strings.ToLower(state), "succeeded") {
-				lastErr = fmt.Errorf("transfer ended in state %q", state)
-				continue
-			}
-			path, err := s.locateDownloaded(ctx, src.Username, src.Filename, destDir)
-			if err != nil {
-				lastErr = err
+			if terr != nil {
+				if strings.Contains(terr.Error(), "Slow") {
+					slowSwitches++
+				}
+				lastErr = terr
+				if ctx.Err() != nil {
+					return DownloadResult{}, ctx.Err()
+				}
 				continue
 			}
 			if onProgress != nil {
 				onProgress(Progress{RunID: runID, Percentage: 100, Phase: "done"})
 			}
-			return DownloadResult{FilePath: path, Track: track, RunID: runID, Peer: src.Username, Format: "FLAC"}, nil
+			return DownloadResult{FilePath: path, Track: track, RunID: runID,
+				Peer: src.Username, Format: strings.ToUpper(src.Extension())}, nil
+		}
+		if attempts >= soulseekMaxPeerAttempts {
+			break
 		}
 	}
 	if lastErr != nil {
@@ -360,37 +365,26 @@ func (f slskdFile) Extension() string {
 
 func (f slskdFile) IsLossless() bool { return f.Extension() == "flac" }
 
-// searchAndScore runs one slskd search and returns scored,
-// match-floor-filtered candidates (best first, copies grouped).
-func (s *SoulseekResolver) searchAndScore(ctx context.Context, query, artist, title string, durationSec int, acceptLossy bool) ([]scoredTrack, error) {
-	if !s.slskdAvailable(ctx) {
-		return nil, &EngineUnavailable{Source: SourceSoulseek,
-			Why: fmt.Sprintf("slskd unreachable at %s", s.slskdBaseURL())}
-	}
-	responses, err := s.search(ctx, query, 20, 200)
-	if err != nil {
-		return nil, err
-	}
-	results := flattenResponses(responses, !acceptLossy)
-	return scoreTrackResults(results, artist, title, durationSec), nil
-}
-
-// search runs one serialized, paced slskd search (client.py search /
-// _search_once): POST, poll until the file count plateaus 6 s or the
-// search completes, PUT stop to force the flush, GET responses,
-// DELETE the search.
-func (s *SoulseekResolver) search(ctx context.Context, query string, timeoutSecs, responseLimit int) ([]slskdSearchResponse, error) {
+// searchOnce runs one serialized, paced slskd search (client.py
+// _search_once): the search lock is held from the pacing wait
+// through the response read, so searches never overlap and never
+// start closer than the pacing interval. POST, poll until the
+// file count plateaus 6 s or the search completes, PUT stop to
+// force the flush, GET responses, DELETE the search. The public
+// search() wrapper adds the zero-burst throttle probe.
+func (s *SoulseekResolver) searchOnce(ctx context.Context, query string, timeoutSecs, responseLimit int) ([]slskdSearchResponse, error) {
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
 	s.mu.Lock()
-	if wait := time.Until(s.nextSearchAt); wait > 0 {
-		s.mu.Unlock()
+	wait := time.Until(s.nextSearchAt)
+	s.mu.Unlock()
+	if wait > 0 {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(wait):
 		}
-		s.mu.Lock()
 	}
-	s.mu.Unlock()
 
 	searchID := newUUID()
 	var state map[string]any
@@ -516,7 +510,9 @@ func flattenResponses(responses []slskdSearchResponse, losslessOnly bool) []slsk
 				if ext != "flac" {
 					continue
 				}
-			} else if ext != "flac" && ext != "mp3" && ext != "m4a" && ext != "ogg" && ext != "opus" && ext != "wav" && ext != "aiff" {
+			} else if ext != "flac" && !isAcceptableLossy(rec) {
+				// Lossy gate: mp3 >= 256 kbps / m4a only. ogg/opus/
+				// wav/aiff and low-bitrate mp3 never qualify.
 				continue
 			}
 			out = append(out, rec)
@@ -747,11 +743,7 @@ func sameRecordingKey(r slskdFile) string {
 	}
 	base = trackNumberPrefixRe.ReplaceAllString(base, "")
 	words := wordRe.FindAllString(base, -1)
-	key := strings.Join(words, " ")
-	if r.LengthSeconds > 0 {
-		key += "|" + strconv.Itoa(r.LengthSeconds)
-	}
-	return key
+	return strings.Join(words, " ")
 }
 
 // scoreTrackResults scores and ranks candidates (scorer.py
@@ -795,6 +787,14 @@ func scoreTrackResults(results []slskdFile, artist, title string, durationSec in
 		}
 		blend := match + fetch
 		k := sameRecordingKey(r)
+		// Same basename but a clearly different reported length is
+		// a different edit, not a retry copy (selection.py
+		// SAME_RECORDING_MAX_LENGTH_DIFF_SECS=10): bucket by
+		// 10-second length band so 213s/215s copies group while a
+		// radio cut 30s shorter stays its own recording.
+		if r.LengthSeconds > 0 {
+			k += "|" + strconv.Itoa(r.LengthSeconds/10)
+		}
 		if g, ok := groups[k]; ok {
 			g.Sources = append(g.Sources, r)
 			// Keep the group's representative as its best copy.

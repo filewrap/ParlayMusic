@@ -2,10 +2,9 @@ package voice
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"path/filepath"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +90,10 @@ type Call struct {
 	// nil on a clean end of stream.
 	FeedEnded bool
 	FeedErr   error
+	// VideoJoined: this call was joined with video enabled
+	// (is_my_video_enabled). A video track in an audio-only
+	// call rejoins instead of playing audio-only.
+	VideoJoined bool
 
 	feed *dspFeed
 }
@@ -157,6 +161,12 @@ type Manager struct {
 	// call id instead of "in progress".
 	joiningMu sync.Mutex
 	joining   map[int64]bool
+
+	// videoMu guards joinVideo (pending join-video intent) and
+	// camera (pending camera file per chat) — video.go.
+	videoMu   sync.Mutex
+	joinVideo map[int64]bool
+	camera    map[int64]cameraSpec
 
 	// preJoinHook, when set, runs before CreateCall on every
 	// Join (after the already-connected / already-in-progress
@@ -594,6 +604,7 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	call.RemoteSDP = remoteSDP
 	call.GroupCallID = groupCallID
 	call.State = StateConnected
+	call.VideoJoined = m.JoinVideoWanted(chatID)
 	m.mu.Unlock()
 	return groupCallID, nil
 }
@@ -1349,7 +1360,16 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	if engine == nil {
 		return fmt.Errorf("voice: play stream chat %d: %w", chatID, dsp.ErrUnavailable)
 	}
-	if err := m.client.SetExternalAudioSource(chatID); err != nil {
+	// Camera leg (/vplay): when a camera file is pending for
+	// this chat, bind microphone + camera together; otherwise
+	// bind microphone only, which also clears any camera left
+	// from a previous video track. A camera bind failure fails
+	// the stream honestly — never audio-only for a video track.
+	var camera *VideoDescription
+	if spec, ok := m.cameraFor(chatID); ok {
+		camera = cameraDescription(spec)
+	}
+	if err := m.client.SetExternalAudioAndCameraSource(chatID, camera); err != nil {
 		// Hot-swap failure (queue-port Tier 2, item 12): this
 		// IS the hot-swap — startStream already swaps the
 		// source inside the live call instead of leaving and
@@ -1364,9 +1384,8 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 		// track; marked failed, hasLiveCall goes false and
 		// the advance path ends the session, and a fresh
 		// /play rejoins — the rejoin leg of the hot-swap
-		// rule. There is no video flag in Parlay (audio-only
-		// external source), so no video-flag rejoin case
-		// exists.
+		// rule. The video-flag rejoin case lives in
+		// EnsureVideoCall (video.go), before the bind.
 		m.mu.Lock()
 		if current, ok := m.calls[chatID]; ok && current == call {
 			current.State = StateFailed
@@ -1603,6 +1622,8 @@ func (m *Manager) Stop(chatID int64) error {
 	delete(m.calls, chatID)
 	m.mu.Unlock()
 	m.runCallStopHook(chatID)
+	m.SetCameraFile(chatID, "", 0)
+	m.SetJoinVideoWanted(chatID, false)
 	if feed != nil {
 		feed.Stop()
 	}

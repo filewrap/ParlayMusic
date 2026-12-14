@@ -256,8 +256,8 @@ type Service struct {
 	index *Index
 	// maintain/retag previews (browse.go, item 14): scoped,
 	// expiring, fingerprint-checked before apply.
-	previewMu sync.Mutex
-	previews  map[string]*tagPreview
+	// previews live in the package registry (browse.go) so
+	// download/import paths can invalidate them (E20).
 }
 
 // libraryDir is the imported-library root (items 14/16):

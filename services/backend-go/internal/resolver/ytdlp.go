@@ -390,6 +390,65 @@ func (c *YtDlpClient) DownloadWithPoToken(ctx context.Context, url, dir, poToken
 	return v.FilePath, nil
 }
 
+// VideoDownload is one exact-id <=720p video download result,
+// with the stream facts proving a real video track landed.
+type VideoDownload struct {
+	FilePath string `json:"file_path"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Duration int64  `json:"duration"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	VCodec   string `json:"vcodec"`
+	ACodec   string `json:"acodec"`
+}
+
+// DownloadVideo downloads the exact watch URL for videoID at
+// most maxHeight (720 for /vplay) and validates the result:
+// file present, real video codec, height within cap, and the
+// returned id matching the requested id. Any mismatch is an
+// error — never an audio substitute.
+func (c *YtDlpClient) DownloadVideo(ctx context.Context, videoID, dir string, maxHeight int) (VideoDownload, error) {
+	if maxHeight <= 0 {
+		maxHeight = 720
+	}
+	params := map[string]any{
+		"url":        "https://www.youtube.com/watch?v=" + videoID,
+		"dir":        dir,
+		"max_height": maxHeight,
+	}
+	raw, err := c.call(ctx, "download_video", params, 600*time.Second)
+	if err != nil {
+		return VideoDownload{}, err
+	}
+	var v VideoDownload
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return VideoDownload{}, fmt.Errorf("yt-dlp download_video: bad result JSON: %w", err)
+	}
+	if err := ValidateVideoDownload(v, videoID, maxHeight); err != nil {
+		return VideoDownload{}, err
+	}
+	return v, nil
+}
+
+// ValidateVideoDownload is the exact-id/720p gate, split out
+// for tests.
+func ValidateVideoDownload(v VideoDownload, wantID string, maxHeight int) error {
+	if v.FilePath == "" {
+		return fmt.Errorf("yt-dlp download_video produced no file for %s", wantID)
+	}
+	if v.ID != "" && v.ID != wantID {
+		return fmt.Errorf("yt-dlp download_video returned id %s, want exact id %s", v.ID, wantID)
+	}
+	if v.VCodec == "" || v.VCodec == "none" || v.Height <= 0 {
+		return fmt.Errorf("video %s has no video stream (vcodec %q)", wantID, v.VCodec)
+	}
+	if v.Height > maxHeight {
+		return fmt.Errorf("video %s is %dp, above the %dp cap", wantID, v.Height, maxHeight)
+	}
+	return nil
+}
+
 // Close stops the daemon process (best effort).
 func (c *YtDlpClient) Close() error {
 	c.mu.Lock()

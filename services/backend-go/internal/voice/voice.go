@@ -150,11 +150,24 @@ type AudioDescription struct {
 	KeepOpen     bool
 }
 
-// MediaDescription describes the audio (and, unused here, video)
-// sources for SetStreamSources. It mirrors ntg_media_description.
+// VideoDescription describes one video source for
+// SetStreamSources. It mirrors ntg_video_description.
+type VideoDescription struct {
+	MediaSource MediaSource
+	Width       int16
+	Height      int16
+	FPS         uint8
+	Input       string
+	KeepOpen    bool
+}
+
+// MediaDescription describes the audio and video sources for
+// SetStreamSources. It mirrors ntg_media_description.
 type MediaDescription struct {
 	Microphone *AudioDescription
 	Speaker    *AudioDescription
+	Camera     *VideoDescription
+	Screen     *VideoDescription
 }
 
 // MediaState is the per-call mute/pause state reported by ntgcalls.
@@ -474,6 +487,22 @@ func (c *Client) SetExternalAudioSource(chatID int64) error {
 	})
 }
 
+// SetExternalAudioAndCameraSource binds the microphone to the
+// external PCM source (as SetExternalAudioSource) plus the
+// camera to camera (a shell ffmpeg rawvideo pipe for /vplay).
+// A nil camera clears the video source, leaving audio only.
+func (c *Client) SetExternalAudioAndCameraSource(chatID int64, camera *VideoDescription) error {
+	return c.SetStreamSources(chatID, StreamModeCapture, MediaDescription{
+		Microphone: &AudioDescription{
+			MediaSource:  MediaSourceExternal,
+			SampleRate:   48000,
+			ChannelCount: 2,
+			KeepOpen:     false,
+		},
+		Camera: camera,
+	})
+}
+
 // SendExternalFrame pushes one raw PCM audio frame to chatID's
 // microphone (external) source. data must be exactly FrameBytes
 // (1920 bytes: 480 samples, 10 ms at 48 kHz stereo s16le); ntgcalls
@@ -651,6 +680,17 @@ func (d *AudioDescription) toC() (C.ntg_audio_description, func()) {
 	return x, func() { C.free(unsafe.Pointer(x.input)) }
 }
 
+func (d *VideoDescription) toC() (C.ntg_video_description, func()) {
+	var x C.ntg_video_description
+	x.media_source = d.MediaSource.toC()
+	x.width = C.int16_t(d.Width)
+	x.height = C.int16_t(d.Height)
+	x.fps = C.uint8_t(d.FPS)
+	x.input = C.CString(d.Input)
+	x.keep_open = C.bool(d.KeepOpen)
+	return x, func() { C.free(unsafe.Pointer(x.input)) }
+}
+
 func (d *MediaDescription) toC() (C.ntg_media_description, func()) {
 	var x C.ntg_media_description
 	var cleanups []func()
@@ -666,6 +706,20 @@ func (d *MediaDescription) toC() (C.ntg_media_description, func()) {
 		pointer := (*C.ntg_audio_description)(C.malloc(C.size_t(unsafe.Sizeof(value))))
 		*pointer = value
 		x.speaker = pointer
+		cleanups = append(cleanups, cleanup, func() { C.free(unsafe.Pointer(pointer)) })
+	}
+	if d.Camera != nil {
+		value, cleanup := d.Camera.toC()
+		pointer := (*C.ntg_video_description)(C.malloc(C.size_t(unsafe.Sizeof(value))))
+		*pointer = value
+		x.camera = pointer
+		cleanups = append(cleanups, cleanup, func() { C.free(unsafe.Pointer(pointer)) })
+	}
+	if d.Screen != nil {
+		value, cleanup := d.Screen.toC()
+		pointer := (*C.ntg_video_description)(C.malloc(C.size_t(unsafe.Sizeof(value))))
+		*pointer = value
+		x.screen = pointer
 		cleanups = append(cleanups, cleanup, func() { C.free(unsafe.Pointer(pointer)) })
 	}
 	return x, func() {

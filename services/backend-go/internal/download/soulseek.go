@@ -33,22 +33,18 @@ type soulseekRequest struct {
 }
 
 // handleSoulseek implements download.soulseek (§2.7): single-track
-// and album downloads via slskd. slskd down / not logged in ->
-// engine_unavailable naming SLSKD_URL; search ran but nothing usable
-// -> download_failed. Album: per-track checklist in the run, each
-// track downloaded independently; failed lists [title, reason] per
-// miss; album with zero downloads -> download_failed naming the
-// first failure.
+// and album downloads via slskd. slskd down -> engine_unavailable
+// naming SLSKD_URL; search ran but nothing usable ->
+// download_failed with the ladder diagnosis (only-lossy /
+// no-match / nothing).
 //
-// Lossy gap (honest): the resolver's Soulseek Download hardcodes
-// lossless-only — it exposes no accept_lossy parameter and no
-// lossy-only detection, so accept_lossy=true cannot change the
-// outcome today: the lossless attempt runs and, when it finds nothing
-// usable, the run reports lossy_available=false (unknown, not
-// claimed) and the call fails download_failed. The fix is a resolver
-// API addition (a DownloadWithOptions carrying AcceptLossy, or an
-// exported lossy search) — flagged in phase3/wave2-b-download.md.
-// The handler never claims a lossy copy exists when it cannot know.
+// Lossy gate (TODO1 group C, deepE E6): accept_lossy=false is
+// lossless-only; a miss with an acceptable lossy copy (mp3
+// >= 256 kbps / m4a) fails with lossy_available + summary on the
+// run snapshot for the core opt-in prompt. accept_lossy=true
+// re-issues through the gate and downloads the lossy copy.
+// Album downloads run the folder phase (coverage >= 0.75 peer
+// folder whole, quality-locked gap-fill from the album pool).
 func (s *Service) handleSoulseek(ctx context.Context, req uds.Request) (any, error) {
 	var body soulseekRequest
 	if len(req.Payload) > 0 {
@@ -80,7 +76,7 @@ func (s *Service) handleSoulseek(ctx context.Context, req uds.Request) (any, err
 	}
 	track := model.Track{Artist: artist, Title: title, Source: string(resolver.SourceSoulseek), DurationSec: int64(body.DurationSec)}
 	return s.runJob(ctx, req, "download.soulseek", query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.soulseekDownload(ctx, run, track, s.destDirFor(ctx), body.AcceptLossy)
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +95,21 @@ func (s *Service) handleSoulseek(ctx context.Context, req uds.Request) (any, err
 	})
 }
 
-// handleSoulseekAlbum downloads an album track by track (§2.7).
+// soulseekDownload runs one Soulseek track through the ladder +
+// lossy gate (resolver DownloadWithOptions). The test seam
+// (downloadOne) is used only when no registry is wired.
+func (s *Service) soulseekDownload(ctx context.Context, run *Run, track model.Track, dest string, acceptLossy bool) (resolver.DownloadResult, error) {
+	if s.deps != nil && s.deps.Registry != nil && s.deps.Registry.Soulseek() != nil {
+		return s.deps.Registry.Soulseek().DownloadWithOptions(ctx, track, dest,
+			resolver.SoulseekOptions{AcceptLossy: acceptLossy}, run.ProgressFunc())
+	}
+	return s.downloadTrack(ctx, run, track, dest)
+}
+
+// handleSoulseekAlbum downloads an album via the folder phase
+// with per-track gap-fill (§2.7 + deepE E5). Per-track checklist
+// in the run; failed lists [title, reason] per miss; zero
+// downloads -> download_failed naming the first failure.
 func (s *Service) handleSoulseekAlbum(ctx context.Context, req uds.Request, body soulseekRequest) (any, error) {
 	album := body.Album
 	if len(album.Tracks) == 0 {
@@ -109,54 +119,73 @@ func (s *Service) handleSoulseekAlbum(ctx context.Context, req uds.Request, body
 	if albumTitle == "" {
 		albumTitle = "album"
 	}
+	albumArtist := strings.TrimSpace(album.Artist)
 	return s.runJob(ctx, req, "download.soulseek", albumTitle, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+		tracks := make([]model.Track, len(album.Tracks))
 		titles := make([]string, len(album.Tracks))
 		for i, t := range album.Tracks {
 			artist := strings.TrimSpace(t.Artist)
 			if artist == "" {
-				artist = strings.TrimSpace(album.Artist)
+				artist = albumArtist
 			}
+			tracks[i] = model.Track{Artist: artist, Title: strings.TrimSpace(t.Title),
+				Album: albumTitle, Source: string(resolver.SourceSoulseek),
+				DurationSec: int64(t.DurationSec)}
 			titles[i] = strings.TrimSpace(artist + " - " + t.Title)
 		}
 		run.SetTitles(titles)
-		albumDir := filepath.Join(s.destDir(), resolver.SanitizeFilename(strings.TrimSpace(album.Artist+" - "+albumTitle)))
+		albumDir := filepath.Join(s.destDirFor(ctx), resolver.SanitizeFilename(strings.TrimSpace(albumArtist+" - "+albumTitle)))
 		if err := ensureDir(albumDir); err != nil {
 			return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("cannot create album dir: %v", err))
+		}
+		var results []resolver.AlbumTrackResult
+		if s.deps != nil && s.deps.Registry != nil && s.deps.Registry.Soulseek() != nil {
+			var err error
+			results, err = s.deps.Registry.Soulseek().DownloadAlbum(ctx, albumArtist, albumTitle,
+				tracks, albumDir, resolver.SoulseekOptions{AcceptLossy: body.AcceptLossy},
+				run.ProgressFunc(),
+				func(title, state string, peer, reason *string) {
+					run.SetTrack(title, state, map[string]float64{"done": 100}[state], peer, reason)
+				})
+			if err != nil && len(results) == 0 {
+				return nil, err
+			}
+		} else {
+			// No registry (tests): per-track seam fallback.
+			for i, track := range tracks {
+				run.SetTrack(titles[i], "downloading", 0, nil, nil)
+				res, err := s.downloadTrack(ctx, run, track, albumDir)
+				r := resolver.AlbumTrackResult{Track: track, Err: err}
+				if err == nil {
+					r.Path, r.Peer, r.Format = res.FilePath, res.Peer, res.Format
+					run.SetTrack(titles[i], "done", 100, nil, nil)
+				}
+				results = append(results, r)
+			}
 		}
 		var count int
 		var failed [][]any
 		format := ""
-		for i, t := range album.Tracks {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			title := titles[i]
-			artist := strings.TrimSpace(t.Artist)
-			if artist == "" {
-				artist = strings.TrimSpace(album.Artist)
-			}
-			run.SetTrack(title, "downloading", 0, nil, nil)
-			track := model.Track{Artist: artist, Title: strings.TrimSpace(t.Title), Source: string(resolver.SourceSoulseek), DurationSec: int64(t.DurationSec)}
-			res, err := s.downloadTrack(ctx, run, track, albumDir)
-			if err != nil {
-				reason := humanizeFailure(err)
-				run.SetTrack(title, "failed", 0, nil, &reason)
-				failed = append(failed, []any{title, reason})
+		for i, r := range results {
+			if r.Err != nil || r.Path == "" {
+				reason := "no file downloaded"
+				if r.Err != nil {
+					reason = humanizeFailure(r.Err)
+				}
+				run.SetTrack(titles[i], "failed", 0, nil, &reason)
+				failed = append(failed, []any{titles[i], reason})
 				continue
 			}
-			// Album files keep their downloaded names (the
-			// path_template rename applies to single files only),
-			// but the library index still records each file.
+			res := resolver.DownloadResult{FilePath: r.Path, Track: tracks[i], Peer: r.Peer, Format: r.Format}
 			if _, _, _, err := s.finishFile(body.RequestedBy, res, false); err != nil {
 				reason := humanizeFailure(err)
-				run.SetTrack(title, "failed", 0, nil, &reason)
-				failed = append(failed, []any{title, reason})
+				run.SetTrack(titles[i], "failed", 0, nil, &reason)
+				failed = append(failed, []any{titles[i], reason})
 				continue
 			}
-			if res.Format != "" {
-				format = res.Format
+			if r.Format != "" {
+				format = r.Format
 			}
-			run.SetTrack(title, "done", 100, nil, nil)
 			count++
 		}
 		if count == 0 {

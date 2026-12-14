@@ -33,7 +33,7 @@ func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, s.destDirFor(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -77,7 +77,7 @@ func (s *Service) handleDeezer(ctx context.Context, req uds.Request) (any, error
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, s.destDirFor(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -117,7 +117,7 @@ func (s *Service) handleTikTok(ctx context.Context, req uds.Request) (any, error
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, s.destDirFor(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -146,7 +146,7 @@ func (s *Service) handleNavidrome(ctx context.Context, req uds.Request) (any, er
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, s.destDirFor(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -219,7 +219,7 @@ func (s *Service) handleSpotify(ctx context.Context, req uds.Request) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, s.destDirFor(ctx))
 		if err != nil {
 			return nil, err
 		}

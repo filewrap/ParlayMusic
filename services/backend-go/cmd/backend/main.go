@@ -178,8 +178,12 @@ func run() error {
 	}
 
 	server := uds.NewServer(cfg.SocketPath())
-	voiceMgr := voice.NewManager(client, func(ctx context.Context, chatID int64, localSDP string) (string, int64, error) {
-		return server.RequestJoin(ctx, chatID, localSDP)
+	var voiceMgr *voice.Manager
+	voiceMgr = voice.NewManager(client, func(ctx context.Context, chatID int64, localSDP string) (string, int64, error) {
+		// /vplay joins carry video=true so the core sets
+		// is_my_video_enabled on joinVideoChat.
+		return server.RequestJoinWithVideo(ctx, chatID, localSDP,
+			voiceMgr.JoinVideoWanted(chatID))
 	})
 	voiceMgr.SetLeaveFunc(func(ctx context.Context, chatID int64, groupCallID int64) error {
 		return server.RequestLeave(ctx, chatID, groupCallID)

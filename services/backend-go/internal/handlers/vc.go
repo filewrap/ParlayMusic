@@ -55,6 +55,8 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		Speed        *float64 `json:"speed"`
 		Bass         *int     `json:"bass"`
 		PlayStatusID int64    `json:"play_status_id"`
+		// Video is /vplay: exact-id <=720p video, never audio.
+		Video bool `json:"video"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -79,7 +81,12 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	}
 	by := userIDOf(req, p.RequestedBy)
 
-	track, err := h.resolveForChat(ctx, chatID, p.Query)
+	var track model.Track
+	if p.Video {
+		track, err = h.resolveVideoTrack(ctx, p.Query)
+	} else {
+		track, err = h.resolveForChat(ctx, chatID, p.Query)
+	}
 	if err != nil {
 		return nil, errEngineUnavailable("resolve failed: %v", err)
 	}
@@ -113,7 +120,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	if p.PlayStatusID != 0 {
 		h.events.PlayProgress(chatID, p.PlayStatusID, "joining", nil)
 	}
-	if err := h.ensureCall(ctx, chatID); err != nil {
+	if err := h.ensureCallForTrack(ctx, chatID, track); err != nil {
 		h.events.VoiceError(chatID, "join_failed", err.Error())
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}

@@ -46,6 +46,7 @@ const MaxFinishedRuns = 200
 type RunPhase string
 
 const (
+	PhaseQueued      RunPhase = "queued"
 	PhaseSearching   RunPhase = "searching"
 	PhaseDownloading RunPhase = "downloading"
 	PhaseUploading   RunPhase = "uploading"
@@ -272,6 +273,24 @@ func (run *Run) SetChatID(chatID int64) {
 	run.chatID = chatID
 }
 
+// ChatID returns the requesting chat recorded on the run.
+func (run *Run) ChatID() int64 {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.chatID
+}
+
+// SetPhase moves a non-terminal run to a phase (queued while it
+// waits for a download semaphore slot, then searching).
+func (run *Run) SetPhase(phase RunPhase) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.phase == PhaseDone || run.phase == PhaseFailed {
+		return
+	}
+	run.phase = phase
+}
+
 // Get returns a run by id (live or finished), or false.
 func (r *Registry) Get(runID string) (*Run, bool) {
 	runID = r.resolveID(runID)
@@ -480,16 +499,23 @@ func (r *Registry) retire(run *Run) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.live, run.ID)
-	run.mu.Lock()
-	if run.clientID != "" {
-		delete(r.byClient, run.clientID)
-	}
-	run.mu.Unlock()
+	// The client alias survives finishing (TODO1 group C): a
+	// failed sync download's error response carries no run_id,
+	// so the core fetches the final snapshot — lossy prompt
+	// included — by its client_run_id. The alias dies with the
+	// finished-run eviction below, so the map stays bounded.
 	r.finished = append(r.finished, run)
 	var evicted []*Run
 	for len(r.finished) > MaxFinishedRuns {
 		evicted = append(evicted, r.finished[0])
 		r.finished = r.finished[1:]
+	}
+	for _, old := range evicted {
+		old.mu.Lock()
+		if old.clientID != "" {
+			delete(r.byClient, old.clientID)
+		}
+		old.mu.Unlock()
 	}
 	if r.store == nil {
 		return

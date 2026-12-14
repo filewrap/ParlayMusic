@@ -87,6 +87,11 @@ var (
 	// sleep-timer deadlines, keyed fav:<uid> / recent:<uid> /
 	// sleep:<uid>:<room>.
 	bucketMiniAppLibrary = []byte("miniapp_library")
+	// TODO1 group C: crash journal for accepted downloads
+	// (music-bot journal.py) and Soulseek PM forwarding state
+	// (flows/soulseek_chat.py subscribers/seen/reply_map).
+	bucketDownloadJournal = []byte("download_journal")
+	bucketSoulseekChat    = []byte("soulseek_chat")
 )
 
 var topBuckets = [][]byte{
@@ -99,7 +104,7 @@ var topBuckets = [][]byte{
 	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
 	bucketSongCache, bucketUploads, bucketNetEaseAuth,
-	bucketMiniAppLibrary,
+	bucketMiniAppLibrary, bucketDownloadJournal, bucketSoulseekChat,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -118,6 +123,9 @@ const (
 	BucketUploads        = "uploads"
 	BucketNetEaseAuth    = "netease_auth"
 	BucketMiniAppLibrary = "miniapp_library"
+	// TODO1 group C buckets.
+	BucketDownloadJournal = "download_journal"
+	BucketSoulseekChat    = "soulseek_chat"
 )
 
 var kvBuckets = map[string][]byte{
@@ -132,6 +140,8 @@ var kvBuckets = map[string][]byte{
 	BucketUploads:           bucketUploads,
 	BucketNetEaseAuth:       bucketNetEaseAuth,
 	BucketMiniAppLibrary:    bucketMiniAppLibrary,
+	BucketDownloadJournal:   bucketDownloadJournal,
+	BucketSoulseekChat:      bucketSoulseekChat,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.

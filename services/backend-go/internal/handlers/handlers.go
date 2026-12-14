@@ -434,7 +434,9 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		}
 		next = snap.Queue[0].Track
 	}
-	if next.IsLive {
+	if next.IsLive || next.Video {
+		// Video tracks bind from their downloaded file; there
+		// is no audio prefetch substitute.
 		return
 	}
 	switch next.Source {
@@ -526,6 +528,19 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 
 // bindTrackAt is bindTrack starting at startSec seconds (seek).
 func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Track, startSec int64) (bool, error) {
+	// Video leg: a video track needs a video-enabled call and
+	// the camera file set before the bind; an audio track
+	// clears any camera from a previous video track. Failure
+	// to get a video call fails the bind — never audio-only.
+	if track.Video {
+		if err := h.deps.Voice.EnsureVideoCall(ctx, chatID); err != nil {
+			h.clearFeeding(chatID)
+			return false, fmt.Errorf("video call unavailable: %w", err)
+		}
+		h.deps.Voice.SetCameraFile(chatID, track.VideoFile, startSec)
+	} else {
+		h.deps.Voice.SetCameraFile(chatID, "", 0)
+	}
 	if !h.hasLiveCall(chatID) {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("no active voice call in this chat")
@@ -534,9 +549,11 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("track %s has no playable stream URL", track.ID)
 	}
-	if h.transportFor(chatID) == "youtube" && startSec == 0 {
+	if !track.Video && h.transportFor(chatID) == "youtube" && startSec == 0 {
 		q := track.Title
-		if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
+		if track.Artist != "" && track.Artist != "Unknown" {
+			q = track.Artist + " " + track.Title
+		}
 		if yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q); err == nil {
 			track.StreamURL = yt.StreamURL
 			track.Source = yt.Source
@@ -581,7 +598,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
 	}
-	if lastErr != nil && h.deps.Registry != nil && startSec == 0 {
+	if lastErr != nil && !track.Video && h.deps.Registry != nil && startSec == 0 {
 		// Bind/probe failure: fall back to next source candidate
 		// automatically (e.g. Deezer preview probe died -> JioSaavn
 		// full track). Error only after every source fails.
@@ -622,7 +639,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
 func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, startSec int64) error {
-	if startSec == 0 && h.prefetch != nil {
+	if startSec == 0 && !track.Video && h.prefetch != nil {
 		if stream, ok := h.prefetch.Take(chatID, track.ID); ok {
 			if err := h.deps.Voice.PlayStream(ctx, chatID, stream.Reader(), opts); err != nil {
 				// Prefetched handle failed: fall back to the
@@ -1361,30 +1378,39 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 }
 
 func (h *Handlers) transportFor(chatID int64) string {
-    if h.deps.Store != nil {
-        if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" { return "youtube" }
-    }
-    return "parallel"
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" {
+			return "youtube"
+		}
+	}
+	return "parallel"
 }
+
 // convertTransport: autoplay/queue picks respect Transport setting.
 // YouTube transport re-resolves title+artist via Yuki and the track
 // itself carries source YouTube (card/events), not just the stream.
 func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track model.Track) model.Track {
-    if h.transportFor(chatID) != "youtube" || track.Source == "youtube" { return track }
-    q := track.Title
-    if track.Artist != "" && track.Artist != "Unknown" { q = track.Artist + " " + track.Title }
-    yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
-    if err != nil {
-        log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
-        return track
-    }
-    return yt
+	if h.transportFor(chatID) != "youtube" || track.Source == "youtube" {
+		return track
+	}
+	q := track.Title
+	if track.Artist != "" && track.Artist != "Unknown" {
+		q = track.Artist + " " + track.Title
+	}
+	yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
+	if err != nil {
+		log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
+		return track
+	}
+	return yt
 }
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
-    if h.transportFor(chatID) == "youtube" {
-        t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
-        if err == nil { return t, nil }
-        log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
-    }
-    return h.deps.Registry.Resolve(ctx, query)
+	if h.transportFor(chatID) == "youtube" {
+		t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
+		if err == nil {
+			return t, nil
+		}
+		log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
+	}
+	return h.deps.Registry.Resolve(ctx, query)
 }
