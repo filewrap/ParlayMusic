@@ -574,6 +574,30 @@ func (m *Manager) ForcePlay(chatID int64, track model.Track, by int64) (PlayOutc
  return PlayOutcome{Started:true,Track:track},nil
 }
 
+// PlayNext starts idle or inserts waiting front.
+func (m *Manager) PlayNext(chatID int64, track model.Track, by int64) (PlayOutcome,error){
+ m.mu.Lock(); defer m.mu.Unlock(); rs:=m.getOrCreateLocked(chatID)
+ if !rs.st.Playing { if containsTrackLocked(rs,track.ID){return PlayOutcome{},fmt.Errorf("%w: %s",ErrDuplicateTrack,track.Title)}; m.prependAndActivateLocked(rs,track); if len(rs.st.Queue)>0{rs.st.Queue[0].RequestedBy=by}; if err:=m.persistLocked(rs);err!=nil{return PlayOutcome{},err}; return PlayOutcome{Started:true,Track:track},nil }
+ if err:=m.enqueueLocked(rs,track,by);err!=nil{return PlayOutcome{},err}
+ item:=rs.st.Queue[len(rs.st.Queue)-1]; rs.st.Queue=append(rs.st.Queue[:len(rs.st.Queue)-1],rs.st.Queue[len(rs.st.Queue):]...)
+ rs.st.Queue=append(rs.st.Queue[:1],append([]model.QueueItem{item},rs.st.Queue[1:]...)...)
+ if err:=m.persistLocked(rs);err!=nil{return PlayOutcome{},err}; return PlayOutcome{Started:false,Track:track},nil
+}
+func (m *Manager) MoveFrontIndex(chatID int64,pos int,expected string)([]model.QueueItem,error){
+ m.mu.Lock(); defer m.mu.Unlock(); rs,ok:=m.rooms[chatID]; if !ok{return nil,fmt.Errorf("%w: empty queue",ErrInvalid)}
+ w:=waitingLocked(rs); if pos<0||pos>=len(w){return nil,fmt.Errorf("%w: position %d out of range (queue has %d items)",ErrInvalid,pos,len(w))}
+ if expected!=""&&w[pos].Track.ID!=expected{return nil,fmt.Errorf("%w: stale queue position",ErrInvalid)}
+ start:=0; if rs.st.Playing{start=1}; item:=rs.st.Queue[start+pos]; rs.st.Queue=append(rs.st.Queue[:start+pos],rs.st.Queue[start+pos+1:]...); rs.st.Queue=append(rs.st.Queue[:start],append([]model.QueueItem{item},rs.st.Queue[start:]...)...)
+ if err:=m.persistLocked(rs);err!=nil{return nil,err}; return waitingLocked(rs),nil
+}
+func (m *Manager) ForceIndex(chatID int64,pos int,expected string)(model.Track,error){
+ m.mu.Lock(); defer m.mu.Unlock(); rs,ok:=m.rooms[chatID]; if !ok{return model.Track{},fmt.Errorf("%w: empty queue",ErrInvalid)}
+ w:=waitingLocked(rs); if pos<0||pos>=len(w){return model.Track{},fmt.Errorf("%w: position %d out of range (queue has %d items)",ErrInvalid,pos,len(w))}
+ if expected!=""&&w[pos].Track.ID!=expected{return model.Track{},fmt.Errorf("%w: stale queue position",ErrInvalid)}
+ start:=0; if rs.st.Playing{start=1}; item:=rs.st.Queue[start+pos]; rs.st.Queue=append(rs.st.Queue[:start+pos],rs.st.Queue[start+pos+1:]...)
+ if rs.st.Playing&&len(rs.st.Queue)>0{notePlayedLocked(rs,rs.st.Queue[0]); rs.st.Queue[0]=item; rs.st.Queue[0].Position=0; rs.st.PositionSec=0; rs.st.Paused=false; rs.st.Loop=0; m.activateFrontLocked(rs)}else{m.prependAndActivateLocked(rs,item.Track); rs.st.Queue[0].RequestedBy=item.RequestedBy}
+ if err:=m.persistLocked(rs);err!=nil{return model.Track{},err}; return item.Track,nil
+}
 // ReplaceCurrent swaps front track metadata/stream (transport conversion), preserving queue/requester.
 func (m *Manager) ReplaceCurrent(chatID int64, track model.Track) {
  m.mu.Lock(); defer m.mu.Unlock()

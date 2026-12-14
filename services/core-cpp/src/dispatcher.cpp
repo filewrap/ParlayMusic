@@ -329,7 +329,7 @@ void Dispatcher::registerCommands() {
         routes_.push_back({std::move(cmds), scope, perm, std::move(fn)});
     };
     // Playback / queue (NoxBeats cmd/play.cpp, playback.cpp, queue_ops.cpp).
-    add({"play", "playforce", "vplay", "vplayforce"}, Scope::Group,
+    add({"play", "playforce", "playnext", "vplay", "vplayforce"}, Scope::Group,
         Perm::Everyone, [this](const CommandContext& c) { onPlay(c); });
     add({"mix"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onMix(c); });
@@ -2599,7 +2599,7 @@ void Dispatcher::renderQueueCard(const CommandContext& ctx, bool show_all) {
     }
     // Rich queue card: QUEUED badge + up-next table, styled delete
     // keyboard, classic queue text as fallback.
-    if (replyRich(ctx, rich_ui::queueCard(now, up, total, kb, text)) > 0)
+    if (replyRich(ctx, rich_ui::queueCard(now, up, total, kb, text, chat, store_.get("queue_shuffled:"+std::to_string(chat))==std::optional<std::string>("1"))) > 0)
         return;
     if (!thumb.empty() && thumbnailsOn(chat)) {
         if (replyPhoto(ctx, thumb, text, kb, false) > 0) return;
@@ -4244,6 +4244,19 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // `force` field, and the backend ignores unknown fields).
     bool force = flag_f ||
                  ctx.command == "playforce" || ctx.command == "vplayforce";
+    bool play_next = ctx.command == "playnext";
+    // Index form: /playnext 3 or /playforce 3 (unquoted number = pending position)
+    if((play_next||force)&&query.size()>=1&&query.find_first_not_of("0123456789")==std::string::npos){
+        if(!playAllowed(ctx,force)) return;
+        int64_t pos=std::stoll(query)-1; int64_t chat=vcTarget(ctx);
+        Json qb=Json::objectOf({{"chat_id",Json(chat)},{"action",Json("list")}});
+        IpcResult qr=vcCall(ctx,"queue",qb); const Json* items=qr.ok?qr.data.find("queue"):nullptr;
+        if(!items||pos<0||pos>=(int64_t)items->size()){reply(ctx,"No song at position "+query+" in pending.");return;}
+        const Json& item=items->asArray()[(size_t)pos]; const Json* tr=item.find("track"); std::string tid=tr&&tr->find("id")?tr->find("id")->asString():""; std::string title=tr&&tr->find("title")?tr->find("title")->asString():"";
+        if(force){ if(!ensureAssistant(ctx,chat))return; IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat)},{"action",Json("force")},{"position",Json(pos)},{"track_id",Json(tid)}})); if(!r.ok){replyError(ctx,r);return;} setCallActive(chat,true); reply(ctx,"Playing "+title); return; }
+        IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat)},{"action",Json("move_to_front")},{"position",Json(pos)},{"track_id",Json(tid)}})); if(!r.ok){replyError(ctx,r);return;} store_.del("queue_shuffled:"+std::to_string(chat)); reply(ctx,title+" will play next."); return;
+    }
+    if(query.size()>=2&&query.front()=='"'&&query.back()=='"') query=query.substr(1,query.size()-2);
     bool video = flag_v || cmd_video;
     // Reply-to media (or media sent with the command as its caption):
     // /play on a replied audio/video/voice/video_note/document plays
@@ -4324,7 +4337,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
                                    ctx.message.from.id, status_id,
-                                   video, force);
+                                   video, force, play_next);
             startPlayWorker(ctx, std::move(body), vcTarget(ctx),
                             status_id, query, was_active, old_id);
             return;
@@ -4333,7 +4346,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         // below (its own replies surface errors as before).
     }
     Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                           ctx.message.from.id, 0, video, force);
+                           ctx.message.from.id, 0, video, force, play_next);
     // Phase 1 telemetry: dispatch -> IPC POST issued, and POST
     // issued -> response received. "POST issued" is measured at the
     // vcCall entry (the core handing the play to the IPC layer); the
@@ -4406,7 +4419,7 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
 // error itself.
 Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
                             int64_t requested_by,
-                            int64_t play_status_id, bool video, bool force) {
+                            int64_t play_status_id, bool video, bool force, bool play_next) {
     // §4.4: the room carries the chat's stored speed/bass on every
     // play (record-only until the Phase 5 DSP); the backend reads
     // them off this body. No `force` field (§10-D13); `video`
@@ -4426,6 +4439,7 @@ Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
         body.set("play_status_id", Json(play_status_id));
     if (video) body.set("video", Json(true));
     if (force) body.set("force", Json(true));
+    if (play_next) body.set("play_next", Json(true));
     return body;
 }
 
@@ -4507,7 +4521,9 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
         IpcResult qr = vcCall(ctx, "queue", qbody);
         const Json* items = qr.ok ? qr.data.find("queue") : nullptr;
         if (items && items->size() > 0) {
-            const Json& last = items->asArray()[items->size() - 1];
+            size_t qidx=items->size()-1; std::string qid=r.data.find("queued_track_id")?r.data.find("queued_track_id")->asString():"";
+            for(size_t i=0;i<items->size();++i){const Json* tt=items->asArray()[i].find("track"); if(tt&&tt->find("id")&&tt->find("id")->asString()==qid){qidx=i;break;}}
+            const Json& last = items->asArray()[qidx];
             const Json* lt = last.find("track");
             if (lt) {
                 int64_t by = last.find("requested_by")
@@ -4515,7 +4531,7 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                                  : ctx.message.from.id;
                 ui_texts::CardTrack ct = cardTrack(*lt, by);
                 std::string text = ui_texts::queuedText(
-                    static_cast<int>(items->size()), ct);
+                    static_cast<int>(qidx+1), ct);
                 std::string thumb = effectiveThumb(chat, trackThumb(lt));
                 InlineKeyboard kb = ui_texts::queuedKeyboard(chat, ct.token);
                 // s-alias: the queueing itself still happens (the
@@ -12084,6 +12100,15 @@ void Dispatcher::cbQueue(const TgCallbackQuery& cq,
         // The card kind decides the edit method (photo caption vs
         // text); editCbCard reads the recorded card info.
         editCbCard(cq, text, kb);
+        return;
+    }
+    if (verb == "shuffle") {
+        CommandContext ctx; ctx.message.chat.id=chat_id; ctx.message.from=cq.from;
+        IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat_id)},{"action",Json("shuffle")}}));
+        if(!r.ok){answerCb(cq,"Need at least two waiting tracks to shuffle.",true);return;}
+        store_.set("queue_shuffled:"+std::to_string(chat_id),"1"); answerCb(cq,"Shuffled.");
+        std::string text; InlineKeyboard kb; std::string thumb; ui_texts::CardTrack now; std::vector<ui_texts::CardTrack> up; std::size_t total=0;
+        if(buildQueueCard(chat_id,false,text,kb,thumb,&now,&up,&total)){ auto card=rich_ui::queueCard(now,up,total,kb,text,chat_id,true); std::string err; if(!(card.ok&&tg_.editRichMessage(chat_id,cq.message_id,card.message,card.keyboard,&err))) editCbCard(cq,text,kb); }
         return;
     }
     if (verb == "del") {

@@ -59,6 +59,7 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		// Video is /vplay: exact-id <=720p video, never audio.
 		Video bool `json:"video"`
 		Force bool `json:"force"`
+		PlayNext bool `json:"play_next"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -131,6 +132,8 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 	var out room.PlayOutcome
 	if p.Force {
 		out, err = h.rooms.ForcePlay(chatID, track, by)
+	} else if p.PlayNext {
+		out, err = h.rooms.PlayNext(chatID, track, by)
 	} else {
 		out, err = h.rooms.Play(chatID, track, by)
 	}
@@ -165,8 +168,9 @@ func (h *Handlers) vcPlay(ctx context.Context, req uds.Request) (any, error) {
 		h.deps.Config.Backend.DataDir).RecordPlayAsync(by, chatID, track)
 	snap, _ := h.rooms.Snapshot(chatID)
 	if !out.Started {
+		h.maybePrefetch(chatID, snap)
 		return map[string]any{
-			"now_playing": snap, "queued": true,
+			"now_playing": snap, "queued": true, "queued_track_id": track.ID,
 			"resolved_by": track.Source,
 		}, nil
 	}
@@ -441,6 +445,7 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		Track       *model.Track `json:"track"`
 		Query       string       `json:"query"`
 		RequestedBy int64        `json:"requested_by"`
+		TrackID string `json:"track_id"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -494,7 +499,7 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		if err := h.rooms.Enqueue(chatID, track, by); err != nil {
 			return nil, mapRoomErr(err)
 		}
-		h.autoplay.Invalidate(chatID)
+		h.autoplay.Invalidate(chatID); if snap,ok:=h.rooms.Snapshot(chatID);ok{h.maybePrefetch(chatID,snap)}
 		queue, _ := h.rooms.Queue(chatID)
 		return map[string]any{"queue": queue}, nil
 	case "remove":
@@ -533,8 +538,24 @@ func (h *Handlers) vcQueue(ctx context.Context, req uds.Request) (any, error) {
 		}
 		h.autoplay.Invalidate(chatID)
 		return map[string]any{"queue": queue}, nil
+	case "move_to_front":
+		if p.Position == nil { return nil, errBadRequest("position is required") }
+		queue, err := h.rooms.MoveFrontIndex(chatID, *p.Position, p.TrackID)
+		if err != nil { return nil, mapRoomErr(err) }
+		h.autoplay.Invalidate(chatID); if snap,ok:=h.rooms.Snapshot(chatID);ok{h.maybePrefetch(chatID,snap)}
+		return map[string]any{"queue": queue}, nil
+	case "force":
+		if p.Position == nil { return nil, errBadRequest("position is required") }
+		before,_:=h.rooms.Snapshot(chatID)
+		if err:=h.ensureCall(ctx,chatID);err!=nil{return nil,errEngineUnavailable("voice join failed: %v",err)}
+		track,err:=h.rooms.ForceIndex(chatID,*p.Position,p.TrackID)
+		if err!=nil{return nil,mapRoomErr(err)}
+		h.autoplay.Invalidate(chatID)
+		if _,berr:=h.bindTrack(ctx,chatID,track);berr!=nil{ if before.Track!=nil{_ = h.rooms.RestorePlayingQueue(chatID,*before.Track,before.RequestedBy,before.PositionSec,before.Queue)}; return nil,errEngineUnavailable("voice bind failed: %v",berr)}
+		h.events.TrackStarted(chatID,track); snap,_:=h.rooms.Snapshot(chatID); h.maybePrefetch(chatID,snap)
+		return map[string]any{"now_playing":snap,"playing_now":true,"forced_track_id":track.ID},nil
 	default:
-		return nil, errBadRequest("unknown queue action %q (want add|remove|clear|list|move|shuffle)", p.Action)
+		return nil, errBadRequest("unknown queue action %q (want add|remove|clear|list|move|shuffle|move_to_front|force)", p.Action)
 	}
 }
 
@@ -653,10 +674,12 @@ func (h *Handlers) vcShuffle(ctx context.Context, req uds.Request) (any, error) 
 	if p.Enabled == nil {
 		return nil, errBadRequest("enabled is required")
 	}
+	h.chatLock(chatID).Lock(); defer h.chatLock(chatID).Unlock()
 	snap, err := h.rooms.SetShuffle(chatID, *p.Enabled)
 	if err != nil {
 		return nil, mapRoomErr(err)
 	}
+	h.autoplay.Invalidate(chatID); h.maybePrefetch(chatID,snap)
 	return nowPlayingResp(snap), nil
 }
 
@@ -1531,6 +1554,7 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 		DurationSec *int64 `json:"duration_sec"`
 		RequestedBy int64  `json:"requested_by"`
 		Force bool `json:"force"`
+		PlayNext bool `json:"play_next"`
 	}
 	if err := decodePayload(req, &p); err != nil {
 		return nil, err
@@ -1607,6 +1631,8 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 	var out room.PlayOutcome
 	if p.Force {
 		out, err = h.rooms.ForcePlay(chatID, track, by)
+	} else if p.PlayNext {
+		out, err = h.rooms.PlayNext(chatID, track, by)
 	} else {
 		out, err = h.rooms.Play(chatID, track, by)
 	}
@@ -1615,8 +1641,9 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 	}
 	snap, _ := h.rooms.Snapshot(chatID)
 	if !out.Started {
+		h.maybePrefetch(chatID, snap)
 		return map[string]any{
-			"now_playing": snap, "queued": true,
+			"now_playing": snap, "queued": true, "queued_track_id": track.ID,
 			"resolved_by": "file",
 			"voice_state": h.voiceStateForFile(chatID),
 		}, nil

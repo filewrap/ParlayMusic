@@ -1426,7 +1426,7 @@ private:
     // in-flight /play status message; 0 omits the field.
     Json vcPlayBody(int64_t chat, const std::string& query,
                     int64_t requested_by, int64_t play_status_id = 0,
-                    bool video = false, bool force = false);
+                    bool video = false, bool force = false, bool play_next = false);
     void onReplay(const CommandContext& ctx);
     void onPlayer(const CommandContext& ctx);
     void onLyrics(const CommandContext& ctx);

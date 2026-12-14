@@ -177,6 +177,7 @@ inline std::string cbPlayForce(int64_t chat_id,
                                const std::string& token) {
     return "pl:play:force:" + std::to_string(chat_id) + ":" + token;
 }
+inline std::string cbQueueShuffle(int64_t chat_id){return "pl:queue:shuffle:"+std::to_string(chat_id);}
 inline std::string cbQueueMore(int64_t chat_id) {
     return "pl:queue:more:" + std::to_string(chat_id);
 }
@@ -1468,6 +1469,7 @@ inline InlineKeyboard queueKeyboard(int64_t chat_id,
                                   cbQueueMore(chat_id),
                                   ButtonStyle::Primary)});
     }
+    kb.push_back({B::callback("Shuffle",cbQueueShuffle(chat_id),ButtonStyle::Primary),B::callback("Close",kCbClose,ButtonStyle::Danger)});
     return kb;
 }
 

@@ -236,18 +236,19 @@ inline RichCard nowPlayingCard(const ui_texts::CardTrack& track,
 inline RichCard queueCard(const ui_texts::CardTrack& now,
                           const std::vector<ui_texts::CardTrack>& up_next,
                           std::size_t total_up_next, InlineKeyboard kb,
-                          const std::string& classic_html) {
+                          const std::string& classic_html, int64_t chat_id=0, bool shuffled=false) {
     RichCard card;
     card.classic_html = classic_html;
-    card.keyboard = kb;
+    for(auto&row:kb){bool del=false;for(auto&b:row)if(b.callback_data.find(":queue:del:")!=std::string::npos)del=true;if(!del)card.keyboard.push_back(row);}
     auto nameOnly = [](std::string n) {
         auto at = n.rfind(" (@");
         if (at != std::string::npos && !n.empty() && n.back() == ')')
             n = n.substr(0, at);
         return detail::raw(n);
     };
-    bool built = card.message.heading(
-        2, rich::rtPlain("Current Queue"), &card.error);
+    bool built;
+    if(shuffled){ Json badge=rich::rtButton(rich::RichButton::callback("Shuffled","pl:noop",ButtonStyle::Primary),&card.error); built=!badge.isNull()&&card.message.heading(2,rich::rtTexts({rich::rtPlain("Current Queue "),std::move(badge)}),&card.error); }
+    else built = card.message.heading(2, rich::rtPlain("Current Queue"), &card.error);
     if (built) {
         Json playing_btn = rich::rtButton(
             rich::RichButton::callback("Playing", "pl:noop",
@@ -273,6 +274,7 @@ inline RichCard queueCard(const ui_texts::CardTrack& now,
                            rich::rtPlain(" \u2014 " + t.duration +
                                          " \u2014 " + nameOnly(t.requester))}),
             &card.error);
+        if(built&&chat_id!=0&&!t.token.empty()) built=card.message.buttonRow({rich::RichButton::callback("Play Now",ui_texts::cbPlayForce(chat_id,t.token),ButtonStyle::Primary),rich::RichButton::callback("Delete",ui_texts::cbQueueDel(chat_id,t.token),ButtonStyle::Danger)},"left",&card.error);
     }
     (void)total_up_next;
     card.ok = built;
