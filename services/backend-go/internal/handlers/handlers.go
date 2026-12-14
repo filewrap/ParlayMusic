@@ -175,7 +175,7 @@ func New(d *app.Deps) *Handlers {
 	}
 	h.autoplay = newAutoplayBuffer(
 		func(ctx context.Context, req room.PickRequest, want int) ([]model.Track, error) {
-			return fetchAutoplayCandidates(ctx, d.Registry, req, want, h.transportFor(req.ChatID))
+			return fetchAutoplayCandidates(ctx, d.Registry, req, want, h.autoplaySourceFor(req.ChatID))
 		},
 		func(t model.Track) {
 			if t.StreamURL != "" {
@@ -821,42 +821,45 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 				// in place, so a Retryable error here
 				// means its retries are spent — it
 				// advances past the track like Unknown.
+				// Bind failure must not drain pending (2026-12-14):
+				// with pending songs waiting, park on this track and
+				// leave the queue untouched. Advancing past / ending
+				// session is only for autoplay-only (no pending).
+				snap0, _ := h.rooms.Snapshot(chatID)
+				preserve := len(snap0.Queue) > 0
+				park := func() (room.AdvanceOutcome, model.NowPlaying, error) {
+					h.markStuck(chatID, out.Track.ID)
+					h.events.VoiceError(chatID, "stream_error", "voice bind failed; pending preserved")
+					snap, _ := h.rooms.Snapshot(chatID)
+					return out, snap, errEngineUnavailable("voice bind failed")
+				}
 				switch voice.Classify(berr) {
 				case voice.ClassFatal:
+					if preserve {
+						return park()
+					}
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				case voice.ClassRotate:
 					evicted := h.deps.Voice.EvictAssistantForChat(chatID, berr.Error())
-					log.Printf("handlers: advance chat %d bind failed with rotate-class error (%v); evicted assistant %q, ending session", chatID, berr, evicted)
+					log.Printf("handlers: advance chat %d bind rotate (%v); evicted %q preserve=%v", chatID, berr, evicted, preserve)
+					if preserve {
+						return park()
+					}
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				}
-				if binds >= maxBindAttempts {
-					// Budget spent: park on this track
-					// — it WAS tried (the budget is
-					// checked on failure, never before
-					// a first attempt) — and mark it
-					// stuck so the watchdog rescues it
-					// on its next tick (item 14).
-					h.markStuck(chatID, out.Track.ID)
-					h.events.VoiceError(chatID, "stream_error", "voice bind failed repeatedly; track left standing for the watchdog")
-					snap, _ := h.rooms.Snapshot(chatID)
-					return out, snap, errEngineUnavailable("voice bind failed")
+				if binds >= maxBindAttempts || preserve {
+					return park()
 				}
 				if !h.hasLiveCall(chatID) {
-					// The call is gone: end the session
-					// (item 5) instead of draining the
-					// queue into a dead call.
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				}
-				// Advance past the broken track and try the
-				// next one. The pop is consumed; the broken
-				// track never fired TrackStarted.
-				log.Printf("handlers: advance chat %d track %s failed to bind (%v); advancing past it", chatID, out.Track.ID, berr)
+				log.Printf("handlers: advance chat %d autoplay track %s bind failed (%v); next candidate", chatID, out.Track.ID, berr)
 				out, err = h.rooms.Advance(ctx, chatID, out.Track.ID, false)
 				if err != nil {
 					return out, model.NowPlaying{}, mapRoomErr(err)
@@ -1500,6 +1503,25 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 		return
 	}
 	h.setFeeding(chatID, out.Track.ID)
+}
+
+// autoplaySourceFor: Transport overrides. YouTube transport forces
+// YouTube autoplay regardless of Autoplay Source. Parallel transport
+// does not dictate a source, so the dedicated setting applies;
+// transport_only there means the parallel ladder.
+func (h *Handlers) autoplaySourceFor(chatID int64) string {
+	if h.transportFor(chatID) == "youtube" {
+		return "youtube"
+	}
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil {
+			switch st.AutoplaySource {
+			case "any", "jiosaavn", "youtube":
+				return st.AutoplaySource
+			}
+		}
+	}
+	return "parallel"
 }
 
 func (h *Handlers) transportFor(chatID int64) string {

@@ -293,6 +293,7 @@ type ChatSettings struct {
 	PaginatePurgeOld  bool   `json:"paginate_purge_old"`
 	ChatMusicDownload bool   `json:"chat_music_download"`
 	Transport         string `json:"transport"`
+	AutoplaySource    string `json:"autoplay_source,omitempty"`
 	HourlyPicks       bool   `json:"hourly_picks"`
 	HourlyPicksSet    bool   `json:"hourly_picks_set,omitempty"`
 	// QualityBitrateBps is the per-chat Opus bitrate override
@@ -339,6 +340,7 @@ func DefaultChatSettings() ChatSettings {
 		PaginatePurgeOld:  true,
 		ChatMusicDownload: true,
 		Transport:         "parallel",
+		AutoplaySource:    "transport_only",
 	}
 }
 

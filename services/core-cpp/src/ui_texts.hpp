@@ -1828,6 +1828,7 @@ struct ChatSettings {
     bool paginate_purge_old = true;
     bool chat_music_download = true;
     std::string transport = "parallel";
+    std::string autoplay_source = "transport_only";
     bool hourly_picks = true;
 };
 
@@ -1916,6 +1917,16 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
          "Parallel: all sources race, fastest full track wins. "
          "YouTube: our search finds the video, Yuki streams it. "
          "Tap the value to cycle.", s.transport == "youtube"},
+        {"Autoplay Source",
+         s.autoplay_source == "any" ? "Any"
+         : s.autoplay_source == "jiosaavn" ? "JioSaavn"
+         : s.autoplay_source == "youtube" ? "YouTube"
+                                           : "Transport Only",
+         cbSet("autoplaysource"), "autoplaysource",
+         "Where autoplay fetches from. Transport Only follows "
+         "Transport. YouTube Transport overrides this setting. "
+         "Tap the value to cycle.",
+         s.autoplay_source == "transport_only"},
         {"Hourly Picks", on_off(s.hourly_picks), cbSet("hourlypicks"),
          "hourlypicks",
          "Hourly ML picks by your taste, sent to your DM. Only "
@@ -1931,7 +1942,7 @@ inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
     return e;
 }
 inline int settingsPageCount() {
-    return (16 + kSettingsPerPage - 1) / kSettingsPerPage;
+    return (17 + kSettingsPerPage - 1) / kSettingsPerPage;
 }
 inline int clampSettingsPage(int page) {
     if (page < 0) return 0;
@@ -2032,6 +2043,10 @@ inline std::string settingInfoText(const std::string& key) {
                "to ease chat scrolling.";
     if (key == "transport")
         return "Transport: Parallel races all sources; YouTube searches YouTube and streams via Yuki.";
+    if (key == "autoplaysource")
+        return "Autoplay Source: Transport Only follows Transport; "
+               "Any, JioSaavn or YouTube fetch from there. YouTube "
+               "Transport overrides this setting.";
     if (key == "hourlypicks")
         return "Hourly Picks: ML picks by your taste in your DM, "
                "only after recent plays. Start the bot in DM to "

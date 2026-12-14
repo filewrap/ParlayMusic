@@ -949,6 +949,32 @@ func (m *Manager) RestorePlaying(chatID int64, track model.Track, requestedBy in
 	return m.persistLocked(rs)
 }
 
+// RestorePlayingQueue restores current + full pending list exactly
+// (skip-failure rollback: pending must never be lost).
+func (m *Manager) RestorePlayingQueue(chatID int64, track model.Track, requestedBy int64, positionSec int64, pending []model.QueueItem) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs, ok := m.rooms[chatID]
+	if !ok {
+		return ErrNothingPlaying
+	}
+	q := []model.QueueItem{{Position: 0, RequestedBy: requestedBy, Track: track}}
+	for _, it := range pending {
+		if it.Track.ID == track.ID {
+			continue
+		}
+		it.Position = len(q)
+		q = append(q, it)
+	}
+	rs.st.Queue = q
+	rs.st.Playing = true
+	rs.st.Paused = false
+	rs.st.PositionSec = positionSec
+	rs.startedAt = time.Now()
+	rs.st.LastTrackID = track.ID
+	return m.persistLocked(rs)
+}
+
 // ClearAutoplayHistory resets the autoplay exclude history so a
 // skip retry can pick again (user report 2026-12-13: skip found
 // no next track and current kept playing).

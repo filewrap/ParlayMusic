@@ -1548,6 +1548,8 @@ ui_texts::ChatSettings parseSettingsJson(const Json& settings) {
         s.chat_music_download = v->asBool(s.chat_music_download);
     if ((v = settings.find("transport")) != nullptr && v->isString())
         s.transport = v->asString();
+    if ((v = settings.find("autoplay_source")) != nullptr && v->isString())
+        s.autoplay_source = v->asString();
     if ((v = settings.find("hourly_picks")) != nullptr)
         s.hourly_picks = v->asBool(s.hourly_picks);
     return s;
@@ -1572,6 +1574,7 @@ void applySettingKey(ui_texts::ChatSettings& s, const std::string& key,
     else if (key == "paginate_purge_old") s.paginate_purge_old = value.asBool(s.paginate_purge_old);
     else if (key == "chat_music_download") s.chat_music_download = value.asBool(s.chat_music_download);
     else if (key == "transport" && value.isString()) s.transport = value.asString();
+    else if (key == "autoplay_source" && value.isString()) s.autoplay_source = value.asString();
     else if (key == "hourly_picks") s.hourly_picks = value.asBool(s.hourly_picks);
     // clean_mode has no field: it is derived from clean_delay_min > 0.
 }
@@ -2297,6 +2300,7 @@ bool Dispatcher::saveChatSettings(int64_t chat_id,
     postIfChanged("chat_music_download", Json(s.chat_music_download),
                   s.chat_music_download != cur.chat_music_download);
     postIfChanged("transport", Json(s.transport), s.transport != cur.transport);
+    postIfChanged("autoplay_source", Json(s.autoplay_source), s.autoplay_source != cur.autoplay_source);
     postIfChanged("hourly_picks", Json(s.hourly_picks), s.hourly_picks != cur.hourly_picks);
     return ok;
 }
@@ -12400,6 +12404,11 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         s.silent = !s.silent;
     } else if (key == "transport") {
         s.transport = s.transport == "youtube" ? "parallel" : "youtube";
+    } else if (key == "autoplaysource") {
+        s.autoplay_source = s.autoplay_source == "transport_only" ? "any"
+                            : s.autoplay_source == "any" ? "jiosaavn"
+                            : s.autoplay_source == "jiosaavn" ? "youtube"
+                                                              : "transport_only";
     } else if (key == "hourlypicks") {
         s.hourly_picks = !s.hourly_picks;
     } else if (key == "autodelete") {

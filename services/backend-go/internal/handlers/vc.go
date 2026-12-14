@@ -269,23 +269,15 @@ func (h *Handlers) vcSkip(ctx context.Context, req uds.Request) (any, error) {
 	actx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	_, snap, err = h.advancePlayback(actx, chatID, "", true)
-	if (err != nil || snap.Track == nil) && before.Track != nil &&
-		h.hasLiveCall(chatID) {
-		// Atomic skip: no next track bound, old feed still
-		// playing (prove-then-swap never killed it). Restore
-		// state/position/feeding to match the audio instead
-		// of clearing state over a live feed (2026-12-12).
-		reqBy := before.RequestedBy
-		if rerr := h.rooms.RestorePlaying(chatID, *before.Track, reqBy, before.PositionSec); rerr == nil {
+	if before.Track != nil && len(before.Queue) > 0 && (err != nil || snap.Track == nil) {
+		// Skip failure preserves pending exactly. Never endSession
+		// here: it stops the room and deletes the whole queue
+		// (user report 2026-12-14).
+		if rerr := h.rooms.RestorePlayingQueue(chatID, *before.Track, before.RequestedBy, before.PositionSec, before.Queue); rerr == nil {
 			h.setFeeding(chatID, before.Track.ID)
-			// Skip must skip (user report 2026-12-13): retry
-			// advance once with autoplay history cleared; if
-			// still no next track, end session and leave
-			// instead of silently keeping current playing.
-			log.Printf("handlers: skip chat %d no next track; ending session", chatID)
-			h.endSession(chatID, room.AdvanceOutcome{EndedTrack: before.Track})
-			idle, _ := h.rooms.Snapshot(chatID)
-			return nowPlayingResp(idle), nil
+			log.Printf("handlers: skip chat %d failed (%v); restored current + %d pending", chatID, err, len(before.Queue))
+			restored, _ := h.rooms.Snapshot(chatID)
+			return nowPlayingResp(restored), nil
 		}
 	}
 	if err != nil {

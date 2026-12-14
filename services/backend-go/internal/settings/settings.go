@@ -122,7 +122,7 @@ var knownKeys = []string{
 	"admin_mode", "play_mode", "cmd_delete", "clean_mode", "clean_delay_min",
 	"thumbnails", "autoplay", "autoplay_lang", "autoplay_mood", "silent_mode",
 	"auto_delete", "auto_delete_min", "language", "paginate_purge_old",
-	"chat_music_download", "transport", "hourly_picks",
+	"chat_music_download", "transport", "autoplay_source", "hourly_picks",
 	"quality_bitrate_bps", "quality_frame_ms", "quality_complexity",
 	"quality_vbr", "quality_fec", "quality_dtx",
 	"quality_dsp_enabled",
@@ -191,6 +191,7 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"paginate_purge_old":  st.PaginatePurgeOld,
 		"chat_music_download": st.ChatMusicDownload,
 		"transport":           transportOrDefault(st.Transport),
+		"autoplay_source":     autoplaySourceOrDefault(st.AutoplaySource),
 		"hourly_picks":        st.HourlyPicksOn(),
 		"quality_bitrate_bps": ptrInt(st.QualityBitrateBps),
 		"quality_frame_ms":    ptrInt(st.QualityFrameMs),
@@ -199,6 +200,15 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"quality_fec":         ptrBool(st.QualityFEC),
 		"quality_dtx":         ptrBool(st.QualityDTX),
 		"quality_dsp_enabled": ptrBool(st.QualityDSPEnabled),
+	}
+}
+
+func autoplaySourceOrDefault(s string) string {
+	switch s {
+	case "any", "jiosaavn", "youtube":
+		return s
+	default:
+		return "transport_only"
 	}
 }
 
@@ -465,6 +475,15 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return fmt.Errorf("transport must be parallel or youtube")
 		}
 		st.Transport = v
+	case "autoplay_source":
+		v, err := parseString(raw)
+		if err != nil {
+			return err
+		}
+		if v != "transport_only" && v != "any" && v != "jiosaavn" && v != "youtube" {
+			return fmt.Errorf("autoplay_source must be transport_only, any, jiosaavn or youtube")
+		}
+		st.AutoplaySource = v
 	default:
 		return fmt.Errorf("unknown settings key %q (known: %s)", key, strings.Join(knownKeys, ", "))
 	}
