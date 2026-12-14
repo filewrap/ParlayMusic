@@ -336,6 +336,10 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onPlayPlaylist(c); });
     add({"skip", "next"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onSkip(c); });
+    add({"previous", "prev", "back"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onPrevious(c); });
+    add({"request", "vote"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onRequestVote(c); });
     add({"autoplay-skip", "askip"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onAutoplaySkip(c); });
     add({"pause"}, Scope::Group, Perm::Everyone,
@@ -672,7 +676,7 @@ void Dispatcher::registerCommands() {
 
 bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
     if (!msg.has_media || msg.chat.type != "private") return false;
-    auto target = store_.get("sharetarget:" + std::to_string(msg.from.id));
+    auto target = store_.getExpiring("sharetarget:" + std::to_string(msg.from.id));
     if (!target) return false;
     int64_t target_id = 0;
     try {
@@ -886,7 +890,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         CommandContext ctx;
         ctx.message = msg;
         // 1. Download-settings template prompt (§9).
-        if (store_.get("dlset_tpl_pending:" + std::to_string(user))) {
+        if (store_.getExpiring("dlset_tpl_pending:" + std::to_string(user))) {
             store_.del("dlset_tpl_pending:" + std::to_string(user));
             auto cur = store_.get("dlset:" + std::to_string(user));
             std::string fmt_v = "mp3", yt_v = "0", tpl_v = text0;
@@ -913,7 +917,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         }
         // 2. Share feedback text (§22): forward to the original
         // sender as a reply to the shared audio.
-        auto fb = store_.get("sharefb:" + std::to_string(user));
+        auto fb = store_.getExpiring("sharefb:" + std::to_string(user));
         if (fb) {
             std::string sender, msg_id, fuid;
             {
@@ -978,7 +982,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
             return;
         }
         // 3. A pending share target that got text instead of music.
-        if (store_.get("sharetarget:" + std::to_string(user))) {
+        if (store_.getExpiring("sharetarget:" + std::to_string(user))) {
             if (lowerStr(trim(text0)) == "cancel") {
                 store_.del("sharetarget:" + std::to_string(user));
                 reply(ctx, "Sharing cancelled.");
@@ -3743,8 +3747,8 @@ void Dispatcher::onStart(const CommandContext& ctx) {
                         replyHtml(ctx, ui_texts::kShareSelf);
                         return;
                     }
-                    store_.set("sharetarget:" + std::to_string(uid),
-                               std::to_string(target_id));
+                    store_.setExpiring("sharetarget:" + std::to_string(uid),
+                               std::to_string(target_id), 900);
                     InlineKeyboard kb = {{InlineButton::callback(
                         ui_texts::kShareCancel, ui_texts::kCbClose)}};
                     replyKb(ctx,
@@ -4434,6 +4438,26 @@ void Dispatcher::onSkip(const CommandContext& ctx) {
     }
 }
 
+// /previous, /prev, /back: walk back to the previous track.
+// The backend owns the play-history stack (vc.previous) and
+// joins the call itself, so this works after /end too — no
+// callActive gate here.
+void Dispatcher::onPrevious(const CommandContext& ctx) {
+    if (!canManageVc(ctx)) return;
+    Json body = Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
+    IpcResult r = vcCall(ctx, "previous", body);
+    if (!r.ok) {
+        if (r.error_message.find("no previous") != std::string::npos)
+            reply(ctx, "No previous track in this chat.");
+        else
+            replyError(ctx, r);
+        return;
+    }
+    setCallActive(vcTarget(ctx), true);
+    const Json* np = r.data.find("now_playing");
+    if (np && !ctx.silent_success) editNowPlayingCard(vcTarget(ctx), *np);
+}
+
 // /autoplay-skip, /askip (Phase 6): force an autoplay mix pick now.
 // Contract vc.autoplay_skip (POST /v1/autoplay-skip). Same shape as
 // onSkip: the backend answers {now_playing} with the picked track;
@@ -4940,7 +4964,14 @@ void Dispatcher::onRestore(const CommandContext& ctx) {
             {"requested_by", Json(ctx.message.from.id)},
         });
         IpcResult r = vcCall(ctx, "queue", body);
-        if (!r.ok) break;
+        if (!r.ok) {
+            // Duplicate admission: a track already playing/queued
+            // is skipped, the rest still restores.
+            if (r.error_message.find("already in the queue") !=
+                std::string::npos)
+                continue;
+            break;
+        }
         ++added;
     }
     if (added) {
@@ -5075,62 +5106,31 @@ void Dispatcher::onMove(const CommandContext& ctx) {
     }
     int64_t from = std::stoll(args[0]);
     int64_t to = std::stoll(args[1]);
-    // The vc queue contract has no move: implement it as list -> remove
-    // -> re-add at the target position (real IPC calls, same effect).
-    // Positions are the 1-based up-next numbers from /queue; the
-    // backend list is waiting-only and 0-based (§1.7, §10-D4), so
-    // display N is waiting index N−1. Display 1 is the first waiting
-    // track — the current track is never in the list and can never be
-    // moved (the old "Cannot move the currently playing track" guard
-    // for from==1 was the index-0 bug).
-    Json list_body = Json::objectOf({
-        {"chat_id", Json(vcTarget(ctx))},
-        {"action", Json("list")},
-    });
-    IpcResult q = vcCall(ctx, "queue", list_body);
-    if (!q.ok) {
-        replyError(ctx, q);
-        return;
-    }
-    const Json* items = q.data.find("queue");
-    if (!items || from < 1 || to < 1 ||
-        from > static_cast<int64_t>(items->size()) ||
-        to > static_cast<int64_t>(items->size())) {
+    if (from < 1 || to < 1) {
         replyHtml(ctx, ui_texts::kRemoveBadPos);
         return;
-    }
-    std::vector<Json> tracks;
-    for (const auto& item : items->asArray()) {
-        const Json* t = item.find("track");
-        if (t) tracks.push_back(*t);
     }
     if (from == to) {
         reply(ctx, "Already at position " + std::to_string(to) + ".");
         return;
     }
-    Json moved = tracks[static_cast<size_t>(from) - 1];
-    tracks.erase(tracks.begin() + (from - 1));
-    tracks.insert(tracks.begin() + (to - 1), moved);
-    // Rebuild the whole waiting queue: remove every waiting item
-    // (0-based positions, from the end so positions stay valid),
-    // then re-add in the new order.
-    for (int64_t pos = static_cast<int64_t>(items->size()) - 1; pos >= 0;
-         --pos) {
-        Json rm = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("remove")},
-            {"position", Json(pos)},
-        });
-        vcCall(ctx, "queue", rm);
-    }
-    for (const auto& t : tracks) {
-        Json add = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("add")},
-            {"track", t},
-            {"requested_by", Json(ctx.message.from.id)},
-        });
-        vcCall(ctx, "queue", add);
+    // One atomic backend move (vc.queue action=move, 0-based
+    // waiting positions). The old list -> remove-all -> re-add
+    // rebuild lost requesters and broke under duplicate
+    // admission.
+    Json body = Json::objectOf({
+        {"chat_id", Json(vcTarget(ctx))},
+        {"action", Json("move")},
+        {"from", Json(from - 1)},
+        {"to", Json(to - 1)},
+    });
+    IpcResult r = vcCall(ctx, "queue", body);
+    if (!r.ok) {
+        if (r.error_message.find("out of range") != std::string::npos)
+            replyHtml(ctx, ui_texts::kRemoveBadPos);
+        else
+            replyError(ctx, r);
+        return;
     }
     replyHtml(ctx, ui_texts::queueMovedText(static_cast<int>(from),
                                               static_cast<int>(to),
@@ -5143,53 +5143,25 @@ void Dispatcher::onShuffle(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kCtlNotStreaming);
         return;
     }
-    Json list_body = Json::objectOf({
+    // One atomic backend shuffle of the waiting queue
+    // (vc.queue action=shuffle); the rebuild it replaces lost
+    // requesters and broke under duplicate admission.
+    Json body = Json::objectOf({
         {"chat_id", Json(vcTarget(ctx))},
-        {"action", Json("list")},
+        {"action", Json("shuffle")},
     });
-    IpcResult q = vcCall(ctx, "queue", list_body);
-    if (!q.ok) {
-        replyError(ctx, q);
+    IpcResult r = vcCall(ctx, "queue", body);
+    if (!r.ok) {
+        replyError(ctx, r);
         return;
     }
-    const Json* items = q.data.find("queue");
-    // Waiting-only list (§1.7): every item is a waiting track, so
-    // two waiting tracks are enough to shuffle.
+    const Json* items = r.data.find("queue");
     if (!items || items->size() < 2) {
         replyHtml(ctx, ui_texts::kShuffleFew);
         return;
     }
-    std::vector<Json> pending;
-    for (size_t i = 0; i < items->size(); ++i) {
-        const Json* t = items->asArray()[i].find("track");
-        if (t) pending.push_back(*t);
-    }
-    std::random_device rd;
-    std::mt19937 rng(rd());
-    std::shuffle(pending.begin(), pending.end(), rng);
-    // Rebuild the waiting queue in shuffled order: remove every
-    // waiting item (0-based positions, from the end so positions
-    // stay valid), then re-add.
-    for (int64_t pos = static_cast<int64_t>(pending.size()) - 1; pos >= 0;
-         --pos) {
-        Json rm = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("remove")},
-            {"position", Json(pos)},
-        });
-        vcCall(ctx, "queue", rm);
-    }
-    for (const auto& t : pending) {
-        Json add = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("add")},
-            {"track", t},
-            {"requested_by", Json(ctx.message.from.id)},
-        });
-        vcCall(ctx, "queue", add);
-    }
     replyHtml(ctx, ui_texts::queueShuffledText(
-                        static_cast<int>(pending.size()), userLabel(ctx)));
+                        static_cast<int>(items->size()), userLabel(ctx)));
 }
 
 void Dispatcher::onPos(const CommandContext& ctx) {
@@ -7095,7 +7067,12 @@ void Dispatcher::onPlayPlaylist(const CommandContext& ctx) {
             {"requested_by", Json(ctx.message.from.id)},
         });
         IpcResult ar = vcCall(ctx, "queue", add);
-        if (!ar.ok) break;
+        if (!ar.ok) {
+            if (ar.error_message.find("already in the queue") !=
+                std::string::npos)
+                continue;  // duplicate admission: skip, keep going
+            break;
+        }
         ++queued;
         added.push_back(tracks[i]);
     }
@@ -10129,13 +10106,27 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
     vcCall(fake, "activity.update", body);
     // Empty VC rule: do not leave instantly. Leave at song end,
     // or 2-minute deadline if song longer. Clear state/card.
-    if (upd.participant_count > 0)
-        vc_participant_count_[chat_id] = upd.participant_count;
-    if (upd.is_active && upd.is_joined && upd.participant_count == 1 &&
-        !vc_empty_since_.count(chat_id)) {
-        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        vc_empty_since_[chat_id] = now;
+    // The maps are shared with the detached leave thread:
+    // every access holds vc_empty_mu_ (the thread used to race
+    // the update handler, and operator[] could insert).
+    bool arm_empty = false;
+    int64_t now = 0;
+    {
+        std::lock_guard<std::mutex> lk(vc_empty_mu_);
+        if (upd.participant_count > 0)
+            vc_participant_count_[chat_id] = upd.participant_count;
+        if (upd.participant_count > 1) vc_empty_since_.erase(chat_id);
+        if (upd.is_active && upd.is_joined &&
+            upd.participant_count == 1 &&
+            !vc_empty_since_.count(chat_id)) {
+            now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+            vc_empty_since_[chat_id] = now;
+            arm_empty = true;
+        }
+    }
+    if (arm_empty) {
         Json np, track;
         int64_t wait_sec = 120;
         if (nowPlaying(chat_id, np, track)) {
@@ -10145,10 +10136,16 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
         }
         std::thread([this, chat_id, now, wait_sec]() {
             std::this_thread::sleep_for(std::chrono::seconds(wait_sec));
-            auto it = vc_empty_since_.find(chat_id);
-            if (it == vc_empty_since_.end() || it->second != now) return;
-            if (vc_participant_count_[chat_id] > 1) return;
-            vc_empty_since_.erase(it);
+            {
+                std::lock_guard<std::mutex> lk(vc_empty_mu_);
+                auto it = vc_empty_since_.find(chat_id);
+                if (it == vc_empty_since_.end() || it->second != now)
+                    return;
+                auto pc = vc_participant_count_.find(chat_id);
+                if (pc != vc_participant_count_.end() && pc->second > 1)
+                    return;
+                vc_empty_since_.erase(it);
+            }
             CommandContext ctx; ctx.message.chat.id = chat_id;
             vcCall(ctx, "stop", Json::objectOf({{"chat_id", Json(chat_id)}}));
             setCallActive(chat_id, false);
@@ -10156,7 +10153,6 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
             if (cardInfo(chat_id, cid, ph)) tg_.deleteMessage(chat_id, cid);
         }).detach();
     }
-    if (upd.participant_count > 1) vc_empty_since_.erase(chat_id);
 }
 
 void Dispatcher::handleGroupCallParticipant(
@@ -12511,73 +12507,224 @@ void Dispatcher::cbSearch(const TgCallbackQuery& cq,
     answerCb(cq, ui_texts::kSearchSuccessToast);
 }
 
+// /request <query>, /vote <query>: open a queue vote. The
+// requester's own approve counts first; the card carries
+// Approve/Decline buttons until approvals or declines reach
+// the backend threshold. Open state lives expiring in the
+// store (30 min) keyed by chat + track token; a duplicate
+// request for the same track coalesces onto the open vote.
+void Dispatcher::onRequestVote(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        reply(ctx, "Usage: /request <song name> — opens a vote to "
+                   "add it to the queue.");
+        return;
+    }
+    IpcResult sr = ipc_.post("search",
+                             Json::objectOf({
+                                 {"query", Json(query)},
+                                 {"source", Json("all")},
+                                 {"limit", Json(static_cast<int64_t>(1))},
+                             }),
+                             20);
+    if (!sr.ok) {
+        replyError(ctx, sr);
+        return;
+    }
+    const Json* results = sr.data.find("results");
+    if (!results || results->size() == 0) {
+        replyHtml(ctx, ui_texts::kSearchNoResults);
+        return;
+    }
+    Json track = results->asArray()[0];
+    std::string track_id =
+        track.find("id") ? track.find("id")->asString() : "";
+    std::string title =
+        track.find("title") ? track.find("title")->asString() : query;
+    int64_t chat_id = vcTarget(ctx);
+    std::string key = "vote:" + std::to_string(chat_id) + ":" +
+                      ui_texts::trackToken(track_id);
+    {
+        std::lock_guard<std::mutex> lk(vote_mu_);
+        if (store_.getExpiring(key)) {
+            reply(ctx, "\"" + title +
+                           "\" is already up for vote in this chat.");
+            return;
+        }
+    }
+    // Requester's approve is the first vote (backend queue.vote
+    // owns tallies + threshold queueing).
+    IpcResult r = ipc_.post("vote",
+                            Json::objectOf({
+                                {"chat_id", Json(chat_id)},
+                                {"track", track},
+                                {"vote", Json("approve")},
+                                {"voter_id", Json(ctx.message.from.id)},
+                            }),
+                            15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    int64_t approvals =
+        r.data.find("approvals") ? r.data.find("approvals")->asInt() : 1;
+    int64_t declines =
+        r.data.find("declines") ? r.data.find("declines")->asInt() : 0;
+    int64_t threshold =
+        r.data.find("threshold") ? r.data.find("threshold")->asInt() : 3;
+    bool queued = r.data.find("queued") && r.data.find("queued")->asBool();
+    if (queued) {
+        reply(ctx, "\"" + title + "\" reached the vote threshold "
+                                  "and was added to the queue.");
+        return;
+    }
+    Json state = Json::objectOf({
+        {"chat_id", Json(chat_id)},
+        {"requester_id", Json(ctx.message.from.id)},
+        {"requester_name", Json(displayName(ctx.message.from))},
+        {"track", track},
+    });
+    {
+        std::lock_guard<std::mutex> lk(vote_mu_);
+        if (store_.getExpiring(key)) {
+            reply(ctx, "\"" + title +
+                           "\" is already up for vote in this chat.");
+            return;
+        }
+        store_.setExpiring(key, state.dump(), 1800);
+    }
+    InlineKeyboard kb = {{
+        InlineButton::callback("Approve",
+                               ui_texts::cbVote("approve", track_id)),
+        InlineButton::callback("Decline",
+                               ui_texts::cbVote("decline", track_id)),
+    }};
+    replyKb(ctx,
+            ui_texts::voteOpenText(
+                ui_texts::htmlEscape(displayName(ctx.message.from)),
+                ui_texts::htmlEscape(title), approvals, declines,
+                threshold),
+            kb);
+}
+
 void Dispatcher::cbVote(const TgCallbackQuery& cq,
                         const std::vector<std::string>& parts) {
-    // pl:vote:<approve|decline>:<track_id> (daslui §23). Only
-    // callbacks from the voting chat are handled. Every path
-    // answers the callback query (§7.5: never leave a callback
-    // un-answered): a counted vote gets a confirmation toast after
-    // the card edit, an unknown vote gets the "Unknown action."
-    // alert, a foreign-chat vote gets the "You aren't allowed"
-    // alert, and a backend failure gets an alert with the failure.
-    // The track id is rejoined from parts[3:] — ids are opaque and
-    // a ':' inside one must not truncate it.
+    // pl:vote:<approve|decline>:<track token>. Open state:
+    // vote:<chat>:<token> (expiring JSON with the track +
+    // requester). vote_mu_ makes the claim atomic: exactly one
+    // callback decides the vote; the loser sees it closed.
+    // Backend queue.vote owns tallies; approvals reaching the
+    // threshold queue the track there, declines reaching it
+    // close the vote here. The requester is notified by DM
+    // either way.
     if (parts.size() < 4) {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
     const std::string& verdict = parts[2];
-    std::string track_id = parts[3];
-    for (size_t i = 4; i < parts.size(); ++i) track_id += ":" + parts[i];
+    const std::string& token = parts[3];
     if (verdict != "approve" && verdict != "decline") {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    auto chat = store_.get("vote:" + track_id);
-    if (!chat) {
-        answerCb(cq, ui_texts::kToastUnknownAction, true);
-        return;  // no vote open for this track
+    std::string key =
+        "vote:" + std::to_string(cq.chat_id) + ":" + token;
+    std::lock_guard<std::mutex> lk(vote_mu_);
+    auto raw = store_.getExpiring(key);
+    if (!raw) {
+        answerCb(cq, "This vote is closed or expired.", true);
+        return;
     }
-    int64_t vote_chat = 0;
+    Json state;
     try {
-        vote_chat = std::stoll(*chat);
+        state = Json::parse(*raw);
     } catch (...) {
+        store_.del(key);
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    if (vote_chat != cq.chat_id) {
-        answerCb(cq, ui_texts::kToastNotAllowed, true);
+    const Json* track = state.find("track");
+    if (!track) {
+        store_.del(key);
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    if (verdict == "decline") {
-        editCbCard(cq, ui_texts::voteDeclinedText(displayName(cq.from), ""),
-                   InlineKeyboard{});
-        store_.del("vote:" + track_id);
-        answerCb(cq, ui_texts::kToastVoteRecorded);
-        return;
-    }
-    CommandContext ctx;
-    ctx.message.chat.id = vote_chat;
-    ctx.message.from = cq.from;
-    ctx.command = "vote";
+    std::string title =
+        track->find("title") ? track->find("title")->asString() : "";
+    int64_t requester = state.find("requester_id")
+                            ? state.find("requester_id")->asInt()
+                            : 0;
+    std::string requester_name = state.find("requester_name")
+                                     ? state.find("requester_name")
+                                           ->asString()
+                                     : "";
     IpcResult r = ipc_.post("vote",
                             Json::objectOf({
-                                {"chat_id", Json(vote_chat)},
-                                {"track_id", Json(track_id)},
-                                {"user_id", Json(cq.from.id)},
-                                {"verdict", Json("approve")},
+                                {"chat_id", Json(cq.chat_id)},
+                                {"track", *track},
+                                {"vote", Json(verdict)},
+                                {"voter_id", Json(cq.from.id)},
                             }),
                             15);
     if (!r.ok) {
-        editCbCard(cq, ui_texts::voteQueueFailText(r.error_message),
-                   InlineKeyboard{});
-        answerCb(cq, ui_texts::voteQueueFailText(r.error_message), true);
+        // Keep the vote open for a retry; say so honestly.
+        answerCb(cq, ui_texts::voteQueueFailText(r.error_message),
+                 true);
         return;
     }
+    int64_t approvals =
+        r.data.find("approvals") ? r.data.find("approvals")->asInt() : 0;
+    int64_t declines =
+        r.data.find("declines") ? r.data.find("declines")->asInt() : 0;
+    int64_t threshold =
+        r.data.find("threshold") ? r.data.find("threshold")->asInt() : 3;
+    bool queued = r.data.find("queued") && r.data.find("queued")->asBool();
+    auto notify = [&](const std::string& text) {
+        if (requester != 0 && requester != cq.from.id) {
+            std::string err;
+            tg_.sendMessageHtml(requester, text, InlineKeyboard{}, 0,
+                                &err);
+        }
+    };
+    if (queued) {
+        store_.del(key);  // atomic claim under vote_mu_
+        editCbCard(cq,
+                   ui_texts::voteAcceptedText(
+                       ui_texts::htmlEscape(displayName(cq.from)),
+                       ui_texts::htmlEscape(title)),
+                   InlineKeyboard{});
+        notify("Your request \"" + ui_texts::htmlEscape(title) +
+               "\" reached the vote threshold and was added to "
+               "the queue.");
+        answerCb(cq, ui_texts::kToastVoteRecorded);
+        return;
+    }
+    if (declines >= threshold) {
+        store_.del(key);
+        editCbCard(cq,
+                   ui_texts::voteDeclinedText(
+                       ui_texts::htmlEscape(displayName(cq.from)),
+                       ui_texts::htmlEscape(title)),
+                   InlineKeyboard{});
+        notify("Your request \"" + ui_texts::htmlEscape(title) +
+               "\" was declined by vote.");
+        answerCb(cq, ui_texts::kToastVoteRecorded);
+        return;
+    }
+    std::string track_id =
+        track->find("id") ? track->find("id")->asString() : "";
+    InlineKeyboard kb = {{
+        InlineButton::callback("Approve",
+                               ui_texts::cbVote("approve", track_id)),
+        InlineButton::callback("Decline",
+                               ui_texts::cbVote("decline", track_id)),
+    }};
     editCbCard(cq,
-               ui_texts::voteAcceptedText(displayName(cq.from), ""),
-               InlineKeyboard{});
-    store_.del("vote:" + track_id);
+               ui_texts::voteOpenText(
+                   ui_texts::htmlEscape(requester_name),
+                   ui_texts::htmlEscape(title), approvals, declines,
+                   threshold),
+               kb);
     answerCb(cq, ui_texts::kToastVoteRecorded);
 }
 
@@ -12634,8 +12781,8 @@ void Dispatcher::cbShare(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kShareFeedbackBlocked, true);
             return;
         }
-        store_.set("sharefb:" + std::to_string(cq.from.id),
-                   parts[3] + ":" + parts[4] + ":" + parts[5]);
+        store_.setExpiring("sharefb:" + std::to_string(cq.from.id),
+                   parts[3] + ":" + parts[4] + ":" + parts[5], 900);
         answerCb(cq, "");
         editCbCard(cq, ui_texts::kShareFeedbackPrompt, InlineKeyboard{});
         return;
@@ -12886,7 +13033,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
         return;
     }
     if (verb == "pt") {
-        store_.set("dlset_tpl_pending:" + std::to_string(cq.from.id), "1");
+        store_.setExpiring("dlset_tpl_pending:" + std::to_string(cq.from.id), "1", 900);
         answerCb(cq, "");
         editCbCard(cq, ui_texts::kDlSettingsTemplatePrompt,
                    InlineKeyboard{});

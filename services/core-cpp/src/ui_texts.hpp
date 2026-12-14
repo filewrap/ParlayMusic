@@ -225,7 +225,9 @@ inline std::string cbDlFx(const std::string& run_id,
 }
 inline std::string cbVote(const std::string& verdict,
                           const std::string& track_id) {
-    return "pl:vote:" + verdict + ":" + track_id;
+    // Token, never the raw id: raw ids can bust the 64-byte
+    // callback limit and carry ':' separators.
+    return "pl:vote:" + verdict + ":" + trackToken(track_id);
 }
 inline std::string cbDel(const std::string& verdict, const std::string& id) {
     return "pl:del:" + verdict + ":" + id;
@@ -3074,6 +3076,20 @@ inline InlineKeyboard shareReceivedKeyboard(const std::string& sender,
 }
 
 // --- §23 voting --------------------------------------------------------------
+inline std::string voteOpenText(const std::string& requester,
+                                const std::string& title,
+                                int64_t approvals, int64_t declines,
+                                int64_t threshold) {
+    return fmt(
+        "<b>Song request</b>\n{title}\nRequested by {requester}.\n"
+        "Approve to add it to the queue: {approvals}/{threshold} "
+        "approvals, {declines} declines.",
+        {{"title", title},
+         {"requester", requester},
+         {"approvals", std::to_string(approvals)},
+         {"declines", std::to_string(declines)},
+         {"threshold", std::to_string(threshold)}});
+}
 inline std::string voteAcceptedText(const std::string& voter,
                                     const std::string& original) {
     return fmt("{voter} has added to queue:\n{orig}",

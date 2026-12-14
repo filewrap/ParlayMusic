@@ -159,6 +159,25 @@ int main() {
         fs::remove_all(cwd_dir, ec);
     }
 
+    // --- Durable expiring KV (pending-input TTL) ---
+    {
+        parlay::Config cfg;
+        cfg.data_dir = dir;
+        parlay::Store s(cfg);
+        s.setExpiring("sharetarget:1", "42", 900);
+        CHECK(s.getExpiring("sharetarget:1") ==
+                  std::optional<std::string>("42"),
+              "expiring kv round-trip");
+        s.setExpiring("sharetarget:2", "43", -1);
+        CHECK(!s.getExpiring("sharetarget:2"),
+              "expired kv misses");
+        CHECK(!s.get("sharetarget:2"), "expired kv deleted");
+        s.set("sharetarget:3", "44");  // legacy, no expiry
+        CHECK(!s.getExpiring("sharetarget:3"),
+              "legacy pending entry expires on read");
+        CHECK(!s.get("sharetarget:3"), "legacy pending entry deleted");
+    }
+
     fs::remove_all(dir, ec);
     std::cout << (failures == 0 ? "ALL PASS"
                                 : "FAILURES: " + std::to_string(failures))

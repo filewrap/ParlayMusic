@@ -199,7 +199,8 @@ keep working.
 | 41 | `vc.panel` | `chat_id` | `now_playing` | 10 s |
 | 42 | `vc.pause` | `chat_id` | `now_playing` | 30 s |
 | 43 | `vc.play` | `chat_id`, `query`, `requested_by` | `now_playing` | 30 s |
-| 44 | `vc.queue` | `action` (add\|remove\|clear\|list), `chat_id`, `position`, `track` | `queue` ([QueueItem]) | 30 s |
+| 44 | `vc.queue` | `action` (add\|remove\|clear\|list\|move\|shuffle), `chat_id`, `position`, `from`, `to`, `track` | `queue` ([QueueItem]) | 30 s |
+| 44a | `vc.previous` | `chat_id` | `now_playing` | 30 s |
 | 45 | `vc.radio` | `action` (start\|stop), `chat_id`, `station` | `now_playing` | 30 s |
 | 46 | `vc.resume` | `chat_id` | `now_playing` | 30 s |
 | 47 | `vc.seek` | `chat_id`, `position_sec` | `now_playing` | 30 s |
