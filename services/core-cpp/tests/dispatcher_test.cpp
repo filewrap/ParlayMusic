@@ -1747,17 +1747,18 @@ int main() {
               "play no stream_url: play succeeds without a URL");
     }
     {
-        // /vplay is accepted but the video flag is dropped from the
-        // vc.play payload (D13): the backend owns the audio now and
-        // there is no video lane.
+        // /vplay carries video=true in the vc.play payload
+        // (exact-id 720p; force stays core-side only).
         Rig rig;
         rig.ipc.play_response = play_np;
         rig.d.handleMessage(makeMsg(-1055, 111, "/vplay Test Song"));
         settle_play(rig);
-        CHECK(has_post(rig, "play") &&
-                  !contains(last_post_body(rig), "\"video\"") &&
+        bool video_posted = false;
+        for (const auto& b : rig.ipc.post_bodies)
+            if (contains(b, "\"video\":true")) video_posted = true;
+        CHECK(has_post(rig, "play") && video_posted &&
                   !contains(last_post_body(rig), "\"force\""),
-              "vplay: vc.play issued, video/force dropped");
+              "vplay: vc.play issued with video=true, no force");
         CHECK(rig.tg.replies.size() == 1 &&
                   contains(final_text(rig), "Now Playing"),
               "vplay: Now playing reply");
@@ -3466,16 +3467,20 @@ int main() {
               "event VoiceError: error text delivered to the chat");
     }
     {
-        // Unknown / no-UI events (DownloadReady) change nothing.
+        // DownloadReady (async/resumed outcome) delivers: with
+        // no readable file it reports the finish honestly.
         Rig rig;
         rig.d.onBackendEvent(
             "DownloadReady",
             parlay::Json::objectOf(
                 {{"chat_id", parlay::Json(static_cast<int64_t>(-1095))},
-                 {"track_id", parlay::Json("t9")}}));
+                 {"title", parlay::Json("Resumed Song")},
+                 {"file_path", parlay::Json("/nonexistent/x.flac")}}));
         rig.d.processPendingWork();
-        CHECK(rig.tg.edits.empty() && rig.tg.replies.empty(),
-              "event DownloadReady: no UI action");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Download finished") &&
+                  contains(rig.tg.replies[0], "Resumed Song"),
+              "event DownloadReady: outcome delivered to the chat");
     }
 
     // --- O. duplex join handshake (Phase 2) -----------------------------

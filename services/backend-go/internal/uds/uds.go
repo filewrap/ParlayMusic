@@ -624,18 +624,40 @@ func (s *Server) Emit(event string, chatID int64, data any) {
 	s.writeFrame(c, frame)
 }
 
+// Connected reports whether a core connection is live (events
+// emitted while disconnected are dropped, so must-not-lose
+// callers check first).
+func (s *Server) Connected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn != nil
+}
+
+// RequestJoinWithVideo is RequestJoin carrying the video flag:
+// the core passes it to TDLib joinVideoChat as
+// is_my_video_enabled (720p video play, TODO1 group C). A core
+// that does not know the field ignores it (audio-only join).
+func (s *Server) RequestJoinWithVideo(ctx context.Context, chatID int64, localSDP string, video bool) (string, int64, error) {
+	return s.requestJoin(ctx, chatID, "", localSDP, video)
+}
+
 // RequestJoin sends a backend-initiated JoinRequest (§6) with the
 // backend's local SDP offer and waits for the core's JoinResponse
 // ({remote_sdp, group_call_id}). A missing handler or a failed join
 // on the core side answers ok:false, which is an error here — never
 // a silent join. The ctx deadline bounds the wait.
 func (s *Server) RequestJoin(ctx context.Context, chatID int64, localSDP string) (remoteSDP string, groupCallID int64, err error) {
-	return s.RequestJoinAssistant(ctx, chatID, "", localSDP)
+	return s.requestJoin(ctx, chatID, "", localSDP, false)
 }
 
 // RequestJoinAssistant is RequestJoin routed to one pool
-// assistant session in the core (assistant_id "" = primary).
-func (s *Server) RequestJoinAssistant(ctx context.Context, chatID int64, assistantID, localSDP string) (remoteSDP string, groupCallID int64, err error) {
+// assistant session in the core (assistant_id "" = primary),
+// carrying the video flag for /vplay joins.
+func (s *Server) RequestJoinAssistant(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (remoteSDP string, groupCallID int64, err error) {
+	return s.requestJoin(ctx, chatID, assistantID, localSDP, video)
+}
+
+func (s *Server) requestJoin(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (remoteSDP string, groupCallID int64, err error) {
 	s.mu.Lock()
 	c := s.conn
 	s.mu.Unlock()
@@ -645,7 +667,7 @@ func (s *Server) RequestJoinAssistant(ctx context.Context, chatID int64, assista
 	id := s.nextJoinID.Add(1) - 1
 	frame, err := json.Marshal(map[string]any{
 		"type": "join_request", "request_id": id, "chat_id": chatID,
-		"local_sdp": localSDP, "assistant_id": assistantID,
+		"local_sdp": localSDP, "assistant_id": assistantID, "video": video,
 	})
 	if err != nil {
 		return "", 0, err

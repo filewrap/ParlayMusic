@@ -47,7 +47,7 @@ func TestPoolFailoverTriedSet(t *testing.T) {
 	m.createCall = func(chatID int64) (string, error) { return "sdp", nil }
 	m.RegisterAssistantPool(2) // 3 total
 	var tried []string
-	m.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string) (string, int64, error) {
+	m.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (string, int64, error) {
 		tried = append(tried, assistantID)
 		return "", 0, errors.New("FLOOD_WAIT_300")
 	})
@@ -82,7 +82,7 @@ func TestJoinCoalesces(t *testing.T) {
 	m.createCall = func(chatID int64) (string, error) { return "sdp", nil }
 	var joins atomic.Int32
 	release := make(chan struct{})
-	m.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string) (string, int64, error) {
+	m.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (string, int64, error) {
 		joins.Add(1)
 		<-release
 		return "", 0, errors.New("GROUPCALL_FORBIDDEN")

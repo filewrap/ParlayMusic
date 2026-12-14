@@ -52,6 +52,7 @@ func (s *Service) handleDeezerCollection(ctx context.Context, req uds.Request, b
 			titles[i] = t.Artist + " - " + t.Title
 		}
 		run.SetTitles(titles)
+		dest = s.destDirFor(ctx)
 		var downloaded []string
 		var failed []any
 		for _, track := range tracks {

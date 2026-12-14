@@ -409,11 +409,108 @@ def _download(params):
     return {"file_path": after[-1]}
 
 
+# 720p video format ladder (TODO1 group C; TgMusicBot
+# downloader/youtube.go + Parvati iota.rs shape): prefer mp4
+# video + m4a audio for a clean merge, never above max_height.
+def _video_format(max_height):
+    return (
+        "bestvideo[height<=%d][ext=mp4]+bestaudio[ext=m4a]/"
+        "best[height<=%d][ext=mp4]/"
+        "bestvideo[height<=%d]+bestaudio/"
+        "best[height<=%d]"
+    ) % (max_height, max_height, max_height, max_height)
+
+
+def _download_video(params):
+    """Download ONE exact video at <= max_height (default 720).
+
+    Returns file_path/id/title/duration/width/height/vcodec/
+    acodec proving a real video stream landed. A result with no
+    video codec or above the height cap is deleted and raised —
+    the caller must never fall back to audio silently.
+    """
+    url = (params or {}).get("url", "")
+    outdir = (params or {}).get("dir", "")
+    if not url:
+        raise ValueError("download_video: url is required")
+    if not outdir:
+        raise ValueError("download_video: dir is required")
+    max_height = int((params or {}).get("max_height") or 720)
+    po_token = (params or {}).get("po_token", "")
+    os.makedirs(outdir, exist_ok=True)
+    opts = _base_opts()
+    opts.update({
+        "format": _video_format(max_height),
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(outdir, "%(title).150B [%(id)s].%(ext)s"),
+        "restrictfilenames": True,
+    })
+    if po_token:
+        opts["extractor_args"]["youtube"]["po_token"] = [po_token]
+
+    def attempt(o):
+        return yt_dlp.YoutubeDL(o).extract_info(url, download=True)
+
+    try:
+        info = attempt(opts)
+    except Exception as exc:  # noqa: BLE001 - retry path below
+        if not _needs_auth(str(exc)):
+            raise
+        pool = _rotated_cookie_files()
+        if not pool:
+            raise
+        opts.pop("extractor_args", None)
+        last = None
+        info = None
+        for cf in pool:
+            opts["cookiefile"] = cf
+            try:
+                info = attempt(opts)
+                last = None
+                break
+            except Exception as exc2:  # noqa: BLE001 - next cookie file
+                last = exc2
+        if info is None:
+            raise RuntimeError(
+                "download_video failed cookieless (%s) and with cookies (%s)"
+                % (exc, last))
+    downloads = (info or {}).get("requested_downloads") or []
+    chosen = downloads[0] if downloads else (info or {})
+    file_path = chosen.get("filepath") or ""
+    height = chosen.get("height") or (info or {}).get("height") or 0
+    width = chosen.get("width") or (info or {}).get("width") or 0
+    vcodec = chosen.get("vcodec") or (info or {}).get("vcodec") or ""
+    acodec = chosen.get("acodec") or (info or {}).get("acodec") or ""
+    if not file_path or not os.path.isfile(file_path):
+        raise RuntimeError("yt-dlp download_video produced no file for %s" % url)
+    if not vcodec or vcodec == "none" or not height:
+        os.unlink(file_path)
+        raise RuntimeError(
+            "download_video for %s produced no video stream (vcodec=%r)"
+            % (url, vcodec))
+    if height > max_height:
+        os.unlink(file_path)
+        raise RuntimeError(
+            "download_video for %s exceeded %dp cap (got %dp)"
+            % (url, max_height, height))
+    return {
+        "file_path": file_path,
+        "id": (info or {}).get("id", ""),
+        "title": (info or {}).get("title", ""),
+        "duration": (info or {}).get("duration") or 0,
+        "width": width,
+        "height": height,
+        "vcodec": vcodec,
+        "acodec": acodec,
+    }
+
+
 _METHODS = {
     "ping": lambda params: {"ok": True},
     "version": lambda params: {"version": yt_dlp.version.__version__},
     "extract": _extract,
     "download": _download,
+    "download_video": _download_video,
 }
 
 

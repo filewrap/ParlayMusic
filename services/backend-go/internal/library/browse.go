@@ -9,11 +9,11 @@ package library
 //
 // Parlay adaptation: the library is the index (downloads) plus
 // the imported-library root (Artist/Album/files, item 16). A
-// preview computes proposed tags per file from, in order: the
-// index entry, the file's own tags, the Artist/Album path, and
-// the "Artist - Title" filename shape. Maintain = fill missing
-// fields only (or replace, per toggle); retag = replace managed
-// fields library-wide from the same proposal source. Apply
+// preview computes proposed tags per file from Deezer canonical
+// metadata (canonical.go: genres/year/track/lyrics, Last.fm
+// genre merge) over the index/path/filename proposal. Maintain =
+// fill missing fields only (or replace, per toggle); retag =
+// replace managed fields library-wide from canonical values. Apply
 // refuses when any previewed file changed on disk (size/mtime
 // fingerprint), applies exactly the previewed values, then
 // refreshes index entries.
@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"parlay/backend-go/internal/model"
@@ -298,8 +299,11 @@ type previewFile struct {
 	Proposed    Tags     `json:"proposed"`
 	Changes     []string `json:"changes"`
 	Unsupported bool     `json:"unsupported,omitempty"`
-	size        int64
-	mtime       int64
+	// Source is "deezer" when canonical metadata backed the
+	// proposal, "index" when only index/path data was available.
+	Source string `json:"source,omitempty"`
+	size   int64
+	mtime  int64
 }
 
 type tagPreview struct {
@@ -312,6 +316,13 @@ type tagPreview struct {
 
 const previewTTL = 2 * time.Hour // maintenance.py 2h expiry
 
+// Package-level preview registry (E20 invalidation from
+// download/import paths, which hold no library Service).
+var (
+	sharedPreviewMu sync.Mutex
+	sharedPreviews  = map[string]*tagPreview{}
+)
+
 func newPreviewID() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
@@ -320,11 +331,12 @@ func newPreviewID() string {
 
 // buildPreview computes the preview for maintain (fill/replace
 // toggles) or retag (replace all managed fields).
-func (s *Service) buildPreview(kind, query string, fields map[string]bool, replace bool) *tagPreview {
+func (s *Service) buildPreview(ctx context.Context, kind, query string, fields map[string]bool, replace bool) *tagPreview {
 	p := &tagPreview{
 		ID: newPreviewID(), Kind: kind,
 		ExpiresAt: time.Now().Add(previewTTL),
 	}
+	canonical := &canonicalCache{}
 	for _, t := range s.libraryTracks() {
 		if !matchQuery(t, query) {
 			continue
@@ -336,6 +348,16 @@ func (s *Service) buildPreview(kind, query string, fields map[string]bool, repla
 		proposal := s.proposeTags(t, current)
 		if kind == "retag" {
 			proposal = s.proposeTagsRetag(t, current)
+		}
+		// Canonical overlay (E19): Deezer album metadata +
+		// Last.fm genres + LRCLIB exact lyrics. Retag replaces
+		// managed fields with canonical values; maintain fills
+		// gaps. Lookup failure keeps the index proposal.
+		wantLyrics := fields == nil || fields["lyrics"]
+		source := "index"
+		if meta := canonical.canonicalFor(ctx, t, wantLyrics); meta != nil {
+			proposal = applyCanonical(proposal, current, meta, kind == "retag" || replace)
+			source = "deezer"
 		}
 		proposed := current
 		var changes []string
@@ -366,6 +388,7 @@ func (s *Service) buildPreview(kind, query string, fields map[string]bool, repla
 			Path: t.FilePath, Title: t.Title,
 			Current: current, Proposed: proposed, Changes: changes,
 			Unsupported: !tagWritable(t.FilePath),
+			Source:      source,
 			size:        st.Size(), mtime: st.ModTime().UnixNano(),
 		})
 	}
@@ -374,19 +397,37 @@ func (s *Service) buildPreview(kind, query string, fields map[string]bool, repla
 
 func (s *Service) storePreview(p *tagPreview, scope string) {
 	p.Scope = scope
-	s.previewMu.Lock()
-	defer s.previewMu.Unlock()
-	if s.previews == nil {
-		s.previews = map[string]*tagPreview{}
+	sharedPreviewMu.Lock()
+	defer sharedPreviewMu.Unlock()
+	if sharedPreviews == nil {
+		sharedPreviews = map[string]*tagPreview{}
 	}
 	// Opportunistic expiry sweep.
 	now := time.Now()
-	for id, old := range s.previews {
+	for id, old := range sharedPreviews {
 		if now.After(old.ExpiresAt) {
-			delete(s.previews, id)
+			delete(sharedPreviews, id)
 		}
 	}
-	s.previews[p.ID] = p
+	sharedPreviews[p.ID] = p
+}
+
+func (s *Service) dropPreview(id string) {
+	sharedPreviewMu.Lock()
+	defer sharedPreviewMu.Unlock()
+	delete(sharedPreviews, id)
+}
+
+// InvalidatePreviews drops every pending preview (E20:
+// downloads/imports invalidate previews — the files they were
+// computed against may have changed). Wired through the shared
+// service so download/import paths can call it.
+// InvalidateTagPreviews drops every pending maintain/retag
+// preview; download/import completion calls it.
+func InvalidateTagPreviews() {
+	sharedPreviewMu.Lock()
+	defer sharedPreviewMu.Unlock()
+	sharedPreviews = map[string]*tagPreview{}
 }
 
 func previewResponse(p *tagPreview) map[string]any {
@@ -415,22 +456,22 @@ type previewRequest struct {
 	Scope   string          `json:"scope"`
 }
 
-func (s *Service) handleMaintainPreview(_ context.Context, req uds.Request) (any, error) {
+func (s *Service) handleMaintainPreview(ctx context.Context, req uds.Request) (any, error) {
 	var body previewRequest
 	if len(req.Payload) > 0 {
 		_ = json.Unmarshal(req.Payload, &body)
 	}
-	p := s.buildPreview("maintain", body.Query, body.Fields, body.Replace)
+	p := s.buildPreview(ctx, "maintain", body.Query, body.Fields, body.Replace)
 	s.storePreview(p, body.Scope)
 	return previewResponse(p), nil
 }
 
-func (s *Service) handleRetagPreview(_ context.Context, req uds.Request) (any, error) {
+func (s *Service) handleRetagPreview(ctx context.Context, req uds.Request) (any, error) {
 	var body previewRequest
 	if len(req.Payload) > 0 {
 		_ = json.Unmarshal(req.Payload, &body)
 	}
-	p := s.buildPreview("retag", body.Query, body.Fields, true)
+	p := s.buildPreview(ctx, "retag", body.Query, body.Fields, true)
 	s.storePreview(p, body.Scope)
 	return previewResponse(p), nil
 }
@@ -448,23 +489,24 @@ func (s *Service) applyPreview(kind string, req uds.Request) (any, error) {
 	if body.PreviewID == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "preview_id is required")
 	}
-	s.previewMu.Lock()
-	p, ok := s.previews[body.PreviewID]
-	if ok {
-		delete(s.previews, body.PreviewID)
-	}
-	s.previewMu.Unlock()
+	sharedPreviewMu.Lock()
+	p, ok := sharedPreviews[body.PreviewID]
+	sharedPreviewMu.Unlock()
 	if !ok || p.Kind != kind {
 		return nil, uds.NewHandlerError(uds.ErrNotFound, "preview not found or already applied")
 	}
-	if time.Now().After(p.ExpiresAt) {
-		return nil, uds.NewHandlerError(uds.ErrBadRequest, "preview expired; run preview again")
-	}
-	if p.Scope != "" && body.Scope != "" && p.Scope != body.Scope {
+	// Scope is strict (E20): a scoped preview applies only from
+	// the same scope — omitting scope no longer bypasses it.
+	if p.Scope != body.Scope {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "preview belongs to another scope")
 	}
+	if time.Now().After(p.ExpiresAt) {
+		s.dropPreview(body.PreviewID)
+		return nil, uds.NewHandlerError(uds.ErrBadRequest, "preview expired; run preview again")
+	}
 	// Refuse apply if files changed on disk since preview
-	// (maintenance.py).
+	// (maintenance.py). The preview survives a transient refusal
+	// (E20) — it is consumed only once validation passes.
 	for _, f := range p.Files {
 		st, err := os.Stat(f.Path)
 		if err != nil || st.Size() != f.size || st.ModTime().UnixNano() != f.mtime {
@@ -472,6 +514,7 @@ func (s *Service) applyPreview(kind string, req uds.Request) (any, error) {
 				fmt.Sprintf("file changed since preview: %s; run preview again", filepath.Base(f.Path)))
 		}
 	}
+	s.dropPreview(body.PreviewID)
 	applied, skipped := 0, 0
 	var failures []string
 	for _, f := range p.Files {
@@ -521,13 +564,18 @@ func (s *Service) handleRetagApply(_ context.Context, req uds.Request) (any, err
 func (s *Service) handleRetagStop(_ context.Context, req uds.Request) (any, error) {
 	var body struct {
 		PreviewID string `json:"preview_id"`
+		Scope     string `json:"scope"`
 	}
 	if len(req.Payload) > 0 {
 		_ = json.Unmarshal(req.Payload, &body)
 	}
-	s.previewMu.Lock()
-	_, ok := s.previews[body.PreviewID]
-	delete(s.previews, body.PreviewID)
-	s.previewMu.Unlock()
+	sharedPreviewMu.Lock()
+	p, ok := sharedPreviews[body.PreviewID]
+	if ok && p.Scope == body.Scope {
+		delete(sharedPreviews, body.PreviewID)
+	} else {
+		ok = false
+	}
+	sharedPreviewMu.Unlock()
 	return map[string]any{"stopped": ok}, nil
 }

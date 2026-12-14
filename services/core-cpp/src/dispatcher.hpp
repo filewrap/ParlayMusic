@@ -800,10 +800,12 @@ private:
     // joinVideoChat, fill response_out {remote_sdp, group_call_id}.
     // False + error when any step fails (no fake success).
     bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
-                         Json& response_out, std::string& error);
+                         Json& response_out, std::string& error,
+                         bool video = false);
     bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
                          const std::string& assistant_id,
-                         Json& response_out, std::string& error);
+                         Json& response_out, std::string& error,
+                         bool video = false);
     // Main-thread handling of one dequeued backend event.
     void onTrackEvent(const std::string& event, const Json& data);
     // PlayProgress event for an in-flight /play: deliberately no UI
@@ -1345,7 +1347,8 @@ private:
     // PlayProgress events so the core can route them to the right
     // in-flight /play status message; 0 omits the field.
     Json vcPlayBody(int64_t chat, const std::string& query,
-                    int64_t requested_by, int64_t play_status_id = 0);
+                    int64_t requested_by, int64_t play_status_id = 0,
+                    bool video = false);
     void onReplay(const CommandContext& ctx);
     void onPlayer(const CommandContext& ctx);
     void onLyrics(const CommandContext& ctx);
@@ -1467,6 +1470,7 @@ private:
     void onAdmincache(const CommandContext& ctx);
     void onRmcache(const CommandContext& ctx);
     void onCleanup(const CommandContext& ctx);
+    void onSoulseekChat(const CommandContext& ctx);
     void cbCleanup(const TgCallbackQuery& cq,
                    const std::vector<std::string>& parts);
     // Port group B (items 9-16): profile-audio bare /play, NetEase
@@ -1635,6 +1639,7 @@ private:
     struct PendingJoin {
         int64_t chat_id = 0;
         std::string local_sdp;
+        bool video = false;
         std::shared_ptr<std::promise<Json>> done;
     };
     std::mutex joins_mu_;

@@ -34,7 +34,7 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 |---|---|---|---|
 | `/play` | `<song, link or id>` (`-f` force, `-v` video) | play_mode | `vc.play` → backend-go (single backend, UDS) |
 | `/playforce` | same as play, forces | play_mode | `vc.play` (force) |
-| `/vplay`, `/vplayforce` | `<...>` video in VC | play_mode | `vc.play` (video) |
+| `/vplay`, `/vplayforce` | `<YouTube link/id/name>` exact video, <=720p, in VC; never audio fallback | play_mode | `vc.play` `video=true` |
 | `/playplaylist` | — | play_mode | playlist → `vc.play` |
 | `/pause`, `/resume` | — | admin | `vc.pause` / `vc.resume` |
 | `/skip`, `/next` | — | admin | `vc.skip` (resets loop) |

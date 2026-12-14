@@ -444,7 +444,9 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		}
 		next = snap.Queue[0].Track
 	}
-	if next.IsLive {
+	if next.IsLive || next.Video {
+		// Video tracks bind from their downloaded file; there
+		// is no audio prefetch substitute.
 		return
 	}
 	switch next.Source {
@@ -536,6 +538,19 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 
 // bindTrackAt is bindTrack starting at startSec seconds (seek).
 func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Track, startSec int64) (bool, error) {
+	// Video leg: a video track needs a video-enabled call and
+	// the camera file set before the bind; an audio track
+	// clears any camera from a previous video track. Failure
+	// to get a video call fails the bind — never audio-only.
+	if track.Video {
+		if err := h.deps.Voice.EnsureVideoCall(ctx, chatID); err != nil {
+			h.clearFeeding(chatID)
+			return false, fmt.Errorf("video call unavailable: %w", err)
+		}
+		h.deps.Voice.SetCameraFile(chatID, track.VideoFile, startSec)
+	} else {
+		h.deps.Voice.SetCameraFile(chatID, "", 0)
+	}
 	if !h.hasLiveCall(chatID) {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("no active voice call in this chat")
@@ -544,7 +559,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("track %s has no playable stream URL", track.ID)
 	}
-	if h.transportFor(chatID) == "youtube" && startSec == 0 {
+	if !track.Video && h.transportFor(chatID) == "youtube" && startSec == 0 {
 		q := track.Title
 		if track.Artist != "" && track.Artist != "Unknown" {
 			q = track.Artist + " " + track.Title
@@ -593,7 +608,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
 	}
-	if lastErr != nil && h.deps.Registry != nil && startSec == 0 {
+	if lastErr != nil && !track.Video && h.deps.Registry != nil && startSec == 0 {
 		// Bind/probe failure: fall back to next source candidate
 		// automatically (e.g. Deezer preview probe died -> JioSaavn
 		// full track). Error only after every source fails.
@@ -634,7 +649,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
 func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, startSec int64) error {
-	if startSec == 0 && h.prefetch != nil {
+	if startSec == 0 && !track.Video && h.prefetch != nil {
 		if stream, ok := h.prefetch.Take(chatID, track.ID); ok {
 			if err := h.deps.Voice.PlayStream(ctx, chatID, stream.Reader(), opts); err != nil {
 				// Prefetched handle failed: fall back to the

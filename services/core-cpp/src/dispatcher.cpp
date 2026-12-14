@@ -568,6 +568,10 @@ void Dispatcher::registerCommands() {
     // Step 7: idle-download cleanup (TgMusicBot/Navidrome-bot).
     add({"cleanup"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onCleanup(c); });
+    // Soulseek PM forwarding (music-bot soulseek_chat.py):
+    // operator-only, DM surface.
+    add({"chat"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onSoulseekChat(c); });
     // Port group B (items 11-16): NetEase QR login, cache chat,
     // library browse/maintain/retag, cross-service resolve,
     // upload/import intake.
@@ -1019,6 +1023,45 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         replyKb(ctx, ui_texts::deleteConfirmTrackText(path),
                 ui_texts::deleteConfirmKeyboard(path));
         return;
+    }
+    // Soulseek PM reply: a DM reply to a forwarded Soulseek
+    // message goes back to that peer. handled=false (not a
+    // forwarded message) falls through to the start card.
+    if (msg.chat.type == "private" && msg.has_reply_to &&
+        msg.reply_to_message_id != 0 && !trim(text0).empty() &&
+        text0.front() != '/') {
+        IpcResult r = ipc_.post(
+            "soulseek.chat.reply",
+            Json::objectOf(
+                {{"user_id", Json(msg.from.id)},
+                 {"reply_to_message_id",
+                  Json(msg.reply_to_message_id)},
+                 {"text", Json(text0)}}),
+            15);
+        const Json* handled =
+            r.ok ? r.data.find("handled") : nullptr;
+        if (handled && handled->asBool()) {
+            CommandContext ctx;
+            ctx.message = msg;
+            ctx.command = "chat";
+            const Json* sent = r.data.find("sent");
+            if (sent && sent->asBool()) {
+                const Json* un = r.data.find("username");
+                replyHtml(ctx, "Sent to <b>" +
+                                   ui_texts::htmlEscape(
+                                       un ? un->asString() : "") +
+                                   "</b> on Soulseek.");
+            } else {
+                const Json* e = r.data.find("error");
+                replyHtml(ctx,
+                          "<b>Could not send that Soulseek "
+                          "message.</b>\n" +
+                              ui_texts::htmlEscape(
+                                  e ? e->asString()
+                                    : "unknown error"));
+            }
+            return;
+        }
     }
     // In a DM, any non-command text gets the start card (§2, Tina).
     if (msg.chat.type == "private" &&
@@ -3019,8 +3062,10 @@ Json Dispatcher::onJoinRequest(const Json& request) {
     Json resp;
     std::string err;
     const Json* aid = request.find("assistant_id");
+    const Json* video_j = request.find("video");
+    bool video = video_j && video_j->asBool();
     if (doJoinVideoChat(chat->asInt(), sdp->asString(),
-                        aid ? aid->asString() : "", resp, err)) {
+                        aid ? aid->asString() : "", resp, err, video)) {
         return Json::objectOf(
             {{"ok", Json(true)}, {"data", resp}});
     }
@@ -3081,7 +3126,8 @@ void Dispatcher::processPendingWork() {
     for (auto& j : joins) {
         Json resp;
         std::string err;
-        if (doJoinVideoChat(j.chat_id, j.local_sdp, resp, err)) {
+        if (doJoinVideoChat(j.chat_id, j.local_sdp, resp, err,
+                            j.video)) {
             j.done->set_value(Json::objectOf(
                 {{"ok", Json(true)}, {"data", resp}}));
         } else {
@@ -3124,6 +3170,31 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
     if (event == "RecReady" || event == "CompanionMessage" ||
         event == "MlListenDone") {
         onMlEvent(event, data);
+        return;
+    }
+    if (event == "SoulseekPM") {
+        const Json* uid = data.find("user_id");
+        const Json* un = data.find("username");
+        const Json* tx = data.find("text");
+        int64_t user_id = uid ? uid->asInt() : 0;
+        if (user_id == 0) return;
+        std::string username = un ? un->asString() : "";
+        std::string err;
+        int64_t sent = tg_.sendMessageHtml(
+            user_id,
+            "<b>Soulseek — " + ui_texts::htmlEscape(username) +
+                "</b>\n" +
+                ui_texts::htmlEscape(tx ? tx->asString() : "") +
+                "\n\n<i>Reply to this message to answer.</i>",
+            InlineKeyboard{}, 0, &err);
+        if (sent > 0) {
+            ipc_.post("soulseek.chat.delivered",
+                      Json::objectOf(
+                          {{"user_id", Json(user_id)},
+                           {"message_id", Json(sent)},
+                           {"username", Json(username)}}),
+                      10);
+        }
         return;
     }
     // Port group B admin events (items 11/16): no chat_id, DM sudoers.
@@ -3321,8 +3392,53 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
             InlineKeyboard{}, 0, &err);
         return;
     }
-    // DownloadReady and unknown events: no UI action (forward
-    // compatibility — unknown names are ignored per the protocol).
+    if (event == "DownloadReady") {
+        // Async/resumed download outcome (crash journal): the
+        // sync path already delivered, so this fires only for
+        // jobs whose POST response never reached the user.
+        const Json* fp = data.find("file_path");
+        const Json* ti = data.find("title");
+        std::string file_path = fp ? fp->asString() : "";
+        std::string title = ti ? ti->asString() : "";
+        std::string err;
+        if (!file_path.empty() &&
+            std::filesystem::exists(file_path) &&
+            tg_.sendAudioFile(chat_id, file_path,
+                              title.empty()
+                                  ? ""
+                                  : "<b>" +
+                                        ui_texts::htmlEscape(title) +
+                                        "</b>",
+                              &err) >= 0)
+            return;
+        tg_.sendMessageHtml(
+            chat_id,
+            "<b>Download finished</b>" +
+                (title.empty()
+                     ? ""
+                     : ": " + ui_texts::htmlEscape(title)) +
+                (file_path.empty()
+                     ? ""
+                     : "\nFile: " +
+                           ui_texts::htmlEscape(file_path)),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    if (event == "DownloadFailed") {
+        const Json* ti = data.find("title");
+        const Json* er = data.find("error");
+        std::string err;
+        tg_.sendMessageHtml(
+            chat_id,
+            ui_texts::dlFailedText(
+                (ti && !ti->asString().empty()
+                     ? ti->asString() + ": "
+                     : "") +
+                (er ? er->asString() : "download failed")),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    // Unknown events: no UI action (forward compatibility).
 }
 
 // --- /play async status flow (NoxBeats/TgMusicBot/Parvati) -------------
@@ -3695,14 +3811,17 @@ int Dispatcher::assistantIndexFor(const std::string& assistant_id) const {
 
 bool Dispatcher::doJoinVideoChat(int64_t chat_id,
                                  const std::string& local_sdp,
-                                 Json& response_out, std::string& error) {
-    return doJoinVideoChat(chat_id, local_sdp, "", response_out, error);
+                                 Json& response_out, std::string& error,
+                                 bool video) {
+    return doJoinVideoChat(chat_id, local_sdp, "", response_out, error,
+                           video);
 }
 
 bool Dispatcher::doJoinVideoChat(int64_t chat_id,
                                  const std::string& local_sdp,
                                  const std::string& assistant_id,
-                                 Json& response_out, std::string& error) {
+                                 Json& response_out, std::string& error,
+                                 bool video) {
     TdLibClient* client = assistantClientFor(assistant_id);
     if (!client) {
         error = "unknown assistant_id " + assistant_id +
@@ -3741,7 +3860,7 @@ bool Dispatcher::doJoinVideoChat(int64_t chat_id,
         if (gcid == 0) return false;
     }
     std::string remote =
-        joinVideoChat(*client, gcid, local_sdp, false, error);
+        joinVideoChat(*client, gcid, local_sdp, video, error);
     if (remote.empty()) return false;
     response_out = Json::objectOf(
         {{"remote_sdp", Json(remote)},
@@ -3928,7 +4047,19 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
 
 // --- handlers: playback ------------------------------------------------------
 void Dispatcher::onPlay(const CommandContext& ctx) {
+    bool cmd_video = ctx.command == "vplay" ||
+                     ctx.command == "vplayforce";
     if (!isGroup(ctx)) {
+        if (cmd_video) {
+            // Video playback needs a group voice chat; never
+            // silently downgrade /vplay to an audio search.
+            replyHtml(ctx,
+                      "<b>Video needs a group voice chat.</b>\n"
+                      "Use <code>/vplay</code> in a group with an "
+                      "active voice chat — it streams the exact "
+                      "video at up to 720p.");
+            return;
+        }
         // DM /play: search + preview here; playback itself needs a
         // group voice chat (or a room). Never a bare refusal.
         std::string q = trim(ctx.args);
@@ -3946,15 +4077,16 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         return;
     }
     // Flags: -f (force) -v (video) -s (shuffle, playplaylist only).
-    // -v is accepted and ignored: the backend plays audio in Phase 3
-    // (no video stream), so no `video` field is sent (§10-D13).
+    // -v / vplay: exact-id 720p video in the VC (backend
+    // vc.play video=true); failure is honest, never audio.
     auto words = splitArgs(ctx.args);
     bool flag_f = false;
+    bool flag_v = false;
     std::string query;
     for (const auto& w : words) {
         if (w == "-f") flag_f = true;
-        else if (w == "-v") { /* video: no backend effect */
-        } else if (w == "-s") { /* shuffle: only for /playplaylist */
+        else if (w == "-v") flag_v = true;
+        else if (w == "-s") { /* shuffle: only for /playplaylist */
         } else {
             if (!query.empty()) query += " ";
             query += w;
@@ -3965,6 +4097,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // `force` field, and the backend ignores unknown fields).
     bool force = flag_f ||
                  ctx.command == "playforce" || ctx.command == "vplayforce";
+    bool video = flag_v || cmd_video;
     // Reply-to media (or media sent with the command as its caption):
     // /play on a replied audio/video/voice/video_note/document plays
     // that Telegram file (source "file"). The core downloads it via
@@ -3983,6 +4116,17 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
             kind = ctx.message.media_kind;
         }
         if (!file_id.empty()) {
+            if (video) {
+                // Replied-file video streaming is not wired;
+                // refuse honestly instead of playing audio only.
+                replyHtml(ctx,
+                          "<b>Replied-file video is not supported "
+                          "yet.</b>\nUse <code>/vplay &lt;YouTube "
+                          "link or name&gt;</code> for 720p video, "
+                          "or <code>/play</code> on the reply for "
+                          "audio.");
+                return;
+            }
             if (!playAllowed(ctx, force)) return;
             if (!ensureAssistant(ctx, vcTarget(ctx))) return;
             // The replied-file path issues its own backend IPC
@@ -4036,7 +4180,8 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
             ui_texts::nextPlayAckEmoji(vcTarget(ctx)));
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                                   ctx.message.from.id, status_id);
+                                   ctx.message.from.id, status_id,
+                                   video);
             startPlayWorker(ctx, std::move(body), vcTarget(ctx),
                             status_id, query, was_active, old_id);
             return;
@@ -4045,7 +4190,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         // below (its own replies surface errors as before).
     }
     Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                           ctx.message.from.id);
+                           ctx.message.from.id, 0, video);
     // Phase 1 telemetry: dispatch -> IPC POST issued, and POST
     // issued -> response received. "POST issued" is measured at the
     // vcCall entry (the core handing the play to the IPC layer); the
@@ -4118,10 +4263,11 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
 // error itself.
 Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
                             int64_t requested_by,
-                            int64_t play_status_id) {
+                            int64_t play_status_id, bool video) {
     // §4.4: the room carries the chat's stored speed/bass on every
     // play (record-only until the Phase 5 DSP); the backend reads
-    // them off this body. No `video` / `force` fields (§10-D13).
+    // them off this body. No `force` field (§10-D13); `video`
+    // rides only for /vplay (exact-id 720p, never audio).
     // `play_status_id` (when > 0) is echoed by the backend in its
     // PlayProgress events so the core can route them to the right
     // in-flight /play status message; the backend ignores unknown
@@ -4135,6 +4281,7 @@ Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
     });
     if (play_status_id > 0)
         body.set("play_status_id", Json(play_status_id));
+    if (video) body.set("video", Json(true));
     return body;
 }
 
@@ -6199,16 +6346,22 @@ void Dispatcher::startDownloadWorker(CommandContext ctx,
         // prompt: the server run id rides in the POST response.
         IpcResult snap;
         bool have_snap = false;
-        if (r.ok) {
+        {
+            // Fetch the final snapshot on failure too: the
+            // lossy gate fails the run with lossy_available on
+            // the snapshot, and the error response carries no
+            // run_id — the client_run_id alias resolves it
+            // (backend retains the alias for finished runs).
             std::string server_run;
-            if (const Json* rid = r.data.find("run_id"))
-                server_run = rid->asString();
-            if (!server_run.empty()) {
-                snap = ipc_.get("/v1/download/progress?run_id=" +
-                                    server_run,
-                                10);
-                have_snap = snap.ok;
+            if (r.ok) {
+                if (const Json* rid = r.data.find("run_id"))
+                    server_run = rid->asString();
             }
+            if (server_run.empty()) server_run = run_id;
+            snap = ipc_.get("/v1/download/progress?run_id=" +
+                                server_run,
+                            10);
+            have_snap = snap.ok;
         }
         std::lock_guard<std::mutex> lk(work_mu_);
         pending_work_.push_back(
@@ -6234,6 +6387,32 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
                             kb.empty() ? InlineKeyboard{} : kb, &err);
     };
     if (!r.ok) {
+        // Lossy gate: no FLAC, acceptable lossy exists. Offer
+        // the prompt instead of a generic failure; Accept
+        // re-issues the Soulseek download with accept_lossy.
+        if (have_snap) {
+            const Json* la = snap.data.find("lossy_available");
+            if (la && la->asBool()) {
+                std::string summary;
+                if (const Json* ls = snap.data.find("lossy_summary"))
+                    summary = ls->asString();
+                store_.set("dllossy:" + run_id,
+                           query + "\n" +
+                               std::to_string(ctx.message.chat.id) +
+                               "\n" +
+                               std::to_string(ctx.message.from.id) +
+                               "\n" + summary);
+                edit_progress(
+                    ui_texts::fmt(
+                        ui_texts::kLossyPrompt,
+                        {{"artist", ""},
+                         {"title", ui_texts::htmlEscape(query)},
+                         {"summary",
+                          ui_texts::htmlEscape(summary)}}),
+                    ui_texts::lossyKeyboard(run_id, summary));
+                return;
+            }
+        }
         if (r.error_message == "cancelled by user") {
             // The Cancel button's download.cancel_chat landed: the
             // backend aborted the run (that exact string is the
@@ -6256,6 +6435,13 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
             return;
         }
         edit_progress(ui_texts::dlFailedText(r.error_message),
+                      InlineKeyboard{});
+        return;
+    }
+    const Json* already = r.data.find("already_queued");
+    if (already && already->asBool()) {
+        edit_progress("Already queued — that download is "
+                      "already running.",
                       InlineKeyboard{});
         return;
     }
@@ -6453,6 +6639,12 @@ void Dispatcher::deepLinkDownload(const CommandContext& ctx,
     IpcResult r = ipc_.post(action, body, 120);
     if (!r.ok) {
         edit_progress(ui_texts::dlFailedText(r.error_message));
+        return;
+    }
+    const Json* already = r.data.find("already_queued");
+    if (already && already->asBool()) {
+        edit_progress("Already queued — that download is "
+                      "already running.");
         return;
     }
     const Json* oversize = r.data.find("oversize");
@@ -13106,6 +13298,36 @@ void Dispatcher::cbDel(const TgCallbackQuery& cq,
     answerCb(cq, ui_texts::kToastUnknownAction, true);
 }
 
+void Dispatcher::onSoulseekChat(const CommandContext& ctx) {
+    // /chat [on|off|status] — Soulseek PM forwarding opt-in.
+    std::string op = lowerStr(trim(ctx.args));
+    if (op.empty()) op = "status";
+    if (op != "on" && op != "off" && op != "status") {
+        replyHtml(ctx, "Usage: <code>/chat on</code>, "
+                       "<code>/chat off</code> or "
+                       "<code>/chat status</code>.");
+        return;
+    }
+    IpcResult r = ipc_.post(
+        "soulseek.chat",
+        Json::objectOf({{"user_id", Json(ctx.message.from.id)},
+                        {"op", Json(op)}}),
+        15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* sub = r.data.find("subscribed");
+    bool on = sub && sub->asBool();
+    replyHtml(ctx,
+              std::string("<b>Soulseek chat is ") +
+                  (on ? "on" : "off") + ".</b>" +
+                  (on ? "\nNew Soulseek private messages arrive "
+                        "here. Reply to a forwarded message to "
+                        "answer that peer."
+                      : ""));
+}
+
 void Dispatcher::cbLossy(const TgCallbackQuery& cq,
                          const std::vector<std::string>& parts) {
     // pl:lossy:<accept|skip>:<id> — lossy re-encode prompt (§8).
@@ -13137,6 +13359,7 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
             if (n3 != std::string::npos) title = run->substr(n3 + 1);
         }
         store_.del("dlrun:" + id);
+        store_.del("dllossy:" + id);
         answerCb(cq, artist.empty() && title.empty()
                          ? ui_texts::kToastLossySkipped
                          : ui_texts::lossySkippedText(artist, title));
@@ -13144,6 +13367,83 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
         return;
     }
     if (verdict == "accept") {
+        // Lossy-gate retry shape: nothing was downloaded yet;
+        // re-issue the Soulseek download accepting lossy.
+        if (auto retry = store_.get("dllossy:" + id)) {
+            store_.del("dllossy:" + id);
+            std::vector<std::string> lines;
+            size_t pos = 0;
+            while (pos <= retry->size()) {
+                size_t nl = retry->find('\n', pos);
+                lines.push_back(retry->substr(
+                    pos, nl == std::string::npos
+                             ? std::string::npos
+                             : nl - pos));
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            std::string query = lines.size() > 0 ? lines[0] : "";
+            int64_t chat_id = cq.chat_id;
+            int64_t requester = cq.from.id;
+            try {
+                if (lines.size() > 1) chat_id = std::stoll(lines[1]);
+                if (lines.size() > 2)
+                    requester = std::stoll(lines[2]);
+            } catch (...) {
+            }
+            answerCb(cq, "");
+            std::string err;
+            if (cq.has_message)
+                tg_.editMessageText(chat_id, cq.message_id,
+                                    ui_texts::kDlFetching,
+                                    InlineKeyboard{}, &err);
+            std::thread([this, query, chat_id, requester,
+                         msg_id = cq.message_id] {
+                Json body = Json::objectOf({
+                    {"query", Json(query)},
+                    {"accept_lossy", Json(true)},
+                    {"chat_id", Json(chat_id)},
+                    {"requested_by", Json(requester)},
+                    {"client_run_id", Json(mintRunId())},
+                });
+                IpcResult r =
+                    ipc_.post("download.soulseek", body, 300);
+                std::lock_guard<std::mutex> lk(work_mu_);
+                pending_work_.push_back([this, r, chat_id, msg_id] {
+                    std::string err;
+                    auto edit = [&](const std::string& text) {
+                        if (msg_id > 0)
+                            tg_.editMessageText(
+                                chat_id, msg_id, text,
+                                InlineKeyboard{}, &err);
+                    };
+                    if (!r.ok) {
+                        edit(ui_texts::dlFailedText(
+                            r.error_message));
+                        return;
+                    }
+                    const Json* path = r.data.find("file_path");
+                    std::string file_path =
+                        path ? path->asString() : "";
+                    const Json* over = r.data.find("oversize");
+                    if (over && over->asBool()) {
+                        edit("That file is over the 50 MB send "
+                             "cap — not sent.");
+                        return;
+                    }
+                    if (file_path.empty() ||
+                        tg_.sendAudioFile(chat_id, file_path, "",
+                                          &err) < 0) {
+                        edit(ui_texts::dlFailedText(
+                            err.empty() ? "no file delivered"
+                                        : err));
+                        return;
+                    }
+                    edit(ui_texts::kDlSuccess);
+                });
+            }).detach();
+            return;
+        }
         // Accept the lossy fallback: deliver the stored file as-is.
         auto run = store_.get("dlrun:" + id);
         if (!run) {

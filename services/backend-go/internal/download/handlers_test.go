@@ -246,13 +246,18 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dest, "keep.mp3"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
-		if err := os.WriteFile(filepath.Join(dest, "partial.mp3"), []byte("partial"), 0o644); err != nil {
+	// E1: provider writes land in the per-job dest dir; failure
+	// cleanup removes that dir only — a concurrent job's file in
+	// the shared dest (keep.mp3 here) must survive.
+	var jobDest string
+	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run, staging string) (map[string]any, error) {
+		jobDest = svc.destDirFor(ctx)
+		if err := os.WriteFile(filepath.Join(jobDest, "partial.mp3"), []byte("partial"), 0o644); err != nil {
 			return nil, err
 		}
 		// A concurrent job's finished file landing in the shared
 		// dest mid-job must survive this job's failure cleanup.
-		if err := os.WriteFile(filepath.Join(filepath.Dir(dest), "concurrent.mp3"), []byte("other"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dest, "concurrent.mp3"), []byte("other"), 0o644); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("provider exploded")
@@ -260,7 +265,7 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	if handlerErrCode(t, err) != uds.ErrDownloadFailed {
 		t.Fatalf("failing job: code = %v, want download_failed", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "partial.mp3")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(jobDest, "partial.mp3")); !os.IsNotExist(err) {
 		t.Fatal("partial file was not deleted on failure")
 	}
 	if _, err := os.Stat(filepath.Join(dest, "keep.mp3")); err != nil {

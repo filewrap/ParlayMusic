@@ -120,7 +120,7 @@ ignored (forward compatibility).
 
 ```json
 { "type": "join_request", "request_id": 900001,
-  "chat_id": -1001234567890, "assistant_id": "assistant-2",
+  "chat_id": -1001234567890, "assistant_id": "assistant-2", "video": false,
   "local_sdp": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=…\r\n…" }
 ```
 
@@ -132,7 +132,8 @@ is registered or the join fails. The backend's `request_id`
 sequence for join requests is independent of the core's (the stub
 uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
-in-flight responses. See §6.
+in-flight responses. See §6. `video: true` (a /vplay join) makes
+the core set `is_my_video_enabled` on joinVideoChat.
 
 `assistant_id` (join_request and leave_request, optional) names
 the pool assistant session to use: `assistant` (primary, also
@@ -169,6 +170,7 @@ keep working.
 | 2 | `download.deezer` | `query`, `requested_by` | `file_path`, `track`, `run_id` | 30 s* |
 | 3 | `download.navidrome` | `url`, `requested_by` | `imported`, `track`, `run_id` | 30 s* |
 | 4 | `download.progress` | `run_id` | `run_id`, `percentage`, `done_bytes`, `total_bytes`, `speed_bytes_per_sec`, `eta_sec`, `elapsed_sec`, `phase`, `per_track`, `lossy_available`, `lossy_summary` | 10 s |
+| 5a | `soulseek.chat` / `soulseek.chat.reply` / `soulseek.chat.delivered` | `user_id`, `op` / `reply_to_message_id`, `text` / `message_id`, `username` | `subscribed` / `handled`, `sent`, `username` / `ok` | 15 s |
 | 5 | `download.soulseek` | `query`, `artist`, `title`, `duration_sec`, `accept_lossy`, `album`, `requested_by` | `file_path`, `track`, `oversize`, `size_bytes`, `peer`, `format`, `count`, `total`, `failed`, `album_dir`, `source`, `run_id` | 30 s* |
 | 6 | `download.spotify` | `url`, `requested_by` | `file_path`, `track`, `run_id` | 30 s* |
 | 7 | `download.spotify_playlist` | `mode` (zip\|files), `url`, `requested_by` | `count`, `file_path`, `file_paths`, `run_id` | 30 s* |
@@ -207,7 +209,7 @@ keep working.
 | 40 | `vc.progress` | `chat_id` | `position_sec`, `duration_sec`, `is_paused`, `is_muted`, `loop_enabled`, `now`, `next` | 10 s |
 | 41 | `vc.panel` | `chat_id` | `now_playing` | 10 s |
 | 42 | `vc.pause` | `chat_id` | `now_playing` | 30 s |
-| 43 | `vc.play` | `chat_id`, `query`, `requested_by` | `now_playing` | 30 s |
+| 43 | `vc.play` | `chat_id`, `query`, `requested_by`, `video` (optional; exact-id <=720p video, never audio) | `now_playing` | 30 s |
 | 44 | `vc.queue` | `action` (add\|remove\|clear\|list\|move\|shuffle), `chat_id`, `position`, `from`, `to`, `track` | `queue` ([QueueItem]) | 30 s |
 | 44a | `vc.previous` | `chat_id` | `now_playing` | 30 s |
 | 45 | `vc.radio` | `action` (start\|stop), `chat_id`, `station` | `now_playing` | 30 s |
@@ -573,7 +575,9 @@ The backend pushes these over the same socket whenever they happen
 | `TrackAdvanced` | `track`, `previous_track_id`, `chat_id` | parlay-dsp crossed a track boundary / EOF; the queue advanced. |
 | `TrackEnded` | `track`, `chat_id`, `reason` | A track ended without a successor. |
 | `QueueEmpty` | `chat_id` | The queue drained (autoplay decision point). |
-| `DownloadReady` | `run_id`, `file_path`, `track`, `chat_id` | An async download finished (Phase 3+; `download.*` POSTs are synchronous until then). |
+| `DownloadReady` | `run_id`, `file_path`, `title`, `chat_id` | An async/resumed (crash-journal) download finished; core delivers the file. Sync downloads never emit. |
+| `DownloadFailed` | `run_id`, `title`, `error`, `chat_id` | An async/resumed download failed (incl. resume-attempt cap); core reports it. |
+| `SoulseekPM` | `user_id`, `username`, `text` | A Soulseek private message for a /chat subscriber; core DMs it and answers `soulseek.chat.delivered`. |
 | `VoiceError` | `chat_id`, `code`, `message` | Voice-call failure the core should surface (e.g. join failed, stream error). |
 | `RecReady` | `user_id`, `chat_id`, `session_id`, `mood`, `items:[{token,rank,why_text,track}]` | ml-python pushed recommendations (opted-in users); backend enriched tokens, core renders the ML PICK card. |
 | `CompanionMessage` | `user_id`, `chat_id`, `kind` (digest/heard/streak), `text` | ml-python companion push; core renders a rich card. |

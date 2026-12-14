@@ -228,6 +228,10 @@ func NewRegistry() *Registry {
 // YtDlp returns the shared persistent yt-dlp daemon client.
 func (r *Registry) YtDlp() *YtDlpClient { return r.ytdlp }
 
+// Soulseek returns the Soulseek resolver (album folder phase,
+// lossy gate, PM chat — TODO1 group C).
+func (r *Registry) Soulseek() *SoulseekResolver { return r.soulseek }
+
 // POStatus returns the PO-token health snapshot (po.status IPC
 // action) from the YouTube resolver's shared pot client — the
 // same client every resolve mints through, so the ages/counts

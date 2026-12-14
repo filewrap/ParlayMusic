@@ -163,6 +163,65 @@ def test_cookie_pool_siblings_of_explicit_file():
     finally:
         _restore_env(saved)
 
+def test_video_format_caps_height():
+    fmt = w._video_format(720)
+    assert "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]" in fmt
+    assert "1080" not in fmt
+
+
+def test_download_video_validates_stream():
+    import tempfile
+
+    class FakeYDL:
+        info = None
+
+        def __init__(self, opts):
+            self.opts = opts
+
+        def extract_info(self, url, download=True):
+            assert download
+            return FakeYDL.info
+
+    old = w.yt_dlp.YoutubeDL
+    w.yt_dlp.YoutubeDL = FakeYDL
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v.mp4")
+            with open(path, "wb") as f:
+                f.write(b"x")
+            FakeYDL.info = {
+                "id": "dQw4w9WgXcQ", "title": "T", "duration": 10,
+                "requested_downloads": [{
+                    "filepath": path, "height": 720, "width": 1280,
+                    "vcodec": "avc1", "acodec": "mp4a",
+                }],
+            }
+            out = w._download_video({
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "dir": td, "max_height": 720,
+            })
+            assert out["height"] == 720 and out["vcodec"] == "avc1"
+            # Above cap: refused and file deleted.
+            FakeYDL.info["requested_downloads"][0]["height"] = 1080
+            try:
+                w._download_video({"url": "u", "dir": td, "max_height": 720})
+                raise AssertionError("1080p accepted")
+            except RuntimeError:
+                pass
+            assert not os.path.exists(path)
+            # No video codec: refused.
+            with open(path, "wb") as f:
+                f.write(b"x")
+            FakeYDL.info["requested_downloads"][0].update(
+                {"height": 720, "vcodec": "none"})
+            try:
+                w._download_video({"url": "u", "dir": td, "max_height": 720})
+                raise AssertionError("audio-only accepted")
+            except RuntimeError:
+                pass
+    finally:
+        w.yt_dlp.YoutubeDL = old
+
 if __name__ == "__main__":
     # Minimal runner (no pytest dependency): run each test_* function.
     import traceback

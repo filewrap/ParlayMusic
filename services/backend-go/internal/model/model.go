@@ -58,6 +58,14 @@ type Track struct {
 	// not the stream size, and is only set after verifying the file
 	// still exists on disk (stale index entries are dropped lazily).
 	SizeBytes int64 `json:"size_bytes,omitempty"`
+	// Video marks a 720p video track (/vplay, TODO1 group C):
+	// VideoFile is the downloaded exact-id video file (<=720p,
+	// validated), StreamURL points at the same file for the DSP
+	// audio decode, and the camera source reads it too. A video
+	// track must never be substituted by an audio stream.
+	Video       bool   `json:"video,omitempty"`
+	VideoFile   string `json:"video_file,omitempty"`
+	VideoHeight int    `json:"video_height,omitempty"`
 }
 
 // QueueItem is one entry in a chat's ordered list. Position is

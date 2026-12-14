@@ -34,6 +34,13 @@ type Service struct {
 	deps     *app.Deps
 	registry *Registry
 	prefs    *PrefsStore
+	// gate is the download semaphore + in-flight dedup (E1);
+	// journal is the crash ledger (E2); handlers maps action ->
+	// handler for journal resume re-issue.
+	gate     *jobGate
+	journal  *journal
+	handlers map[string]func(context.Context, uds.Request) (any, error)
+	chat     *soulseekChat
 
 	// downloadOne performs one provider download for a resolved
 	// track. It defaults to deps.Registry.Download; tests replace it
@@ -50,6 +57,13 @@ func NewService(deps *app.Deps) *Service {
 		deps:     deps,
 		registry: SharedRegistry(),
 		prefs:    SharedPrefs(),
+		gate:     newJobGate(),
+	}
+	if deps != nil {
+		s.journal = newJournal(deps.Store)
+		s.chat = newSoulseekChat(deps)
+	} else {
+		s.journal = newJournal(nil)
 	}
 	if deps != nil && deps.Registry != nil {
 		s.downloadOne = deps.Registry.Download
@@ -78,13 +92,18 @@ func NewServiceWithRegistry(deps *app.Deps, registry *Registry, prefs *PrefsStor
 // handlers only — see the package header.)
 func Register(s *uds.Server, d *app.Deps) {
 	svc := NewService(d)
-	s.Register("download.youtube", svc.handleYouTube)
-	s.Register("download.deezer", svc.handleDeezer)
-	s.Register("download.tiktok", svc.handleTikTok)
-	s.Register("download.navidrome", svc.handleNavidrome)
-	s.Register("download.spotify", svc.handleSpotify)
-	s.Register("download.spotify_playlist", svc.handleSpotifyPlaylist)
-	s.Register("download.soulseek", svc.handleSoulseek)
+	svc.handlers = map[string]func(context.Context, uds.Request) (any, error){
+		"download.youtube":          svc.handleYouTube,
+		"download.deezer":           svc.handleDeezer,
+		"download.tiktok":           svc.handleTikTok,
+		"download.navidrome":        svc.handleNavidrome,
+		"download.spotify":          svc.handleSpotify,
+		"download.spotify_playlist": svc.handleSpotifyPlaylist,
+		"download.soulseek":         svc.handleSoulseek,
+	}
+	for action, handler := range svc.handlers {
+		s.Register(action, handler)
+	}
 	s.Register("download.progress", svc.handleProgress)
 	s.Register("download.cancel", svc.handleCancel)
 	s.Register("download.cancel_chat", svc.handleCancelChat)
@@ -92,6 +111,17 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("download.cleanup", svc.handleCleanup)
 	svc.StartIdleCleanup(context.Background())
 	s.Register("mix.generate", svc.handleMix)
+	// Soulseek PM forwarding (TODO1 group C): opt-in toggle,
+	// reply-to-respond, delivered-id recording + poll loop.
+	if svc.chat != nil {
+		s.Register("soulseek.chat", svc.chat.handleChat)
+		s.Register("soulseek.chat.reply", svc.chat.handleReply)
+		s.Register("soulseek.chat.delivered", svc.chat.handleDelivered)
+		svc.chat.startPollLoop(context.Background())
+	}
+	// Crash journal resume (E2): re-issue accepted downloads a
+	// restart interrupted. After registration so handlers exist.
+	svc.resumeJournal()
 }
 
 // --- shared job plumbing --------------------------------------------
@@ -130,6 +160,20 @@ func decodeDownloadRequest(req uds.Request) (downloadRequest, error) {
 	return body, nil
 }
 
+type jobDestCtxKey struct{}
+
+// destDirFor returns the per-job dest dir carried on ctx by
+// executeJob (E1: failure cleanup can only delete this job's own
+// files), or the shared dest outside a job.
+func (s *Service) destDirFor(ctx context.Context) string {
+	if ctx != nil {
+		if dir, ok := ctx.Value(jobDestCtxKey{}).(string); ok && dir != "" {
+			return dir
+		}
+	}
+	return s.destDir()
+}
+
 // destDir returns the download destination: <data_dir>/downloads.
 func (s *Service) destDir() string {
 	if s.deps != nil && s.deps.Config != nil {
@@ -150,6 +194,10 @@ func mapDownloadErr(err error) error {
 	var herr *uds.HandlerError
 	if errors.As(err, &herr) {
 		return herr
+	}
+	var lossy *resolver.LossyAvailableError
+	if errors.As(err, &lossy) {
+		return uds.NewHandlerError(uds.ErrDownloadFailed, err.Error())
 	}
 	if resolver.IsMissingCredential(err) {
 		return uds.NewHandlerError(uds.ErrEngineUnavailable, err.Error())
@@ -187,6 +235,28 @@ func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title strin
 	if chatID == 0 {
 		chatID = body.ChatID
 	}
+	// In-flight dedup (E1): the same kind+chat+title already
+	// queued/running returns the existing run instead of a second
+	// job (music-bot "Already queued").
+	key := inflightKey(kind, chatID, title)
+	if s.gate != nil {
+		s.gate.mu.Lock()
+		existing, dup := s.gate.inflight[key]
+		s.gate.mu.Unlock()
+		if dup {
+			return map[string]any{
+				"run_id": existing, "phase": "queued",
+				"already_queued": true,
+			}, nil
+		}
+	}
+	// Crash journal (E2): persist intent before the job runs.
+	if s.journal != nil {
+		s.journal.add(journalEntry{
+			Key: key, Action: kind, Payload: req.Payload,
+			ChatID: chatID, Title: title, ClientRunID: body.ClientRunID,
+		})
+	}
 	if async {
 		// Detached from the request context (the core has already
 		// had its answer); the run's own cancel still works via
@@ -208,23 +278,61 @@ func (s *Service) runJob(ctx context.Context, req uds.Request, kind, title strin
 }
 
 func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool, do func(ctx context.Context, run *Run, dest string) (map[string]any, error)) (any, error) {
-	// Per-job staging dir inside dest: failure cleanup removes
-	// ONLY this job's files. The old snapshot-diff of the shared
-	// dest deleted every new file, including a concurrent job's
-	// finished downloads (deep audit B D1).
-	staging := filepath.Join(dest, ".job-"+run.ID)
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		run.Fail(s.registry, humanizeFailure(err))
-		return nil, mapDownloadErr(err)
+	chatID := run.ChatID()
+	key := inflightKey(run.Kind, chatID, run.Title)
+	if s.gate != nil {
+		if existing, claimed := s.gate.claim(key, run.ID); !claimed {
+			// Lost a dedup race between runJob's check and here.
+			run.Fail(s.registry, "already queued")
+			return map[string]any{
+				"run_id": existing, "phase": "queued",
+				"already_queued": true,
+			}, nil
+		}
+		defer s.gate.release(key)
+		// Queued phase until a semaphore slot frees (E1).
+		run.SetPhase(PhaseQueued)
+		if err := s.gate.acquire(run.Context()); err != nil {
+			if s.journal != nil {
+				s.journal.remove(key)
+			}
+			run.Fail(s.registry, humanizeFailure(err))
+			if async {
+				s.emitDownloadOutcome(chatID, run.ID, run.Title, "", err)
+			}
+			return nil, mapDownloadErr(err)
+		}
+		defer s.gate.done()
 	}
-	// The job runs on the run's own context: for a synchronous run
-	// that derives from the request context (deadline/cancel
-	// propagate); for an async run it is the detached context the
-	// registry cancels. Providers check it between chunks/tracks.
-	data, err := do(run.Context(), run, staging)
+	run.SetPhase(PhaseSearching)
+	// Per-job dest subdir (E1): provider writes land here, so
+	// failure cleanup removes only this job's files — never a
+	// concurrent job's finished file in the shared dest.
+	jobDest := jobDestDir(dest, run.ID)
+	staging := jobDest
+	_ = os.MkdirAll(jobDest, 0o755)
+	ctx := context.WithValue(run.Context(), jobDestCtxKey{}, jobDest)
+	data, err := do(ctx, run, jobDest)
+	if s.journal != nil {
+		// Terminal outcome known (success, failure, user-cancel):
+		// the journal entry's job is done. A shutdown mid-job
+		// never reaches here, so the entry survives for resume.
+		s.journal.remove(key)
+	}
 	if err != nil {
-		_ = os.RemoveAll(staging)
+		_ = os.RemoveAll(jobDest)
+		// Lossy gate (E6): a Soulseek lossless miss with an
+		// acceptable lossy copy records the preview on the run so
+		// download.progress carries lossy_available for the core
+		// prompt; the error itself stays honest.
+		var lossy *resolver.LossyAvailableError
+		if errors.As(err, &lossy) {
+			run.SetLossy(true, lossy.Summary)
+		}
 		run.Fail(s.registry, humanizeFailure(err))
+		if async {
+			s.emitDownloadOutcome(chatID, run.ID, run.Title, "", err)
+		}
 		return nil, mapDownloadErr(err)
 	}
 	if data != nil {
@@ -236,22 +344,15 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 		data = map[string]any{}
 	}
 	data["run_id"] = run.ID
-	// Async completion: the core learns via download.progress, and
-	// via the DownloadReady event (§4.5 — async downloads only;
-	// synchronous POSTs must NOT fire it, the response already
-	// carries the result).
+	if fp, _ := data["file_path"].(string); fp != "" {
+		run.SetFilePath(fp)
+	}
+	// Async completion outcome (E2 guarantee): the core learns via
+	// DownloadReady; synchronous POSTs must NOT fire it, the
+	// response already carries the result.
 	if async {
-		chatID := int64(0)
-		if req.HasChatID {
-			chatID = req.ChatID
-		}
-		if s.deps != nil && s.deps.Server != nil {
-			filePath, _ := data["file_path"].(string)
-			s.deps.Server.Emit("DownloadReady", chatID, map[string]any{
-				"run_id": run.ID, "file_path": filePath,
-				"track": data["track"], "chat_id": chatID,
-			})
-		}
+		filePath, _ := data["file_path"].(string)
+		s.emitDownloadOutcome(chatID, run.ID, run.Title, filePath, nil)
 	}
 	return data, nil
 }
@@ -391,8 +492,14 @@ func (s *Service) finishFile(userID int64, res resolver.DownloadResult, rename b
 			// still exists and the download still succeeded.
 		}
 	}
+	if rename && path != "" {
+		// Single files leave the per-job dir for the shared dest
+		// (E1); album/collection outputs keep their job subdir.
+		path = moveOutOfJobDir(path, res.Track.ID)
+	}
 	if path != "" {
 		library.SharedIndex().Record(res.Track, path, size)
+		library.InvalidateTagPreviews()
 	}
 	return path, size, oversize, nil
 }
