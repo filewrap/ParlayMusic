@@ -7829,11 +7829,11 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
         return;
     }
     auto card = rich_ui::qualityCard(
-        q, ui_texts::settingsQualityKeyboard(q),
+        q, ui_texts::settingsQualityKeyboard(q, -1),
         ui_texts::qualityCardText(q));
     if (card.ok && replyRich(ctx, card) > 0) return;
     replyKb(ctx, ui_texts::qualityCardText(q),
-            ui_texts::settingsQualityKeyboard(q));
+            ui_texts::settingsQualityKeyboard(q, -1));
 }
 
 void Dispatcher::onLang(const CommandContext& ctx) {
@@ -12185,7 +12185,7 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     // the screen is re-rendered from a fresh quality.get after
     // the write.
     if (key == "quality") {
-        int from_page = page >= 0 ? page : 2;
+        int from_page = page == 9 ? -1 : (page >= 0 ? page : 2);
         if (parts.size() == 3 ||
             (parts.size() == 4 && parts[3].rfind("pg", 0) == 0)) {
             answerCb(cq, "");

@@ -2282,13 +2282,24 @@ inline std::string qualityCardText(const QualityInfo& q) {
     std::string out = "<h2>Audio Quality</h2>\n\n";
     // Explanation bullets above the values (user order
     // 2026-12-12): short, one line each, always visible.
-    out += "• <b>DSP</b> — audio processing on/off; off ignores the rest.\n"
-           "• <b>Bitrate</b> — data per second; higher is clearer.\n"
-           "• <b>Frame size</b> — chunk length in ms; 20ms is balanced.\n"
-           "• <b>Complexity</b> — encoder effort; 10 is best quality.\n"
-           "• <b>VBR</b> — variable rate, better quality per data.\n"
-           "• <b>FEC</b> — repair data for weak networks.\n"
-           "• <b>DTX</b> — sends less during silence.\n\n";
+    out += "<details><summary>What do values do</summary>
+"
+           "• DSP — audio processing on/off; off ignores the rest.
+"
+           "• Bitrate — data per second; higher is clearer.
+"
+           "• Frame size — chunk length in ms; 20ms is balanced.
+"
+           "• Complexity — encoder effort; 10 is best quality.
+"
+           "• VBR — variable rate, better quality per data.
+"
+           "• FEC — repair data for weak networks.
+"
+           "• DTX — sends less during silence.
+</details>
+
+";
     if (q.dsp_enabled) {
         out += "<b>DSP:</b> on\n";
     } else {
@@ -2354,7 +2365,7 @@ inline std::string cbSetQualityDsp(bool enabled) {
 inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q,
                                               int from_page = 2) {
     using B = InlineButton;
-    std::string pg = ":pg" + std::to_string(clampSettingsPage(from_page));
+    std::string pg = ":pg" + std::to_string(from_page < 0 ? 9 : clampSettingsPage(from_page));
     auto next_of = [](int cur, std::initializer_list<int> vals) {
         bool seen = false;
         for (int v : vals) {
@@ -2370,19 +2381,18 @@ inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q,
     auto cycle = [&](const std::string& label, const std::string& info,
                      const std::string& value,
                      const std::string& data) {
-        return std::vector<B>{
-            B::callback(label, cbSetInfo(info)),
-            B::callback(value + " \u25B8", data, ButtonStyle::Primary)};
+        (void)info;
+        return std::vector<B>{B::callback(
+            label + " \u00B7 " + value + " \u25B8", data,
+            ButtonStyle::Primary)};
     };
     auto toggle = [&](const std::string& name, const std::string& info,
                       bool on, const std::string& key) {
-        return std::vector<B>{
-            B::callback(name, cbSetInfo(info)),
-            B::callback(on ? "\u2713 On" : "Off",
-                        "pl:set:quality:" + key + ":" +
-                            (on ? "0" : "1") + pg,
-                        on ? ButtonStyle::Success
-                           : ButtonStyle::Default)};
+        (void)info;
+        return std::vector<B>{B::callback(
+            name + " \u00B7 " + (on ? "\u2713 On" : "Off") + " \u25B8",
+            "pl:set:quality:" + key + ":" + (on ? "0" : "1") + pg,
+            on ? ButtonStyle::Success : ButtonStyle::Default)};
     };
     InlineKeyboard kb;
     kb.push_back(cycle("Bitrate", "qbitrate",
@@ -2399,13 +2409,14 @@ inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q,
     kb.push_back(toggle("VBR", "qvbr", q.effective.vbr, "vbr"));
     kb.push_back(toggle("FEC", "qfec", q.effective.fec, "fec"));
     kb.push_back(toggle("DTX", "qdtx", q.effective.dtx, "dtx"));
-    kb.push_back(
-        {B::callback("Reset", cbSet("quality:reset") + pg),
-         B::callback("Back",
-                     "pl:set:pg:" +
-                         std::to_string(clampSettingsPage(from_page)),
-                     ButtonStyle::Primary),
-         B::callback("Close", kCbClose, ButtonStyle::Danger)});
+    std::vector<B> foot{B::callback("Reset", cbSet("quality:reset") + pg)};
+    if (from_page >= 0)
+        foot.push_back(B::callback(
+            "Back",
+            "pl:set:pg:" + std::to_string(clampSettingsPage(from_page)),
+            ButtonStyle::Primary));
+    foot.push_back(B::callback("Close", kCbClose, ButtonStyle::Danger));
+    kb.push_back(foot);
     return kb;
 }
 

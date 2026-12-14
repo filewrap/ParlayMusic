@@ -434,79 +434,27 @@ inline RichCard settingsPageCard(const std::string& title,
 inline RichCard qualityCard(const ui_texts::QualityInfo& q,
                             InlineKeyboard kb,
                             const std::string& classic_html) {
-    RichCard card;
-    card.classic_html = classic_html;
-    // Classic inline markup buttons (user order 2026-12-12):
-    // nested rich buttons only for ordered badges/profile.
-    card.keyboard = kb;
-    bool built = card.message.heading(2, rich::rtPlain("Audio Quality"),
-                                      &card.error);
-    std::vector<rich::RichButton> badges;
-    auto badge = [&](const std::string& label, bool on) {
-        if (on)
-            badges.push_back(rich::RichButton::callback(
-                label + " ON", "pl:noop", ButtonStyle::Success));
-    };
-    badge("DSP", q.dsp_enabled);
-    badge("VBR", q.effective.vbr);
-    badge("FEC", q.effective.fec);
-    badge("DTX", q.effective.dtx);
-    if (built && !badges.empty())
-        built = card.message.buttonRow(badges, "left", &card.error);
-    std::string offs;
-    auto off = [&](const std::string& label, bool on) {
-        if (!on) offs += (offs.empty() ? "" : "  \u00B7  ") + label + " OFF";
-    };
-    off("DSP", q.dsp_enabled);
-    off("VBR", q.effective.vbr);
-    off("FEC", q.effective.fec);
-    off("DTX", q.effective.dtx);
-    if (built && !offs.empty())
-        built = card.message.paragraph(rich::rtBold(rich::rtPlain(offs)),
-                                       &card.error);
-    // Explanation bullets above the values, always visible
-    // (user order 2026-12-12), one short line each.
-    static const char* kQualityBullets[] = {
-        "\u2022 DSP \u2014 audio processing on/off; off ignores the rest.",
-        "\u2022 Bitrate \u2014 data per second; higher is clearer.",
-        "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.",
-        "\u2022 Complexity \u2014 encoder effort; 10 is best quality.",
-        "\u2022 VBR \u2014 variable rate, better quality per data.",
-        "\u2022 FEC \u2014 repair data for weak networks.",
-        "\u2022 DTX \u2014 sends less during silence.",
-    };
-    for (const char* line : kQualityBullets) {
-        if (!built) break;
-        built = card.message.paragraph(rich::rtPlain(line), &card.error);
-    }
-    if (built) {
-        std::vector<std::vector<RichMessage::TableCell>> rows;
-        rows.push_back({detail::cell("Bitrate", true),
-                        detail::cell(std::to_string(
-                                         q.effective.bitrate_bps / 1000) +
-                                     "k")});
-        rows.push_back({detail::cell("Frame size", true),
-                        detail::cell(std::to_string(q.effective.frame_ms) +
-                                     "ms")});
-        rows.push_back({detail::cell("Complexity", true),
-                        detail::cell(std::to_string(q.effective.complexity))});
-        rows.push_back({detail::cell("DSP", true),
-                        detail::cell(q.dsp_enabled ? "On" : "Off")});
-        rows.push_back({detail::cell("VBR", true),
-                        detail::cell(q.effective.vbr ? "On" : "Off")});
-        rows.push_back({detail::cell("FEC", true),
-                        detail::cell(q.effective.fec ? "On" : "Off")});
-        rows.push_back({detail::cell("DTX", true),
-                        detail::cell(q.effective.dtx ? "On" : "Off")});
-        built = detail::addTable(card, "", std::move(rows), false);
-    }
-    if (built)
-        built = card.message.paragraph(
-            rich::rtPlain("Tap a value to cycle it. Changes apply "
-                          "live."),
-            &card.error);
-    card.ok = built;
-    return card;
+    RichCard card; card.classic_html = classic_html; card.keyboard = kb;
+    bool built = card.message.heading(2, rich::rtPlain("Audio Quality"), &card.error);
+    auto line=[&](const std::string& k,const std::string& v){
+      if(built) built=card.message.paragraph(rich::rtTexts({rich::rtBold(rich::rtPlain(k+": ")),rich::rtPlain(v)}),&card.error);};
+    line("Bitrate",std::to_string(q.effective.bitrate_bps/1000)+"k");
+    line("Frame size",std::to_string(q.effective.frame_ms)+"ms");
+    line("Complexity",std::to_string(q.effective.complexity));
+    line("DSP",q.dsp_enabled?"On":"Off");
+    line("VBR",q.effective.vbr?"On":"Off");
+    line("FEC",q.effective.fec?"On":"Off");
+    line("DTX",q.effective.dtx?"On":"Off");
+    if(built) built=detail::addDetails(card,"What do values do",{
+      "DSP \u2014 audio processing on/off; off ignores the rest.",
+      "Bitrate \u2014 data per second; higher is clearer.",
+      "Frame size \u2014 chunk length in ms; 20ms is balanced.",
+      "Complexity \u2014 encoder effort; 10 is best quality.",
+      "VBR \u2014 variable rate, better quality per data.",
+      "FEC \u2014 repair data for weak networks.",
+      "DTX \u2014 sends less during silence."});
+    if(built) built=card.message.paragraph(rich::rtItalic(rich::rtPlain("Tap a value to cycle it. Changes apply live.")),&card.error);
+    card.ok=built; return card;
 }
 
 // --- Lyrics ------------------------------------------------------------------
