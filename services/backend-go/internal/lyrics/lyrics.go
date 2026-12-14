@@ -86,7 +86,7 @@ func (f *Fetcher) Fetch(ctx context.Context, title, artist, neteaseID string) (*
 			return nil, ErrNoLyrics
 		}
 		msg := err.Error()
-		if strings.Contains(msg, "has no lyrics for") || strings.Contains(msg, "has no lyric text") {
+		if strings.Contains(msg, "has no lyrics for") || strings.Contains(msg, "has no lyric text") || strings.Contains(msg, "no confident LRCLib match") {
 			return nil, ErrNoLyrics
 		}
 		return nil, err
@@ -154,8 +154,15 @@ func (f *Fetcher) FetchForTrack(ctx context.Context, track model.Track) (*Result
 			neteaseID = fmt.Sprint(id)
 		}
 	}
-	res, err := f.Fetch(ctx, track.Title, track.Artist, neteaseID)
+	res, err := f.res.LyricsWithDuration(ctx, track.Title, track.Artist, neteaseID, track.DurationSec)
 	if err != nil {
+		if errors.Is(err, netease.ErrNoLyrics) {
+			return nil, ErrNoLyrics
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "has no lyrics for") || strings.Contains(msg, "has no lyric text") || strings.Contains(msg, "no confident LRCLib match") {
+			return nil, ErrNoLyrics
+		}
 		return nil, err
 	}
 	if res.TrackID == "" {

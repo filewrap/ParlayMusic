@@ -95,7 +95,20 @@ func (c ErrorClass) String() string {
 }
 
 // floodWaitRe parses a TDLib FLOOD_WAIT_<seconds> code.
-var floodWaitRe = regexp.MustCompile(`FLOOD_WAIT_(\d+)`)
+var floodWaitRe = regexp.MustCompile(`FLOOD_(?:PREMIUM_)?WAIT_(\d+)`)
+
+// parseFloodWait extracts FLOOD_WAIT_n / FLOOD_PREMIUM_WAIT_n seconds.
+func parseFloodWait(upperMsg string) (int, bool) {
+	m := floodWaitRe.FindStringSubmatch(upperMsg)
+	if m == nil {
+		return 0, false
+	}
+	secs := 0
+	for _, r := range m[1] {
+		secs = secs*10 + int(r-'0')
+	}
+	return secs, true
+}
 
 // rotateSubstrings are the TDLib/account errors that mean "this
 // assistant account is the problem, try another one" (TgMusicBot's
@@ -103,6 +116,7 @@ var floodWaitRe = regexp.MustCompile(`FLOOD_WAIT_(\d+)`)
 var rotateSubstrings = []string{
 	"CHANNELS_TOO_MUCH",
 	"FROZEN",
+	"FROZEN_METHOD_INVALID",
 	"DEACTIVATED",
 	"USER_DEACTIVATED",
 	"SESSION_REVOKED",
@@ -120,6 +134,10 @@ var fatalSubstrings = []string{
 	"RTMP",
 	"USER_BANNED_IN_CHANNEL",
 	"CHAT_ADMIN_REQUIRED",
+	"CHANNEL_PRIVATE",
+	"CHANNEL_INVALID",
+	"INVITE_HASH_EXPIRED",
+	"INVITE_HASH_INVALID",
 	// The voice call itself is gone (bindTrack's loud failure,
 	// startStream's no-connected-call error): there is no call
 	// left to retry against — end the session.
@@ -132,6 +150,8 @@ var fatalSubstrings = []string{
 // TgMusicBot's retry-once class: participants race, timeout).
 var retryableSubstrings = []string{
 	"INTERDC",
+	"GROUPCALL_ADD_PARTICIPANTS_FAILED",
+	"GROUPCALL_JOIN_MISSING",
 	"TIMEOUT",
 	"TIMED OUT",
 	"DEADLINE EXCEEDED",
@@ -156,13 +176,19 @@ func Classify(err error) ErrorClass {
 		return ClassUnknown
 	}
 	msg := strings.ToUpper(err.Error())
-	// FLOOD_WAIT first: its class depends on the wait length.
-	if m := floodWaitRe.FindStringSubmatch(msg); m != nil {
-		secs := 0
-		for _, r := range m[1] {
-			secs = secs*10 + int(r-'0')
-		}
-		if secs > longFloodWaitSec {
+	// FLOOD_PREMIUM_WAIT always rotates (TgMusicBot): the
+	// account is premium-flooded, another assistant is faster
+	// than any sleep.
+	if strings.Contains(msg, "FLOOD_PREMIUM_WAIT") {
+		return ClassRotate
+	}
+	// FLOOD_WAIT: class depends on wait length (Yukki
+	// chat_state.go: <=10s sleep+retry same assistant, >10s
+	// switch assistant). With a pool, switching beats sleeping
+	// past 10s; longFloodWaitSec remains the single-assistant
+	// sleep cap in RetryDelay.
+	if secs, ok := parseFloodWait(msg); ok {
+		if secs > 10 {
 			return ClassRotate
 		}
 		return ClassRetryable
@@ -206,11 +232,7 @@ func RetryDelay(err error) time.Duration {
 		return 0
 	}
 	msg := strings.ToUpper(err.Error())
-	if m := floodWaitRe.FindStringSubmatch(msg); m != nil {
-		secs := 0
-		for _, r := range m[1] {
-			secs = secs*10 + int(r-'0')
-		}
+	if secs, ok := parseFloodWait(msg); ok {
 		d := time.Duration(secs) * time.Second
 		if d > maxRetryDelay {
 			d = maxRetryDelay

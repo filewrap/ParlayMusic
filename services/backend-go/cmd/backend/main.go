@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,7 +106,9 @@ func run() error {
 	// (canonical "<source>:<track_id>", expiry from the CDN
 	// signature or limits.url_cache_ttl_sec).
 	reg.Configure(cfg.Backend)
-	reg.SetCache(resolver.NewCache(st, cfg.Limits.URLCacheTTLsec))
+	resolverCache := resolver.NewCache(st, cfg.Limits.URLCacheTTLsec)
+	reg.SetCache(resolverCache)
+	resolverCache.StartJanitor(context.Background())
 	// Phase 4: finished download runs, download prefs and the
 	// library index persist in the store (new buckets), so a
 	// restart keeps them. Each AttachStore is best-effort: a
@@ -183,6 +186,25 @@ func run() error {
 	})
 	voiceMgr.SetLeaveFunc(func(ctx context.Context, chatID int64, groupCallID int64) error {
 		return server.RequestLeave(ctx, chatID, groupCallID)
+	})
+	// Assistant pool (TODO1-B): extra core sessions from
+	// TD_ASSISTANT_SESSION_DIRS (comma-separated, pre-authorized
+	// dirs; core owns them). Backend registers assistant-2..N
+	// (cap 10 total) and routes joins/leaves by assistant_id.
+	if dirs := strings.TrimSpace(os.Getenv("TD_ASSISTANT_SESSION_DIRS")); dirs != "" {
+		extra := 0
+		for _, d := range strings.Split(dirs, ",") {
+			if strings.TrimSpace(d) != "" {
+				extra++
+			}
+		}
+		log.Printf("backend-go: assistant pool size %d (primary + %d extra)", voiceMgr.RegisterAssistantPool(extra), extra)
+	}
+	voiceMgr.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string) (string, int64, error) {
+		return server.RequestJoinAssistant(ctx, chatID, assistantID, localSDP)
+	})
+	voiceMgr.SetLeaveAssistantFunc(func(ctx context.Context, chatID int64, assistantID string, groupCallID int64) error {
+		return server.RequestLeaveAssistant(ctx, chatID, assistantID, groupCallID)
 	})
 	// Pre-join Opus apply: before every join (before
 	// CreateCall creates the encoder), resolve the effective

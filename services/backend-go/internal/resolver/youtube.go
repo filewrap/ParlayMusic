@@ -208,7 +208,7 @@ func (y *YouTubeResolver) Resolve(ctx context.Context, query string) (Track, err
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceYouTube, "no YouTube results for %q", q)
 	}
-	return walkAlternateHits(tracks, func(hit Track) (Track, error) {
+	return walkAlternateHits(rankHits(q, tracks), func(hit Track) (Track, error) {
 		return y.resolveSearchHit(ctx, hit)
 	})
 }

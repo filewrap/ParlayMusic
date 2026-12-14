@@ -255,17 +255,20 @@ func (j *JioSaavnResolver) Resolve(ctx context.Context, query string) (Track, er
 		}
 		// Not an id after all: fall through to search.
 	}
-	if tracks, err := j.officialSearch(ctx, q, 1); err == nil && len(tracks) > 0 {
-		return tracks[0], nil
+	if tracks, err := j.officialSearch(ctx, q, 5); err == nil && len(tracks) > 0 {
+		if best, ok := bestHit(q, tracks); ok {
+			return best, nil
+		}
 	}
-	tracks, err := j.Search(ctx, q, 1)
+	tracks, err := j.Search(ctx, q, 5)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceJioSaavn, "no JioSaavn results for %q", query)
 	}
-	return tracks[0], nil
+	best, _ := bestHit(q, tracks)
+	return best, nil
 }
 
 // Search runs one /search call, then enriches each result with a

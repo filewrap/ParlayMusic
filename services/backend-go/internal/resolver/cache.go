@@ -33,6 +33,9 @@ type Cache struct {
 	st         *store.Store
 	now        func() time.Time
 	defaultTTL time.Duration
+	// maxEntries caps the bucket (janitor evicts expired first,
+	// then oldest CachedAt). <=0 = DefaultCacheMaxEntries.
+	maxEntries int
 }
 
 // NewCache builds a cache over st with the configured fallback TTL
@@ -72,7 +75,7 @@ func (c *Cache) PutQuery(query string, track model.Track) bool {
 	}
 	now := c.now()
 	exp := ParseStreamExpiry(track.StreamURL, c.defaultTTL, now)
-	if !exp.After(now) {
+	if !exp.After(now.Add(ExpiryMargin)) {
 		return false
 	}
 	_ = c.st.PutCacheEntry(QueryKey(query), store.CacheEntry{
@@ -97,7 +100,12 @@ func (c *Cache) Get(key string) (model.Track, bool) {
 	if err != nil || !found {
 		return model.Track{}, false
 	}
-	if e.ExpiresAt <= c.now().Unix() {
+	if e.Negative {
+		return model.Track{}, false
+	}
+	// Expiry safety margin (deep-audit C3): a URL with <30s of
+	// signature life left must not reach bind/prefetch.
+	if e.ExpiresAt <= c.now().Add(ExpiryMargin).Unix() {
 		_ = c.st.DeleteCacheEntry(key)
 		return model.Track{}, false
 	}
@@ -115,7 +123,7 @@ func (c *Cache) Put(track model.Track) bool {
 	}
 	now := c.now()
 	exp := ParseStreamExpiry(track.StreamURL, c.defaultTTL, now)
-	if !exp.After(now) {
+	if !exp.After(now.Add(ExpiryMargin)) {
 		return false
 	}
 	err := c.st.PutCacheEntry(CacheKeyForTrack(track), store.CacheEntry{

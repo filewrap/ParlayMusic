@@ -142,15 +142,32 @@ func (s *Service) handleInline(ctx context.Context, req uds.Request) (any, error
 		if arg == "" {
 			return map[string]any{"results": []model.Track{}, "mode": mode}, nil
 		}
-		var results []model.Track
-		if s.deps != nil && s.deps.Registry != nil {
-			if yt, err := s.deps.Registry.Search(ctx, resolver.SourceYouTube, arg, 5); err == nil {
-				results = append(results, yt...)
+		// Parallel fan-out + dedupe/rank (TODO1-B): inline
+		// typing must not wait YouTube then Lemonic serially,
+		// and the same recording must not appear twice.
+		type inlineRes struct{ tracks []model.Track }
+		ch := make(chan inlineRes, 2)
+		go func() {
+			var tracks []model.Track
+			if s.deps != nil && s.deps.Registry != nil {
+				if yt, err := s.deps.Registry.Search(ctx, resolver.SourceYouTube, arg, 5); err == nil {
+					tracks = yt
+				}
 			}
+			ch <- inlineRes{tracks}
+		}()
+		go func() {
+			var tracks []model.Track
+			if lem, _, err := s.lemonic.Search(ctx, s.depsRegistry(), arg, 5); err == nil {
+				tracks = lem
+			}
+			ch <- inlineRes{tracks}
+		}()
+		var results []model.Track
+		for i := 0; i < 2; i++ {
+			results = append(results, (<-ch).tracks...)
 		}
-		if lem, _, err := s.lemonic.Search(ctx, s.depsRegistry(), arg, 5); err == nil {
-			results = append(results, lem...)
-		}
+		results = dedupeRankTracks(arg, results)
 		if len(results) > 10 {
 			results = results[:10]
 		}

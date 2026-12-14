@@ -217,6 +217,21 @@ public:
                                    const std::string& switch_pm_text,
                                    const std::string& switch_pm_parameter,
                                    std::string* error_out = nullptr) = 0;
+    // Personal variant (TODO1-B inline cache_time): is_personal
+    // results (np/s/l/lib/del/compass/room, per-user state) must
+    // never be served from Telegram's shared inline cache.
+    // Default forwards to answerInlineQuery for test doubles.
+    virtual bool answerInlineQueryEx(const std::string& inline_query_id,
+                                     const Json& results,
+                                     int cache_time_sec, bool is_personal,
+                                     const std::string& switch_pm_text,
+                                     const std::string& switch_pm_parameter,
+                                     std::string* error_out = nullptr) {
+        (void)is_personal;
+        return answerInlineQuery(inline_query_id, results, cache_time_sec,
+                                 switch_pm_text, switch_pm_parameter,
+                                 error_out);
+    }
     // editInlineMessageMedia: replace a sent inline result's media
     // with a local audio file (chosen-result upgrade, lemonic
     // chosen_inline_result.ts). Default: unsupported (test doubles
@@ -385,6 +400,12 @@ public:
                            const std::string& switch_pm_text,
                            const std::string& switch_pm_parameter,
                            std::string* error_out = nullptr) override;
+    bool answerInlineQueryEx(const std::string& inline_query_id,
+                             const Json& results, int cache_time_sec,
+                             bool is_personal,
+                             const std::string& switch_pm_text,
+                             const std::string& switch_pm_parameter,
+                             std::string* error_out = nullptr) override;
     bool editInlineMessageAudio(const std::string& inline_message_id,
                                 const std::string& file_path,
                                 const std::string& title,
@@ -611,6 +632,18 @@ public:
     // connected state never survives a restart).
     void setAssistantId(int64_t id);
     int64_t assistantId() const { return assistant_id_; }
+    // Assistant pool (TODO1-B): main wires the dual session so
+    // join/leave/ensure can route to assistant-2..N; account ids
+    // per pool index for membership checks.
+    void setAssistantPool(TdLibDualSession* pool) { pool_ = pool; }
+    void setAssistantAccountId(int index, int64_t id) {
+        assistant_account_ids_[index] = id;
+        if (index == 0) assistant_id_ = id;
+    }
+    int64_t assistantAccountId(int index) const {
+        auto it = assistant_account_ids_.find(index);
+        return it == assistant_account_ids_.end() ? 0 : it->second;
+    }
     // Step 5 membership audit: one updateChatMember for the bot or
     // assistant account. Added/removed transitions are appended to
     // the backend audit bucket (membership.event) and, for the
@@ -747,15 +780,29 @@ private:
     // TdLibVoiceCall (voice_call.cpp) minus the ntgcalls half: the
     // backend owns the call and the audio, the core only signals.
     int32_t groupCallId(int64_t chat_id, std::string& error);
+    int32_t groupCallId(TdLibClient& client, int64_t chat_id,
+                        std::string& error);
     int32_t createVideoChat(int64_t chat_id, const std::string& title,
                             std::string& error);
+    int32_t createVideoChat(TdLibClient& client, int64_t chat_id,
+                            const std::string& title, std::string& error);
     std::string joinVideoChat(int32_t group_call_id,
                               const std::string& local_sdp, bool video,
                               std::string& error);
+    std::string joinVideoChat(TdLibClient& client,
+                              int32_t group_call_id,
+                              const std::string& local_sdp, bool video,
+                              std::string& error);
+    // Pool routing helpers.
+    TdLibClient* assistantClientFor(const std::string& assistant_id);
+    int assistantIndexFor(const std::string& assistant_id) const;
     // Full join for one JoinRequest: resolve/create the video chat,
     // joinVideoChat, fill response_out {remote_sdp, group_call_id}.
     // False + error when any step fails (no fake success).
     bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
+                         Json& response_out, std::string& error);
+    bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
+                         const std::string& assistant_id,
                          Json& response_out, std::string& error);
     // Main-thread handling of one dequeued backend event.
     void onTrackEvent(const std::string& event, const Json& data);
@@ -1366,9 +1413,22 @@ private:
     void onAutoplay(const CommandContext& ctx);
     void onChannelplay(const CommandContext& ctx);
     void onUserbot(const CommandContext& ctx);
+    void onClearAss(const CommandContext& ctx);
+    void onLeaveAll(const CommandContext& ctx);
     // NoxBeats ensure_assistant: membership check, unban, invite link,
     // assistant joins, approve join request. False = message sent.
     bool ensureAssistant(const CommandContext& ctx, int64_t vc);
+    // Generalized ensure for one pool assistant with join
+    // recovery (TODO1-B): invite-hash-expired refetch once,
+    // join-request self-approve, CHANNELS_TOO_MUCH leave-5-
+    // inactive + retry once, flood <=10s sleep+retry same /
+    // >10s surface for backend rotation. quiet = no user reply
+    // (join-request path; error carries the reason).
+    bool ensureAssistantClient(TdLibClient& client, int64_t account_id,
+                               int64_t vc, std::string& error,
+                               const CommandContext* ctx = nullptr);
+    int leaveInactiveChats(TdLibClient& client, int64_t keep_chat,
+                           int max_leave);
     void onDownloadSettings(const CommandContext& ctx);
     // Handlers: ML companion (step 6, ml.* via backend broker).
     void onMood(const CommandContext& ctx);
@@ -1483,6 +1543,8 @@ private:
     IpcClient& ipc_;
     Store& store_;
     TdLibClient& assistant_;
+    TdLibDualSession* pool_ = nullptr;
+    std::map<int, int64_t> assistant_account_ids_;
     RateLimiter& limiter_;
     std::string bot_username_;
     int64_t bot_id_ = 0;

@@ -118,6 +118,8 @@ below: `/lyric`, `/language`, `/thumb`, `/reload`, `/rmsudo`,
 | `/channelplay` | `<@channel\|id\|disable>` | admin | Store |
 | `/userbot` | — | E | assistant status |
 | `/autoleave` | — | sudo | Store |
+| `/clearass`, `/clearassistants` | — | sudo | Drop all per-chat assistant assignments + evictions (pool failover re-picks on next join) |
+| `/leaveall` | — | sudo | Stop live calls; every pool assistant leaves every group/channel |
 | `/lang` | — | admin | English-only (no locale files yet) |
 
 ## Admin / sudo / auth

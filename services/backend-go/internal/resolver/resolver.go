@@ -157,13 +157,17 @@ type Registry struct {
 	cache       *Cache
 	// Typed handles for the resolvers Configure() wires [backend]
 	// values into (Q10); the map above is the dispatch table.
-	healthMu  sync.Mutex
-	health    map[Source]*sourceHealth
-	youtube   *YouTubeResolver
-	deezer    *DeezerResolver
-	navidrome *NavidromeResolver
-	soulseek  *SoulseekResolver
-	netease   *NetEaseResolver
+	healthMu sync.Mutex
+	health   map[Source]*sourceHealth
+	// inflight coalesces concurrent identical resolves
+	// (singleflight, TODO1-B C2): one ladder run, many waiters.
+	inflightMu sync.Mutex
+	inflight   map[string]*resolveCall
+	youtube    *YouTubeResolver
+	deezer     *DeezerResolver
+	navidrome  *NavidromeResolver
+	soulseek   *SoulseekResolver
+	netease    *NetEaseResolver
 }
 
 // NewRegistry builds the full resolver set. The yt-dlp daemon client
@@ -173,6 +177,7 @@ func NewRegistry() *Registry {
 	r := &Registry{
 		resolvers:   map[Source]Resolver{},
 		downloaders: map[Source]Downloader{},
+		inflight:    map[string]*resolveCall{},
 	}
 	r.ytdlp = NewYtDlpClient()
 	yt := NewYouTubeResolver(r.ytdlp)
@@ -355,7 +360,59 @@ func (r *Registry) SetCache(c *Cache) { r.cache = c }
 // cacheable entries — resolved stream URLs with a known expiry).
 // Free-text queries skip the lookup (no stable key) but still
 // store their result under the resolved track's key.
+type resolveCall struct {
+	done  chan struct{}
+	track Track
+	err   error
+}
+
+// Resolve coalesces concurrent identical queries (singleflight)
+// and serves fresh negative-cache failures without re-running
+// the ladder; the work itself is resolveOnce.
 func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
+	key := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	r.inflightMu.Lock()
+	if r.inflight == nil {
+		r.inflight = map[string]*resolveCall{}
+	}
+	if call, ok := r.inflight[key]; ok {
+		r.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.track, call.err
+		case <-ctx.Done():
+			return Track{}, ctx.Err()
+		}
+	}
+	call := &resolveCall{done: make(chan struct{})}
+	r.inflight[key] = call
+	r.inflightMu.Unlock()
+	defer func() {
+		r.inflightMu.Lock()
+		delete(r.inflight, key)
+		r.inflightMu.Unlock()
+		close(call.done)
+	}()
+	if r.cache != nil {
+		if msg, hit := r.cache.GetNegative(query); hit {
+			call.err = engineUnavailable(ClassifyQuery(query), "cached resolve failure: %s", msg)
+			return Track{}, call.err
+		}
+	}
+	call.track, call.err = r.resolveOnce(ctx, query)
+	if r.cache != nil {
+		if call.err != nil {
+			if ttl := negativeTTLFor(call.err); ttl > 0 {
+				r.cache.PutNegative(query, call.err, ttl)
+			}
+		} else {
+			r.cache.ClearNegative(query)
+		}
+	}
+	return call.track, call.err
+}
+
+func (r *Registry) resolveOnce(ctx context.Context, query string) (Track, error) {
 	start := time.Now()
 	if r.cache != nil {
 		if track, hit := r.cache.GetQuery(query); hit {
@@ -466,6 +523,7 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 		rank[s] = i
 	}
 	var best *result
+	bestScore := -1.0
 	var previewBest *result
 	var lastErr error
 	pending := len(order)
@@ -491,12 +549,18 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 				previewBest = &cp
 				continue
 			}
-			if best == nil || rank[res.src] < rank[best.src] {
+			// Cross-source scoring (S1): match quality first,
+			// source preference as a small tiebreak, so an
+			// exact recording elsewhere beats a wrong
+			// live/remix from the preferred source.
+			score := ScoreTrack(query, res.track) - float64(rank[res.src])*0.03
+			if best == nil || score > bestScore {
 				cp := res
 				best = &cp
+				bestScore = score
 			}
-			if rank[best.src] == 0 {
-				pending = 0 // top preference won
+			if bestScore >= 0.92 && rank[best.src] == 0 {
+				pending = 0 // exact match from top preference
 				break
 			}
 			// Grace: give preferred sources 1.5s more, then win.
@@ -534,6 +598,7 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 func (r *Registry) Invalidate(track Track) {
 	if r.cache != nil {
 		r.cache.InvalidateTrack(track)
+		r.cache.DeleteTrack(track)
 	}
 }
 
@@ -649,7 +714,7 @@ func ClassifyQuery(query string) Source {
 	if ExtractYouTubeID(q) != "" {
 		return SourceYouTube
 	}
-	if ExtractSpotifyID(q) != "" {
+	if ExtractSpotifyID(q) != "" || IsSpotifyLink(q) {
 		return SourceSpotify
 	}
 	if ExtractDeezerURL(q) != "" {

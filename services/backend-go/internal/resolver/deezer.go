@@ -143,14 +143,19 @@ func (d *DeezerResolver) Resolve(ctx context.Context, query string) (Track, erro
 	if _, err := fmt.Sscanf(q, "%d", new(int64)); err == nil && !strings.ContainsAny(q, " \t") {
 		return d.resolveTrack(ctx, q)
 	}
-	tracks, err := d.Search(ctx, q, 1)
+	tracks, err := d.Search(ctx, q, 5)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceDeezer, "no Deezer results for %q", query)
 	}
-	return tracks[0], nil
+	best, _ := bestHit(q, tracks)
+	// Resolve the winner fully (ARL full-track URL when set).
+	if full, err := d.resolveTrack(ctx, best.ID); err == nil && full.StreamURL != "" {
+		return full, nil
+	}
+	return best, nil
 }
 
 // resolveTrack fetches public-API metadata; with an ARL it also

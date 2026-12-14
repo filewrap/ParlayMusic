@@ -86,14 +86,26 @@ func (n *NetEaseResolver) Resolve(ctx context.Context, query string) (Track, err
 		}
 		return track, nil
 	}
-	tracks, err := n.Search(ctx, q, 1)
+	tracks, err := n.Search(ctx, q, 5)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceNetEase, "no NetEase results for %q", query)
 	}
-	return tracks[0], nil
+	// Prefer a scored hit that actually carries a stream URL.
+	playable := tracks[:0]
+	for _, t := range tracks {
+		if t.StreamURL != "" {
+			playable = append(playable, t)
+		}
+	}
+	if len(playable) > 0 {
+		best, _ := bestHit(q, playable)
+		return best, nil
+	}
+	best, _ := bestHit(q, tracks)
+	return best, nil
 }
 
 // resolveID fetches metadata + a playable URL for one id.

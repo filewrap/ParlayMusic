@@ -62,7 +62,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <queue>
+#include <vector>
 #include <string>
 
 #include "json.hpp"
@@ -87,6 +89,10 @@ public:
     TdLibClient& operator=(const TdLibClient&) = delete;
 
     SessionKind kind() const { return kind_; }
+    // Pool assistants (TODO1-B): fixed params (own session dir,
+    // no phone/code creds — pre-authorized dirs only) instead of
+    // re-reading env, which would point every pool member at the
+    // primary dir and fight the TDLib database lock.
     bool isBot() const { return kind_ == SessionKind::Bot; }
 
     // Virtual seam: tests substitute a scripted client (see
@@ -293,6 +299,14 @@ public:
             return api_id != 0 && !api_hash.empty() && !session_dir.empty();
         }
     };
+    // Pool assistants (TODO1-B): fixed params (own session dir,
+    // no phone/code creds — pre-authorized dirs only) instead of
+    // re-reading env, which would point every pool member at the
+    // primary dir and fight the TDLib database lock.
+    void setParamsOverride(const Params& p) {
+        params_override_ = p;
+        has_params_override_ = true;
+    }
 
 private:
     // One pump step: receive up to timeout_sec, record any
@@ -318,6 +332,8 @@ private:
                                      std::string& error_out);
 
     SessionKind kind_ = SessionKind::Assistant;
+    Params params_override_;
+    bool has_params_override_ = false;
     void* client_ = nullptr;
     std::string lib_path_;
     std::string last_error_;
@@ -349,6 +365,26 @@ public:
     const TdLibClient& bot() const { return bot_; }
     const TdLibClient& assistant() const { return assistant_; }
 
+    // Assistant pool (TODO1-B): primary "assistant" plus extras
+    // "assistant-2".."assistant-10" from TD_ASSISTANT_SESSION_DIRS
+    // (comma-separated pre-authorized session dirs), cap 10 total.
+    // assistantById returns nullptr for an unknown id; "" and
+    // "assistant" are the primary.
+    int assistantCount() const {
+        return 1 + static_cast<int>(extra_assistants_.size());
+    }
+    TdLibClient* assistantById(const std::string& id);
+    std::vector<TdLibClient*> assistants();
+    static std::string assistantIdAt(int index) {
+        return index <= 0 ? "assistant"
+                          : "assistant-" + std::to_string(index + 1);
+    }
+    // Authorize extra pool assistants (best-effort each; a dir
+    // that is not already logged in fails honestly and that
+    // member simply never becomes authorized). Returns how many
+    // extras authorized. Primary uses authorizeAssistant().
+    int authorizeExtraAssistants(double timeout_sec = 60.0);
+
     bool botAvailable() const { return bot_.available(); }
     bool assistantAvailable() const { return assistant_.available(); }
 
@@ -368,6 +404,10 @@ public:
     // consumed for state tracking and never returned.
     bool pollUpdate(Json& out, SessionKind& from,
                     double timeout_sec = 1.0);
+    // As above, plus which assistant delivered it (0 = primary,
+    // -1 = bot) so membership/activity intake can attribute it.
+    bool pollUpdate(Json& out, SessionKind& from, int& assistant_index,
+                    double timeout_sec = 1.0);
 
     // Best-effort graceful shutdown of both halves.
     void close(double timeout_sec = 10.0);
@@ -375,6 +415,7 @@ public:
 private:
     TdLibClient bot_;
     TdLibClient assistant_;
+    std::vector<std::unique_ptr<TdLibClient>> extra_assistants_;
 };
 
 }  // namespace parlay
