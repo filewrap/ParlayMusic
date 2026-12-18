@@ -5,9 +5,8 @@ package httpapi
 // recently-played / sleep timer, beetube genre browse. Discovery,
 // collection and genre data come from the public Deezer API via
 // resolver/collections.go; favorites/recent/sleep persist per user
-// in the store's miniapp_library bucket. Queueing a discovery
-// track goes through the room's existing queue_add search query
-// (rooms are YouTube-shaped; the client sends "artist - title").
+// in the store's miniapp_library bucket. Discovery playback is a
+// browser-player feature; the catalog does not grant voice-chat relay rights.
 
 import (
 	"context"

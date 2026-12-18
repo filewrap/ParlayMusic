@@ -277,14 +277,14 @@ keep working.
 | 107 | `ml.recommend` | `user_id`, `chat_id`, `mood`, `top_k`, `exclude_ids` | `session_id`, `items` | 30 s |
 | 108 | `ml.feedback` | `user_id`, `chat_id`, `token`, `track_id`, `signal`, `session_id`, `event_id`, `source` | `status`, `feedback_event` | 30 s |
 | 109 | `ml.prefs` | `user_id`, `action`, `track_id`, `token`, `level`, `enabled`, `chat_id` | `user_id`, `blacklist`, `anchor`, `adventurous`, `push_opt_in`, `digest_opt_in` | 30 s |
-| 110 | `ml.why` | `user_id`, `token`, `track_id` | `track_id`, `why_text`, `drivers` | 30 s |
-| 111 | `ml.dossier` | `user_id`, `token`, `track_id` | `dossier` | 30 s |
+| 110 | `ml.why` | `user_id`, `chat_id`, `token`, `track_id` | `track_id`, `why_text`, `drivers` | 30 s |
+| 111 | `ml.dossier` | `user_id`, `chat_id`, `token`, `track_id` | `dossier` | 30 s |
 | 112 | `ml.feel_like` | `user_id`, `query` | `items` | 30 s |
 | 113 | `ml.listen_to` | `user_id`, `query`, `chat_id` | `status` | 30 s |
 | 114 | `ml.status` | — | `connected`, `outbox_depth`, `ml` | 30 s |
 | 115 | `ml.digest` | `user_id` | `text` | 30 s |
 | 116 | `ml.journal` | `user_id` | `days` | 30 s |
-| 117 | `ml.resolve` | `token` | `track`, `session_id`, `why_text` | 30 s |
+| 117 | `ml.resolve` | `token`, `user_id`, `chat_id` | `track`, `session_id`, `why_text` | 30 s |
 | 118 | `download.cleanup` | `dry_run?` | `removed`, `bytes`, `kept`, `dry_run`, `idle_hours` | 30 s |
 | 119 | `library.stats` | `user_id?`, `chat_id?` | `cached_songs`, `cached_bytes`, `file_id_songs`, `file_id_by_user`, `file_id_by_chat`, `cache_chat_id` | 10 s |
 | 120 | `netease.login.qr` | — | `unikey`, `qr_url`, `qr_png_base64`, `expires_in_sec` | 30 s |
@@ -556,7 +556,11 @@ outbox in backend-go, drained at-least-once; ml-python dedups by
 before any rec item reaches core, and every surviving item carries
 a short `token` (backend rec-token store) for 64-byte callback
 data (`pl:ml:<verb>:<token>`). `ml.feedback` queues into the
-outbox when ML is down; other `ml.*` answer `engine_unavailable`.
+outbox when ML is down, and only reports queued after a successful durable
+write. Tokens expire after 24 hours and are bound to the original recipient
+and, when minted for a specific chat, the originating chat. Unrecoverable
+rejected outbox rows are retained in the `ml_outbox_rejected` bbolt bucket
+so later valid rows can proceed. Other `ml.*` answer `engine_unavailable`.
 `ml.listen_to` answers `{status:"accepted"}` immediately; the
 result arrives as an `MlListenDone` event. Shared feedback event
 format (ML + Compass): `{event_id, user_id, chat_id, track_id,

@@ -63,16 +63,7 @@ def _rss_mb() -> float:
         return 0.0
 
 
-def _train_locked() -> bool:
-    try:
-        from config import TRAIN_LOCK_FILE
-        if TRAIN_LOCK_FILE.exists():
-            age = time.time() - TRAIN_LOCK_FILE.stat().st_mtime
-            if age < 4 * 3600:
-                return True
-    except Exception:
-        pass
-    return False
+from trainer.locking import is_locked as _train_locked
 
 
 @_logged("feed_refresh")

@@ -73,6 +73,7 @@ import (
 	"parlay/backend-go/internal/prefetch"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
+	"parlay/backend-go/internal/replymedia"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
 )
@@ -178,7 +179,7 @@ func New(d *app.Deps) *Handlers {
 			return fetchAutoplayCandidates(ctx, d.Registry, req, want, h.autoplaySourceFor(req.ChatID))
 		},
 		func(t model.Track) {
-			if t.StreamURL != "" {
+			if t.StreamURL != "" && !resolver.IsYouTubeMedia(t) {
 				voice.WarmAudioCache(t.StreamURL)
 			}
 		})
@@ -445,7 +446,7 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		}
 		next = snap.Queue[0].Track
 	}
-	if next.IsLive || next.Video {
+	if next.IsLive || next.Video || resolver.IsYouTubeMedia(next) {
 		// Video tracks bind from their downloaded file; there
 		// is no audio prefetch substitute.
 		return
@@ -539,6 +540,7 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 
 // bindTrackAt is bindTrack starting at startSec seconds (seek).
 func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Track, startSec int64) (bool, error) {
+	if resolver.IsYouTubeMedia(track) { return false, resolver.YouTubePlaybackError(track.URL) }
 	// Video leg: a video track needs a video-enabled call and
 	// the camera file set before the bind; an audio track
 	// clears any camera from a previous video track. Failure
@@ -556,21 +558,9 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("no active voice call in this chat")
 	}
-	if track.StreamURL == "" {
+	if track.StreamURL == "" && track.Source != "file" {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("track %s has no playable stream URL", track.ID)
-	}
-	if !track.Video && h.transportFor(chatID) == "youtube" && startSec == 0 {
-		q := track.Title
-		if track.Artist != "" && track.Artist != "Unknown" {
-			q = track.Artist + " " + track.Title
-		}
-		if yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q); err == nil {
-			track.StreamURL = yt.StreamURL
-			track.Source = yt.Source
-		} else {
-			log.Printf("handlers: yuki bind chat %d failed (%v); keeping parallel stream", chatID, err)
-		}
 	}
 	opts := h.dspOptions(chatID)
 	var lastErr error
@@ -609,7 +599,8 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
 	}
-	if lastErr != nil && !track.Video && h.deps.Registry != nil && startSec == 0 {
+	if errors.Is(lastErr, voice.ErrMediaAccessDenied) || errors.Is(lastErr, resolver.ErrYouTubePlayerOnly) { return false,lastErr }
+	if lastErr != nil && !track.Video && track.Source != "file" && track.Source != "radio" && h.deps.Registry != nil && startSec == 0 {
 		// Bind/probe failure: fall back to next source candidate
 		// automatically (e.g. Deezer preview probe died -> JioSaavn
 		// full track). Error only after every source fails.
@@ -623,6 +614,7 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 			// Same-source fresh URL (stale signed URL / 403).
 			fresh, rerr = h.deps.Registry.ResolveTrack(ctx, track)
 		}
+		if resolver.IsYouTubeMedia(fresh) || errors.Is(rerr,resolver.ErrYouTubePlayerOnly) { return false,resolver.YouTubePlaybackError(fresh.URL) }
 		if rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL && !resolver.IsPreviewURL(fresh.StreamURL) {
 			log.Printf("handlers: bind chat %d track %s failed (%v); falling back to %s stream", chatID, track.ID, lastErr, fresh.Source)
 			if err := h.tryBindOnceAt(ctx, chatID, fresh, opts, startSec); err == nil {
@@ -650,6 +642,13 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
 func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, startSec int64) error {
+	if track.Source=="file" {
+		f,err:=replymedia.Open(h.deps.Store,h.deps.Config.Backend.DataDir,chatID,track.ID)
+		if err!=nil { return errors.New("replied media file is unavailable") }
+		opts.StartSec=float64(startSec)
+		if err=h.deps.Voice.PlayStream(ctx,chatID,f,opts);err!=nil { _=f.Close() }
+		return err
+	}
 	if startSec == 0 && !track.Video && h.prefetch != nil {
 		if stream, ok := h.prefetch.Take(chatID, track.ID); ok {
 			if err := h.deps.Voice.PlayStream(ctx, chatID, stream.Reader(), opts); err != nil {
@@ -807,8 +806,7 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 				return out, snap, nil
 			}
 			binds++
-			*out.Track = h.convertTransport(ctx, chatID, *out.Track)
-			h.rooms.ReplaceCurrent(chatID, *out.Track)
+
 			if berr := h.bindAfterAdvance(ctx, chatID, *out.Track); berr != nil {
 				// Classified end-of-the-line first: a
 				// Fatal bind error (GROUPCALL_INVALID,
@@ -1086,7 +1084,7 @@ func (h *Handlers) tryHealPrematureEOF(ctx context.Context, chatID int64, endedI
 		return false
 	}
 	track := *snap.Track
-	if h.deps != nil && h.deps.Registry != nil {
+	if h.deps != nil && h.deps.Registry != nil && track.Source != "file" && !resolver.IsYouTubeMedia(track) {
 		h.deps.Registry.Invalidate(track)
 		if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil && fresh.StreamURL != "" {
 			track = fresh
@@ -1243,7 +1241,7 @@ func (h *Handlers) reconnectPreservingQueue(chatID int64) {
 			return
 		}
 		bindTrack := track
-		if bindTrack.StreamURL == "" && h.deps.Registry != nil {
+		if bindTrack.StreamURL == "" && bindTrack.Source != "file" && !resolver.IsYouTubeMedia(bindTrack) && h.deps.Registry != nil {
 			if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil {
 				bindTrack = fresh
 			}
@@ -1533,32 +1531,8 @@ func (h *Handlers) transportFor(chatID int64) string {
 	return "parallel"
 }
 
-// convertTransport: autoplay/queue picks respect Transport setting.
-// YouTube transport re-resolves title+artist via Yuki and the track
-// itself carries source YouTube (card/events), not just the stream.
-func (h *Handlers) convertTransport(ctx context.Context, chatID int64, track model.Track) model.Track {
-	if h.transportFor(chatID) != "youtube" || track.Source == "youtube" {
-		return track
-	}
-	q := track.Title
-	if track.Artist != "" && track.Artist != "Unknown" {
-		q = track.Artist + " " + track.Title
-	}
-	yt, err := h.deps.Registry.ResolveYouTubeYuki(ctx, q)
-	if err != nil {
-		log.Printf("handlers: yuki convert chat %d failed (%v); keeping parallel track", chatID, err)
-		return track
-	}
-	return yt
-}
 func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
-	if h.transportFor(chatID) == "youtube" {
-		t, err := h.deps.Registry.ResolveYouTubeYuki(ctx, query)
-		if err == nil {
-			return t, nil
-		}
-		log.Printf("handlers: yuki resolve chat %d failed (%v); parallel fallback", chatID, err)
-	}
+	if h.transportFor(chatID) == "youtube" { return model.Track{}, resolver.YouTubePlaybackError(query) }
 	return h.deps.Registry.Resolve(ctx, query)
 }
 

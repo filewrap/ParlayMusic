@@ -14,8 +14,7 @@ package download
 // in-flight set keyed kind+chat+title (duplicate returns the
 // existing run as already_queued), and a per-job dest subdir
 // (<dest>/.jobs/<run_id>) so failure cleanup can only ever delete
-// that job's own files. Single finished files are moved back up
-// to the shared dest by finishFile.
+// that job's own files. Finished files publish without replacing siblings.
 //
 // E2: every accepted job's intent (action + payload + chat) is
 // journaled in the store before it runs and removed when its
@@ -289,30 +288,4 @@ func (s *Service) emitDownloadOutcome(chatID int64, runID, title, filePath strin
 // jobDestDir is the per-job dest subdir under the shared dest.
 func jobDestDir(dest, runID string) string {
 	return filepath.Join(dest, ".jobs", runID)
-}
-
-// moveOutOfJobDir moves a finished single file from its job dir
-// back to the shared dest, disambiguating collisions with the
-// track id. Returns the final path (unchanged when not in a job
-// dir or the move fails — the file still exists either way).
-func moveOutOfJobDir(path, trackID string) string {
-	dir := filepath.Dir(path)
-	parent := filepath.Dir(dir)
-	if filepath.Base(parent) != ".jobs" {
-		return path
-	}
-	dest := filepath.Dir(parent)
-	dst := filepath.Join(dest, filepath.Base(path))
-	if dst == path {
-		return path
-	}
-	if _, err := os.Stat(dst); err == nil {
-		ext := filepath.Ext(dst)
-		base := strings.TrimSuffix(filepath.Base(dst), ext)
-		dst = filepath.Join(dest, base+" ["+trackID+"]"+ext)
-	}
-	if err := os.Rename(path, dst); err != nil {
-		return path
-	}
-	return dst
 }

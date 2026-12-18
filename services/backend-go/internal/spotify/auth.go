@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,9 +73,10 @@ func (s *Service) authorizeURL(clientID, redirectURI, state string) string {
 	return s.accountsBase + "/authorize?" + q.Encode()
 }
 
-// postTokenForm POSTs a token-exchange/refresh form to the accounts
-// endpoint with Basic client auth. Non-200 returns a download_failed
-// error carrying Spotify's error text (never the secret).
+// Only Spotify's explicit invalid_grant response to a refresh invalidates
+// a stored credential. A transport error or generic HTTP failure does not.
+var errRefreshGrantInvalid = errors.New("Spotify refresh grant rejected")
+
 func (s *Service) postTokenForm(ctx context.Context, form url.Values) (map[string]any, error) {
 	id, secret, _ := s.creds()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.accountsBase+"/api/token", strings.NewReader(form.Encode()))
@@ -93,34 +95,20 @@ func (s *Service) postTokenForm(ctx context.Context, form url.Values) (map[strin
 		return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("Spotify token endpoint read failed: %v", err))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("Spotify token endpoint returned HTTP %d: %s", resp.StatusCode, spotifyErrorText(body)))
+		var result struct {
+			Error string `json:"error"`
+		}
+		if form.Get("grant_type") == "refresh_token" && resp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &result) == nil && result.Error == "invalid_grant" {
+			return nil, errRefreshGrantInvalid
+		}
+		// Never forward arbitrary provider bodies or error descriptions.
+		return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("Spotify token endpoint returned HTTP %d", resp.StatusCode))
 	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil, uds.NewHandlerError(uds.ErrDownloadFailed, fmt.Sprintf("Spotify token endpoint returned bad JSON: %v", err))
 	}
 	return data, nil
-}
-
-func spotifyErrorText(body []byte) string {
-	var data struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-	}
-	if err := json.Unmarshal(body, &data); err == nil && data.Error != "" {
-		if data.ErrorDescription != "" {
-			return data.Error + ": " + data.ErrorDescription
-		}
-		return data.Error
-	}
-	text := strings.TrimSpace(string(body))
-	if len(text) > 200 {
-		text = text[:200]
-	}
-	if text == "" {
-		return "no error detail"
-	}
-	return text
 }
 
 // exchangeCode trades an authorization code for tokens. Both an
@@ -173,11 +161,15 @@ func (s *Service) refreshUserToken(ctx context.Context, old *userToken) (*userTo
 	return &userToken{accessToken: access, refreshToken: refresh, expiresAt: time.Now().Unix() + int64(expiresIn)}, nil
 }
 
-// refreshIfNeeded loads a user's token and refreshes it when it
-// expires within 120 s. On refresh failure the token is DROPPED and
-// an unauthorized error is returned (spotify-rust: a dead refresh
-// token can never recover; the user must log in again).
+// refreshIfNeeded preserves valid credentials across temporary provider failures.
 func (s *Service) refreshIfNeeded(ctx context.Context, userID int64) (*userToken, error) {
+	return s.refreshStoredToken(ctx, userID, false)
+}
+
+func (s *Service) refreshStoredToken(ctx context.Context, userID int64, force bool) (*userToken, error) {
+	lock := &s.tokenLocks[uint64(userID)%uint64(len(s.tokenLocks))]
+	lock.Lock()
+	defer lock.Unlock()
 	tok, found, err := s.loadUserToken(userID)
 	if err != nil {
 		return nil, internalErr("Spotify token load failed: %v", err)
@@ -185,12 +177,17 @@ func (s *Service) refreshIfNeeded(ctx context.Context, userID int64) (*userToken
 	if !found {
 		return nil, notFound("no Spotify token — log in first")
 	}
-	if !tok.needsRefresh(time.Now().Unix()) {
+	if !force && !tok.needsRefresh(time.Now().Unix()) {
 		return tok, nil
 	}
 	fresh, err := s.refreshUserToken(ctx, tok)
 	if err != nil {
-		_, _ = s.deleteUserToken(userID)
+		if !errors.Is(err, errRefreshGrantInvalid) {
+			return nil, err
+		}
+		if _, dropErr := s.deleteUserToken(userID); dropErr != nil {
+			return nil, internalErr("Spotify token delete failed: %v", dropErr)
+		}
 		return nil, uds.NewHandlerError(uds.ErrUnauthorized, "Spotify refresh token rejected (invalid_grant); token dropped, log in again")
 	}
 	if err := s.saveUserToken(userID, fresh); err != nil {
@@ -242,28 +239,23 @@ func (s *Service) handleAuth(ctx context.Context, req uds.Request) (any, error) 
 		if err != nil {
 			return nil, err
 		}
+		lock := &s.tokenLocks[uint64(userID)%uint64(len(s.tokenLocks))]
+		lock.Lock()
+		defer lock.Unlock()
 		if err := s.saveUserToken(userID, tok); err != nil {
 			return nil, internalErr("Spotify token save failed: %v", err)
 		}
 		return map[string]any{"authorized": true, "user_id": userID, "expires_at": tok.expiresAt}, nil
 	case "refresh":
-		tok, found, err := s.loadUserToken(userID)
+		fresh, err := s.refreshStoredToken(ctx, userID, true)
 		if err != nil {
-			return nil, internalErr("Spotify token load failed: %v", err)
-		}
-		if !found {
-			return nil, notFound("no Spotify token — log in first")
-		}
-		fresh, err := s.refreshUserToken(ctx, tok)
-		if err != nil {
-			_, _ = s.deleteUserToken(userID)
-			return nil, uds.NewHandlerError(uds.ErrUnauthorized, "Spotify refresh token rejected (invalid_grant); token dropped, log in again")
-		}
-		if err := s.saveUserToken(userID, fresh); err != nil {
-			return nil, internalErr("Spotify token save failed: %v", err)
+			return nil, err
 		}
 		return map[string]any{"authorized": true, "user_id": userID, "expires_at": fresh.expiresAt}, nil
 	case "revoke":
+		lock := &s.tokenLocks[uint64(userID)%uint64(len(s.tokenLocks))]
+		lock.Lock()
+		defer lock.Unlock()
 		was, err := s.deleteUserToken(userID)
 		if err != nil {
 			return nil, internalErr("Spotify token delete failed: %v", err)

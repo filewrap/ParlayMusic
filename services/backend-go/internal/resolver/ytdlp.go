@@ -228,6 +228,15 @@ func (c *YtDlpClient) ensureStarted(ctx context.Context) error {
 
 // call performs one JSON-RPC round-trip.
 func (c *YtDlpClient) call(ctx context.Context, method string, params map[string]any, timeout time.Duration) (json.RawMessage, error) {
+	if method == "download_video" {
+		return nil, YouTubePlaybackError("")
+	}
+	if raw, _ := params["url"].(string); explicitYouTubeInput(raw) {
+		return nil, YouTubePlaybackError(raw)
+	}
+	if _, ok := params["po_token"]; ok {
+		return nil, ErrYouTubePlayerOnly
+	}
 	if err := c.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
@@ -409,26 +418,7 @@ type VideoDownload struct {
 // returned id matching the requested id. Any mismatch is an
 // error — never an audio substitute.
 func (c *YtDlpClient) DownloadVideo(ctx context.Context, videoID, dir string, maxHeight int) (VideoDownload, error) {
-	if maxHeight <= 0 {
-		maxHeight = 720
-	}
-	params := map[string]any{
-		"url":        "https://www.youtube.com/watch?v=" + videoID,
-		"dir":        dir,
-		"max_height": maxHeight,
-	}
-	raw, err := c.call(ctx, "download_video", params, 600*time.Second)
-	if err != nil {
-		return VideoDownload{}, err
-	}
-	var v VideoDownload
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return VideoDownload{}, fmt.Errorf("yt-dlp download_video: bad result JSON: %w", err)
-	}
-	if err := ValidateVideoDownload(v, videoID, maxHeight); err != nil {
-		return VideoDownload{}, err
-	}
-	return v, nil
+	return VideoDownload{}, YouTubePlaybackError(videoID)
 }
 
 // ValidateVideoDownload is the exact-id/720p gate, split out

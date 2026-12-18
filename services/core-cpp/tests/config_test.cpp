@@ -54,6 +54,8 @@ bool contains(const std::string& hay, const std::string& needle) {
 // can scrub the ambient environment and restore it afterwards.
 const char* kUnifiedEnv[] = {
     "PARLAY_CONFIG",
+    "OWNER_ID",
+    "PARLAY_OWNER_ID",
     "PARLAY_RATE_LIMIT_CHAT_CAPACITY",
     "PARLAY_RATE_LIMIT_CHAT_REFILL_PER_SEC",
     "PARLAY_RATE_LIMIT_USER_CAPACITY",
@@ -122,6 +124,20 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    CHECK(parlay::Config::defaults().owner_id == 0,
+          "owner absent by default");
+    const std::string owner_toml = "[telegram]\nowner_id = 123\n";
+    CHECK(parlay::Config::loadFromText(owner_toml, "<test>").owner_id == 123,
+          "explicit owner in shared TOML");
+    setenv("OWNER_ID", "", 1);
+    CHECK(parlay::Config::loadFromText(owner_toml, "<test>").owner_id == 0,
+          "blank override disables owner");
+    unsetenv("OWNER_ID");
+    setenv("PARLAY_OWNER_ID", "1234", 1);
+    CHECK(parlay::Config::loadFromText(owner_toml, "<test>").owner_id == 1234,
+          "fallback owner environment setting");
+    unsetenv("PARLAY_OWNER_ID");
 
     // --- A. the example file loads with exactly the documented defaults
     {

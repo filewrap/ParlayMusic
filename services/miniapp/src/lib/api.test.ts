@@ -44,3 +44,21 @@ describe("exact-id queue query", () => {
     expect(trackQuery({ id: "", title: "Song", source_url: "" })).toBe("Song");
   });
 });
+
+describe("same-origin Telegram launch", () => {
+  it("disables API overrides in production even for localhost", async () => {
+    const { devApiOrigin } = await import("./api");
+    expect(devApiOrigin("?api=http://localhost:8081", false)).toBe("");
+    expect(devApiOrigin("?api=https://other.invalid", false)).toBe("");
+  });
+  it("only permits bare loopback origins in development", async () => {
+    const { devApiOrigin } = await import("./api");
+    expect(devApiOrigin("?api=http://127.0.0.1:8081", true)).toBe("http://127.0.0.1:8081");
+    expect(devApiOrigin("?api=http://127.0.0.1:8081/api", true)).toBe("");
+    expect(devApiOrigin("?api=https://127.0.0.1.other.invalid", true)).toBe("");
+  });
+  it("handles a non-JSON failure response without crashing the error path", async () => {
+    await expect(parseResponse(new Response("temporarily unavailable", { status: 503 })))
+      .rejects.toMatchObject({ status: 503 });
+  });
+});

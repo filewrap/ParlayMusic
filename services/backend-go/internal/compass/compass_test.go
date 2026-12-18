@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/store"
@@ -292,21 +293,20 @@ func TestActivityMergeNotifyOnceAndStatusText(t *testing.T) {
 	}
 }
 
-func TestDeliveryChatIDPrefersGroup(t *testing.T) {
+func TestDeliveryChatIDUsesOnlyUserAssociatedGroup(t *testing.T) {
 	b, _, st := testBroker(t)
-	// No group room known: DM fallback.
+	for _, row := range []model.RoomState{{ChatID: -1001, UpdatedAt: 20, Playing: true}, {ChatID: -1002, UpdatedAt: 30}} {
+		if err := st.PutRoom(row); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if got := b.deliveryChatID(7); got != 7 {
-		t.Fatalf("no room: got %d want DM 7", got)
+		t.Fatalf("got unrelated group %d", got)
 	}
-	// Most recently updated group room wins when none playing.
-	_ = st.PutRoom(model.RoomState{ChatID: -1001, UpdatedAt: 10})
-	_ = st.PutRoom(model.RoomState{ChatID: -1002, UpdatedAt: 20})
+	if err := st.RecordLastPlay(7, -1002, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
 	if got := b.deliveryChatID(7); got != -1002 {
-		t.Fatalf("latest room: got %d want -1002", got)
-	}
-	// Playing group room wins over a newer idle one.
-	_ = st.PutRoom(model.RoomState{ChatID: -1001, UpdatedAt: 10, Playing: true})
-	if got := b.deliveryChatID(7); got != -1001 {
-		t.Fatalf("playing room: got %d want -1001", got)
+		t.Fatalf("got %d, want last-play group -1002", got)
 	}
 }

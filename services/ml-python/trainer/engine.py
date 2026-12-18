@@ -27,7 +27,6 @@ from config import (
     MODELS_DIR, SVD_FACTORS, SVD_EPOCHS, SVD_LR, SVD_REG,
     NCF_EPOCHS, GENRE_MAP, LANGUAGE_MAP, FIB_SEQ,
     REWARD_LIKE, REWARD_DISLIKE, REWARD_FULL_PLAY, REWARD_PARTIAL_PLAY,
-    TRAIN_LOCK_FILE,
 )
 from core.database import get_conn, DB_CATALOG, DB_HISTORY, DB_FEEDBACK, DB_TRAINING
 from models.svd_model import FunkSVD, load_interactions
@@ -281,25 +280,6 @@ def _peak_rss_mb() -> float:
         return 0.0
 
 
-def _acquire_lock() -> bool:
-    try:
-        if TRAIN_LOCK_FILE.exists():
-            age = time.time() - TRAIN_LOCK_FILE.stat().st_mtime
-            if age < 4 * 3600:  # overlapping run guard
-                return False
-        TRAIN_LOCK_FILE.write_text(str(time.time()))
-        return True
-    except Exception:
-        return True
-
-
-def _release_lock() -> None:
-    try:
-        TRAIN_LOCK_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
 def get_registry(key: str = "prod") -> dict | None:
     with get_conn(DB_TRAINING) as conn:
         try:
@@ -318,16 +298,24 @@ def set_registry(key: str, run_id: str, version: str, ndcg10: float) -> None:
         ON CONFLICT(key) DO UPDATE SET run_id=excluded.run_id, model_version=excluded.model_version,
             ndcg10=excluded.ndcg10, updated_at=excluded.updated_at
         """, (key, run_id, version, float(ndcg10), time.time()))
-        try:
-            conn.execute("INSERT INTO registry_history (key, run_id, model_version, ndcg10, updated_at)"
-                         " VALUES (?, ?, ?, ?, ?)", (key, run_id, version, float(ndcg10), time.time()))
-        except Exception:
-            pass
+        conn.execute("INSERT INTO registry_history (key, run_id, model_version, ndcg10, updated_at)"
+                     " VALUES (?, ?, ?, ?, ?)", (key, run_id, version, float(ndcg10), time.time()))
+
 
 
 def rollback_prod() -> dict:
     """Point prod at the previous registry entry. Returns what happened."""
-    import json as _json
+    from trainer.locking import try_acquire
+    handle = try_acquire()
+    if handle is None:
+        return {"status": "blocked", "reason": "training is active"}
+    try:
+        return _rollback_locked()
+    finally:
+        handle.close()
+
+
+def _rollback_locked():
     with get_conn(DB_TRAINING) as conn:
         cur = conn.execute("SELECT run_id, model_version, ndcg10 FROM model_registry WHERE key='prod'").fetchone()
         hist = conn.execute("SELECT run_id, model_version, ndcg10, updated_at FROM registry_history"
@@ -338,15 +326,19 @@ def rollback_prod() -> dict:
     if not prev:
         return {"status": "noop", "reason": "no earlier prod entry in history"}
     # Verify the old models still exist before pointing at them.
-    missing = []
-    try:
-        with get_conn(DB_TRAINING) as conn:
-            arts = conn.execute("SELECT model_path FROM model_artifacts WHERE run_id=?",
-                                (prev["run_id"],)).fetchall()
-        import os as _os
-        missing = [a["model_path"] for a in arts if not _os.path.exists(a["model_path"])]
-    except Exception:
-        pass
+    with get_conn(DB_TRAINING) as conn:
+        arts = dict((a["model_name"], a["model_path"]) for a in conn.execute(
+            "SELECT model_name, model_path FROM model_artifacts WHERE run_id=?", (prev["run_id"],)))
+    required = {"als", "retrievers", "sequence", "two_tower"}
+    missing = sorted(required - arts.keys()) + sorted(
+        name for name, path in arts.items() if not Path(path).is_file())
+    if missing:
+        return {"status":"blocked", "reason":"rollback artifacts missing", "missing_files":missing}
+    reader = TrainingEngine()
+    reader._load_version(prev["model_version"])
+    for name in arts:
+        if getattr(reader, {"svd":"_svd","ncf":"_ncf"}.get(name,name), None) is None:
+            return {"status":"blocked", "reason":"rollback artifact unreadable", "artifact":name}
     set_registry("prod", prev["run_id"], prev["model_version"], float(prev["ndcg10"] or 0))
     return {"status": "rolled-back", "from_run": cur["run_id"], "to_run": prev["run_id"],
             "to_version": prev["model_version"], "missing_files": missing}
@@ -367,6 +359,15 @@ def prune_checkpoints(keep_last: int | None = None) -> dict:
         reg = get_registry(key)
         if reg and reg.get("model_version"):
             keep_versions.add(str(reg["model_version"]))
+    # Retain one previous production version regardless of staging churn.
+    prod = get_registry("prod")
+    if prod:
+        with get_conn(DB_TRAINING) as conn:
+            previous = conn.execute(
+                "SELECT model_version FROM registry_history WHERE key='prod' AND run_id<>? "
+                "ORDER BY updated_at DESC LIMIT 1", (prod["run_id"],)).fetchone()
+            if previous:
+                keep_versions.add(previous["model_version"])
     removed = []
     for prefix in _MODEL_PREFIXES:
         files = sorted(MODELS_DIR.glob(f"{prefix}_*.pkl"),
@@ -463,15 +464,17 @@ class TrainingEngine:
         """
         import json as _json
         from data.interactions import build_interaction_frame, frame_to_triples
-        from data.split import temporal_split, save_fingerprint
+        from data.split import fit_tune_holdout, save_fingerprint
         from eval.metrics import evaluate_ranker, should_promote
 
         run_id = str(uuid.uuid4())[:8]
-        version = version or f"v{int(time.time())}"
+        version = version or f"v{int(time.time())}-{run_id}"
         if smoke:
             version = f"smoke-{version}"
         started_at = time.time()
-        if not _acquire_lock():
+        from trainer.locking import try_acquire
+        lock_handle = try_acquire()
+        if lock_handle is None:
             logger.warning("Training lock held — refusing overlap (stagger the VPS).")
             return self._svd, self._ncf, {"error": "locked", "version": version}
 
@@ -498,7 +501,10 @@ class TrainingEngine:
                 logger.warning("Very few real interactions (%d) — "
                                "training degraded, no synthetic seed.", len(frame))
 
-            train_frame, valid_frame, fp = temporal_split(frame, leave_last_n=5)
+            train_frame, tune_frame, valid_frame, fp = fit_tune_holdout(frame)
+            if not train_frame or (not smoke and (len(train_frame) < 10 or not tune_frame or not valid_frame)):
+                return self._svd, self._ncf, {"error": "insufficient temporal evidence",
+                                              "promoted": False, "version": version}
             if smoke:
                 # Wiring check, not learning: 1500-pair sample, toy models.
                 import random as _rnd
@@ -513,6 +519,10 @@ class TrainingEngine:
             logger.info("Frame: %d | train=%d valid=%d | users=%d songs=%d",
                         len(frame), len(train_frame), len(valid_frame), n_users, n_songs)
 
+            if not smoke and any((MODELS_DIR / f"{name}_{version}.pkl").exists() for name in _MODEL_PREFIXES):
+                return self._svd, self._ncf, {"error": "version already exists", "version":version}
+            prod = get_registry("prod")
+            prior = TrainingEngine().load_max_bundle()
             # ── 3. Train cheap CPU models (always) ──
             from models.als import ImplicitALS
             from models.retrievers import RetrieverZoo
@@ -549,71 +559,55 @@ class TrainingEngine:
                 from models.feature_mf import FeatureMF
                 fmf = FeatureMF(version=version)
                 fmf_loss = fmf.fit(train_frame)
-                fmf_path = str(fmf.save())
+                if fmf_loss != 999.0:
+                    fmf_path = str(fmf.save())
+                else:
+                    fmf = prior.get("feature_mf")
                 svd = FunkSVD(version=version)
                 svd_rmse = svd.fit(triples)
                 svd_path = str(svd.save())
                 self._svd = svd
             else:
-                # Light path reuses latest SVD if present.
-                try:
-                    svd, _ = self.load_promoted()
-                    self._svd = svd
-                except Exception:
-                    pass
+                svd = self._svd = prior.get("svd")
+                if light:
+                    fmf = prior.get("feature_mf")
 
-            # ── 5. NCF: weekly bonus only ──
+            # Train NCF on its own weekly clock, not on all registry writes.
+            from ranker.blender import Blender
             ncf_loss, ncf_path = 999.0, ""
-            ncf = None
-            prod = get_registry("prod")
+            ncf = prior.get("ncf")
             last_weekly = 0.0
             try:
                 with get_conn(DB_TRAINING) as conn:
                     row = conn.execute(
-                        "SELECT MAX(updated_at) u FROM registry_history").fetchone()
-                    # NCF trains with deep runs; prod/staging promotion
-                    # time is the honest weekly clock available.
+                        "SELECT MAX(t.finished_at) u FROM training_runs t JOIN model_artifacts a USING(run_id) WHERE a.model_name='ncf' AND a.metrics_json NOT LIKE '%carried_forward%'").fetchone()
                     last_weekly = float(row["u"] or 0) if row else 0.0
             except Exception:
                 pass
             weekly_due = (time.time() - last_weekly) > 7 * 86400
-            if not smoke and (force_ncf or (not light and weekly_due)):
+            from models.ncf_model import TORCH_AVAILABLE
+            if TORCH_AVAILABLE and not smoke and (force_ncf or (not light and weekly_due)):
                 logger.info("NCF weekly training (due=%s)...", weekly_due)
                 ncf = NCFModel(version=version)
                 ncf_loss = ncf.fit(triples)
-                ncf_path = str(ncf.save())
+                if ncf.net is not None:
+                    ncf_path = str(ncf.save())
+                else:
+                    ncf = prior.get("ncf")
                 self._ncf = ncf
             else:
                 logger.info("NCF skipped (weekly-only; last=%.1fd ago).", (time.time() - last_weekly) / 86400)
-                try:
-                    _, ncf = self.load_promoted()
-                    self._ncf = ncf
-                except Exception:
-                    pass
+                self._ncf = ncf
 
-            # ── 6. Temporal eval on ONE harness ──
-            als_for_eval = als
-            fmf_for_eval = fmf
-            tt_for_eval = tt
-
-            def _predict(uid: int, cands: list[str]) -> list[str]:
-                s1 = als_for_eval.predict_batch(uid, cands)
-                s2 = tt_for_eval.predict_batch(uid, cands)
-                s3 = ret.score_candidates(uid, cands)
-                s4 = seq.predict_batch(uid, cands)
-                agg = {s: 0.35 * s1.get(s, 0) + 0.25 * s2.get(s, 0) + 0.25 * s3.get(s, 0) + 0.15 * s4.get(s, 0)
-                       for s in cands}
-                return [s for s, _ in sorted(agg.items(), key=lambda x: x[1], reverse=True)]
-
+            from eval.checkpoints import Snapshot, checkpoint_ranker
+            from identity import is_playable_id
             with get_conn(DB_CATALOG) as conn:
-                try:
-                    rows = conn.execute("SELECT song_id, genre_code FROM songs").fetchall()
-                    cat_meta = {r["song_id"]: {"genre_code": r["genre_code"]} for r in rows}
-                except Exception:
-                    cat_meta = {}
-            metrics = evaluate_ranker(_predict, valid_frame, k=10, catalog_meta=cat_meta)
-            ndcg10 = float(metrics.get("ndcg@10", 0.0))
-
+                cat_rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM songs WHERE COALESCE(seed_only,0)=0 ORDER BY song_id")]
+            cat_meta = {r["song_id"]: r for r in cat_rows if is_playable_id(r["song_id"])}
+            hist = Snapshot(cat_meta, train_frame)
+            valid_frame = [r for r in valid_frame if r["song_id"] in cat_meta]
+            blender = Blender(version=version)
             # ── 7. Blender fit on judged pairs (deep only) ──
             # Negatives are REAL negatives: the user's own negative
             # frame rows when they exist, else sampled catalog songs
@@ -623,36 +617,18 @@ class TrainingEngine:
             if not light and not smoke:
                 try:
                     from ranker.blender import Blender, build_features
-                    from models.bandit_content import ThompsonBandit, TFIDFContentScorer
                     from data.interactions import sample_negatives
-                    tfidf = TFIDFContentScorer()
-                    with get_conn(DB_CATALOG) as conn:
-                        cat_rows = [dict(r) for r in conn.execute(
-                            "SELECT * FROM songs WHERE COALESCE(seed_only,0)=0").fetchall()]
-                    meta_by_id = {r["song_id"]: r for r in cat_rows}
-                    if cat_rows:
-                        tfidf.fit(cat_rows)
+                    import hashlib
+                    meta_by_id = cat_meta
                     pos_by_user: dict[int, set] = {}
                     neg_by_user: dict[int, list] = {}
-                    for d in frame:
+                    for d in train_frame + tune_frame:
                         if float(d.get("plan_reward", 0)) > 0:
                             pos_by_user.setdefault(int(d["user_id"]), set()).add(str(d["song_id"]))
                         elif float(d.get("plan_reward", 0)) < 0:
                             neg_by_user.setdefault(int(d["user_id"]), []).append(str(d["song_id"]))
-                    repeat_counts: dict[tuple, int] = {}
-                    try:
-                        with get_conn(DB_HISTORY) as conn:
-                            for r in conn.execute(
-                                    "SELECT user_id, song_id, COUNT(*) c FROM listens "
-                                    "WHERE started_at>? GROUP BY user_id, song_id",
-                                    (time.time() - 7 * 86400,)).fetchall():
-                                repeat_counts[(int(r["user_id"]), r["song_id"])] = int(r["c"])
-                    except Exception:
-                        pass
-                    bandits: dict[int, ThompsonBandit] = {}
-
                     def _feats(uid: int, sid: str) -> dict:
-                        bandit = bandits.setdefault(uid, ThompsonBandit(uid))
+                        frozen = hist.inputs(uid, [sid])
                         scores = {
                             "als": als.predict_batch(uid, [sid]).get(sid, 0.0),
                             "two_tower": tt.predict_batch(uid, [sid]).get(sid, 0.0),
@@ -661,27 +637,27 @@ class TrainingEngine:
                             "feature_mf": fmf.predict_batch(uid, [sid]).get(sid, 0.0) if fmf else 0.0,
                             "svd": svd.predict_batch(uid, [sid]).get(sid, 0.0) if svd else 0.0,
                             "ncf": ncf.predict_batch(uid, [sid]).get(sid, 0.0) if ncf else 0.0,
-                            "content": tfidf.score_candidates(uid, [sid]).get(sid, 0.0),
+                            "content": frozen["content"].get(sid, 0.0),
                         }
                         return build_features(
                             meta_by_id.get(sid, {}), scores,
-                            bandit.expected_batch([sid]).get(sid, 0.5),
-                            repeat_count=repeat_counts.get((uid, sid), 0))
+                            frozen["bandit"].get(sid, 0.5),
+                            repeat_count=frozen["repeats"].get(sid, 0))
 
                     judged = []
-                    for d in valid_frame[:2000]:
-                        if float(d.get("plan_reward", 0)) <= 0:
+                    for d in tune_frame[:2000]:
+                        if float(d.get("plan_reward", 0)) <= 0 or d["song_id"] not in cat_meta:
                             continue
                         uid = int(d["user_id"])
                         pos = str(d["song_id"])
-                        negs = [n for n in neg_by_user.get(uid, []) if n != pos]
+                        negs = [n for n in neg_by_user.get(uid, []) if n != pos and n in cat_meta]
                         if negs:
                             neg = negs[len(judged) % len(negs)]
                         else:
                             sampled = sample_negatives(
                                 uid, pos_by_user.get(uid, set()), 1,
                                 all_song_ids=list(meta_by_id.keys()),
-                                seed=hash((uid, pos)) & 0x7fffffff)
+                                seed=int.from_bytes(hashlib.sha256(f"{uid}:{pos}".encode()).digest()[:8], "big"))
                             neg = sampled[0] if sampled else None
                         if not neg or neg in pos_by_user.get(uid, set()):
                             continue
@@ -698,28 +674,33 @@ class TrainingEngine:
             # A promoted light version must not lose svd/feature_mf/
             # ncf/blender: copy the current prod files/weights to the
             # new version so prod serving stays whole.
-            if light and not smoke and prod and prod.get("model_version"):
+            if not smoke and prod and prod.get("model_version"):
                 import shutil as _sh
                 old_v = str(prod["model_version"])
-                for prefix in ("svd", "feature_mf", "ncf"):
+                for prefix in (("svd", "feature_mf", "ncf") if light else ("feature_mf", "ncf")):
                     src = MODELS_DIR / f"{prefix}_{old_v}.pkl"
                     dst = MODELS_DIR / f"{prefix}_{version}.pkl"
-                    if src.exists() and not dst.exists():
-                        try:
-                            _sh.copyfile(src, dst)
-                        except OSError as e:
-                            logger.warning("carry-forward %s failed: %s", prefix, e)
-                try:
+                    if src.is_file() and not dst.exists():
+                        _sh.copyfile(src, dst)
+                if light:
                     with get_conn(DB_CATALOG) as conn:
                         conn.execute(
                             "INSERT OR IGNORE INTO blender_weights "
                             "(user_id, mood, weights_json, ndcg10, updated_at, version) "
                             "SELECT user_id, mood, weights_json, ndcg10, updated_at, ? "
-                            "FROM blender_weights WHERE version=?",
-                            (version, old_v))
-                except Exception:
-                    pass
+                            "FROM blender_weights WHERE version=?", (version, old_v))
 
+            if light and prod:
+                blender = Blender(version=version)
+            candidate = {"als": als, "two_tower": tt, "sequence": seq, "retrievers": ret,
+                         "feature_mf": fmf, "svd": svd, "ncf": ncf, "blender": blender}
+            # Evaluate the very bundle to be served, post-fit, on the same
+            # held-out candidate design as the incumbent (cold defaults on first run).
+            metrics = evaluate_ranker(checkpoint_ranker(candidate, hist), valid_frame, catalog_meta=cat_meta)
+            baseline = evaluate_ranker(checkpoint_ranker(prior, hist), valid_frame, catalog_meta=cat_meta)
+            ndcg10 = float(metrics.get("ndcg@10", 0))
+            metrics["baseline_ndcg@10"] = baseline.get("ndcg@10")
+            metrics["eval_scope"] = "paired-held-out-candidate-ranking"
             # ── 8. Log + registry (staging vs prod) + run manifest ──
             finished_at = time.time()
             _ensure_manifest_cols()
@@ -739,22 +720,22 @@ class TrainingEngine:
             for name, p in (("als", str(als_path)), ("retrievers", str(ret_path)),
                             ("sequence", str(seq_path)), ("two_tower", str(tt_path)),
                             ("feature_mf", fmf_path), ("svd", svd_path), ("ncf", ncf_path)):
+                was_carried = False
+                if not smoke and not p and name in ("ncf", "svd", "feature_mf"):
+                    carried = MODELS_DIR / f"{name}_{version}.pkl"
+                    if carried.is_file():
+                        p = str(carried)
+                        was_carried = True
                 if p and not p.startswith("smoke:"):
-                    log_artifact(run_id, name, p, _json.dumps(metrics)[:2000])
+                    log_artifact(run_id, name, p, _json.dumps({"carried_forward":True} if was_carried else metrics))
 
             promote, reason = False, "smoke: no promotion"
             if not smoke:
-                prod_metrics = None
-                if prod:
-                    try:
-                        with get_conn(DB_TRAINING) as conn:
-                            row = conn.execute("SELECT metrics_json FROM model_artifacts WHERE run_id=? AND model_name='als'",
-                                               (prod["run_id"],)).fetchone()
-                        prod_metrics = _json.loads(row["metrics_json"]) if row and row["metrics_json"] else None
-                    except Exception:
-                        prod_metrics = None
-                from eval.metrics import should_promote as _sp
-                promote, reason = _sp(metrics, prod_metrics)
+                promote, reason = should_promote(metrics, baseline)
+                if use_synthetic:
+                    promote, reason = False, "synthetic bootstrap cannot promote"
+                if prod and any(prior.get(m) is None for m in ("als", "two_tower", "retrievers", "sequence")):
+                    promote, reason = False, "incomplete incumbent; repair before comparing"
                 set_registry("staging", run_id, version, ndcg10)
                 if promote:
                     set_registry("prod", run_id, version, ndcg10)
@@ -771,10 +752,10 @@ class TrainingEngine:
             elapsed = finished_at - started_at
             full_metrics = {**metrics, "version": version, "elapsed_s": round(elapsed, 2),
                             "als_loss": round(float(als_loss), 4), "promoted": promote,
-                            "smoke": smoke, "git_sha": _sha}
+                            "smoke": smoke, "gate_reason": reason, "git_sha": _sha}
             return self._svd, self._ncf, full_metrics
         finally:
-            _release_lock()
+            lock_handle.close()
 
     def load_promoted(self) -> tuple:
         """Load the registry-promoted (prod) checkpoints ONLY.
@@ -787,14 +768,17 @@ class TrainingEngine:
         promoted-or-staging version that has them? No — prod only,
         missing files degrade that model to None with a log line.
         """
+        prod = get_registry("prod")
+        return self._load_version(str((prod or {}).get("model_version") or ""))
+
+    def _load_version(self, version):
+        """Load trusted local artifacts for a specific registry candidate."""
         from models.als import ImplicitALS
         from models.retrievers import RetrieverZoo
         from models.sequence import SequenceModel
         from models.two_tower import TwoTower
         from models.feature_mf import FeatureMF
 
-        prod = get_registry("prod")
-        version = str(prod.get("model_version") or "") if prod else ""
         if not version:
             logger.warning("No prod registry pointer — serving degraded "
                            "(no checkpoints loaded).")
@@ -813,7 +797,11 @@ class TrainingEngine:
             return p if p.exists() else None
 
         svd_p, ncf_p = _path("svd"), _path("ncf")
-        svd = FunkSVD.load(svd_p) if svd_p else None
+        try:
+            svd = FunkSVD.load(svd_p) if svd_p else None
+        except Exception as exc:
+            logger.warning("SVD load skipped: %s", exc)
+            svd = None
         ncf = None
         try:
             ncf = NCFModel.load(ncf_p) if ncf_p else None

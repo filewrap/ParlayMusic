@@ -52,6 +52,17 @@ bool parseChatId(const std::string& raw, int64_t& out) {
 
 }  // namespace
 
+bool CoreApi::authenticated(const HttpRequest& req) const {
+    const auto it = req.headers.find("x-parlay-token");
+    if (parlay_token_.empty() || it == req.headers.end() ||
+        it->second.size() != parlay_token_.size()) return false;
+    // Compare the entire token; don't reveal how long the match was.
+    unsigned char mismatch = 0;
+    for (size_t i = 0; i < parlay_token_.size(); ++i)
+        mismatch |= static_cast<unsigned char>(it->second[i] ^ parlay_token_[i]);
+    return mismatch == 0;
+}
+
 HttpResponse CoreApi::handle(const HttpRequest& req) const {
     // vc.join / vc.mute are POST IPC actions (their own envelope, see
     // handleJoin / handleMute); everything else on this server is
@@ -67,6 +78,9 @@ HttpResponse CoreApi::handle(const HttpRequest& req) const {
 
     if (req.path != "/api/now-playing" && req.path != "/api/queue")
         return errorResponse(404, "not found");
+
+    if (!authenticated(req))
+        return errorResponse(401, "missing or wrong X-Parlay-Token");
 
     auto it = req.query.find("chat_id");
     int64_t chat_id = 0;
@@ -114,12 +128,9 @@ HttpResponse CoreApi::handleJoin(const HttpRequest& req) const {
     if (req.method != "POST")
         return ipcErrorResponse(405, "method_not_allowed",
                                 "method not allowed");
-    if (!parlay_token_.empty()) {
-        auto it = req.headers.find("x-parlay-token");
-        if (it == req.headers.end() || it->second != parlay_token_)
-            return ipcErrorResponse(401, "unauthorized",
-                                    "missing or wrong X-Parlay-Token");
-    }
+    if (!authenticated(req))
+        return ipcErrorResponse(401, "unauthorized",
+                                "missing or wrong X-Parlay-Token");
     int64_t chat_id = 0;
     bool have_chat = false;
     try {
@@ -163,12 +174,9 @@ HttpResponse CoreApi::handleMute(const HttpRequest& req) const {
     if (req.method != "POST")
         return ipcErrorResponse(405, "method_not_allowed",
                                 "method not allowed");
-    if (!parlay_token_.empty()) {
-        auto it = req.headers.find("x-parlay-token");
-        if (it == req.headers.end() || it->second != parlay_token_)
-            return ipcErrorResponse(401, "unauthorized",
-                                    "missing or wrong X-Parlay-Token");
-    }
+    if (!authenticated(req))
+        return ipcErrorResponse(401, "unauthorized",
+                                "missing or wrong X-Parlay-Token");
     int64_t chat_id = 0;
     bool have_chat = false;
     bool muted = true;
@@ -221,12 +229,9 @@ HttpResponse CoreApi::handleChat(const HttpRequest& req) const {
     if (req.method != "POST")
         return ipcErrorResponse(405, "method_not_allowed",
                                 "method not allowed");
-    if (!parlay_token_.empty()) {
-        auto it = req.headers.find("x-parlay-token");
-        if (it == req.headers.end() || it->second != parlay_token_)
-            return ipcErrorResponse(401, "unauthorized",
-                                    "missing or wrong X-Parlay-Token");
-    }
+    if (!authenticated(req))
+        return ipcErrorResponse(401, "unauthorized",
+                                "missing or wrong X-Parlay-Token");
     std::string op = req.path.substr(9);  // after /v1/chat/
     Json body;
     try {
@@ -236,9 +241,11 @@ HttpResponse CoreApi::handleChat(const HttpRequest& req) const {
     }
     Json out;
     std::string err;
-    if (!provider_.chatOp(op, body, out, err))
-        return ipcErrorResponse(502, "engine_unavailable",
-                                err.empty() ? "chat op failed" : err);
+    if (!provider_.chatOp(op, body, out, err)) {
+        if (err == "chat access denied")
+            return ipcErrorResponse(403, "forbidden", err);
+        return ipcErrorResponse(502, "engine_unavailable", "chat op failed");
+    }
     return jsonResponse(200, Json::objectOf({{"ok", Json(true)},
                                              {"data", out}}));
 }

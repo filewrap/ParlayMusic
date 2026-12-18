@@ -358,44 +358,9 @@ func TestRegistryWiring(t *testing.T) {
 	}
 }
 
-func TestInnerTubeKeyPresent(t *testing.T) {
-	if len(innerTubeKey) != 39 || !strings.HasPrefix(innerTubeKey, "AIza") {
-		t.Errorf("innerTubeKey has unexpected shape (len %d)", len(innerTubeKey))
-	}
+func TestDeezerKeyLength(t *testing.T) {
 	if len(deezerBlowfishSecret) != 16 {
 		t.Errorf("deezer blowfish secret len %d, want 16", len(deezerBlowfishSecret))
-	}
-}
-
-func TestYtDlpPickAudioURL(t *testing.T) {
-	formats := []any{
-		map[string]any{"itag": float64(251), "url": "https://example/opus", "acodec": "opus", "vcodec": "none"},
-		map[string]any{"itag": float64(140), "url": "https://example/aac", "acodec": "mp4a", "vcodec": "none"},
-	}
-	if got := pickYtDlpAudioURL(formats); got != "https://example/opus" {
-		t.Errorf("pickYtDlpAudioURL = %q, want opus (251)", got)
-	}
-	formats = formats[1:]
-	if got := pickYtDlpAudioURL(formats); got != "https://example/aac" {
-		t.Errorf("pickYtDlpAudioURL = %q, want aac (140)", got)
-	}
-}
-
-func TestYouTubePlayerFormatPick(t *testing.T) {
-	result := map[string]any{"streamingData": map[string]any{"adaptiveFormats": []any{
-		map[string]any{"itag": float64(140), "url": "https://example/140"},
-		map[string]any{"itag": float64(251), "url": "https://example/251"},
-		map[string]any{"itag": float64(249), "signatureCipher": "s=abc"},
-	}}}
-	if got := pickAdaptiveAudioURL(result); got != "https://example/251" {
-		t.Errorf("pickAdaptiveAudioURL = %q, want itag 251", got)
-	}
-	// Ciphered-only formats are skipped, not returned.
-	result2 := map[string]any{"streamingData": map[string]any{"adaptiveFormats": []any{
-		map[string]any{"itag": float64(251), "signatureCipher": "s=abc"},
-	}}}
-	if got := pickAdaptiveAudioURL(result2); got != "" {
-		t.Errorf("pickAdaptiveAudioURL(ciphered-only) = %q, want empty", got)
 	}
 }
 

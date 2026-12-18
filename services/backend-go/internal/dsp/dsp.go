@@ -191,7 +191,7 @@ func (o Options) Normalized() Options {
 // effects. A zero Speed is "unset", not an error (see Normalized);
 // a zero Volume is valid (silence).
 func (o Options) Validate() error {
-	if o.Speed != 0 && (o.Speed < 0.5 || o.Speed > 4.0) {
+	if math.IsNaN(o.Speed) || (o.Speed != 0 && (o.Speed < 0.5 || o.Speed > 4.0)) {
 		return fmt.Errorf("dsp: speed %v out of range 0.5..4.0", o.Speed)
 	}
 	if o.Bass < 0 || o.Bass > 100 {
@@ -205,6 +205,30 @@ func (o Options) Validate() error {
 	}
 	if !ValidEffect(o.Effect) {
 		return fmt.Errorf("dsp: unknown effect %q", o.Effect)
+	}
+	return nil
+}
+
+// ValidateEngine checks the effective rate before any native setters run.
+func (o Options) ValidateEngine() error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	for key, value := range o.EffectParams {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("dsp: param %q is not finite", key)
+		}
+	}
+	if rate, ok := o.EffectParams["rate"]; ok && (o.Effect == EffectNightcore || o.Effect == EffectSlowReverb) && rate <= 0 {
+		return fmt.Errorf("dsp: preset rate must be positive")
+	}
+	roomSpeed := o.Speed
+	if roomSpeed == 0 {
+		roomSpeed = 1
+	}
+	rate := PresetRate(o.Effect, o.EffectParams)
+	if speed := roomSpeed * rate; speed > EngineMaxSpeed {
+		return fmt.Errorf("dsp: combined speed %.2f exceeds the engine limit %.1f (room speed %.2f × preset rate %.2f for %q)", speed, EngineMaxSpeed, roomSpeed, rate, o.Effect)
 	}
 	return nil
 }

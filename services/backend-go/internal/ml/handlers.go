@@ -7,6 +7,7 @@ package ml
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"parlay/backend-go/internal/uds"
@@ -34,14 +35,10 @@ func payloadMap(req uds.Request) map[string]any {
 		m = map[string]any{}
 	}
 	if req.HasUserID {
-		if _, ok := m["user_id"]; !ok {
-			m["user_id"] = req.UserID
-		}
+		m["user_id"] = req.UserID
 	}
 	if req.HasChatID {
-		if _, ok := m["chat_id"]; !ok {
-			m["chat_id"] = req.ChatID
-		}
+		m["chat_id"] = req.ChatID
 	}
 	return m
 }
@@ -54,7 +51,9 @@ func (b *Broker) call(ctx context.Context, action string, payload map[string]any
 		return nil, err
 	}
 	var out any
-	_ = json.Unmarshal(raw, &out)
+	if json.Unmarshal(raw, &out) != nil {
+		return nil, uds.NewHandlerError(uds.ErrInternal, "invalid ML response")
+	}
 	return out, nil
 }
 
@@ -70,13 +69,11 @@ func (b *Broker) proxyEnriched(ctx context.Context, req uds.Request) (any, error
 		return nil, err
 	}
 	if m, ok := out.(map[string]any); ok {
-		if _, has := m["user_id"]; !has {
-			m["user_id"] = payload["user_id"]
+		m["user_id"] = payload["user_id"]
+		m["chat_id"] = payload["chat_id"]
+		if err := b.enrichItems(m); err != nil {
+			return nil, uds.NewHandlerError(uds.ErrInternal, "could not store recommendation controls")
 		}
-		if _, has := m["chat_id"]; !has {
-			m["chat_id"] = payload["chat_id"]
-		}
-		b.enrichItems(m)
 	}
 	return out, nil
 }
@@ -84,29 +81,40 @@ func (b *Broker) proxyEnriched(ctx context.Context, req uds.Request) (any, error
 // proxyToken resolves a rec token to track_id/session_id first.
 func (b *Broker) proxyToken(ctx context.Context, req uds.Request) (any, error) {
 	payload := payloadMap(req)
-	b.applyToken(payload)
+	if err := b.applyToken(payload); err != nil {
+		return nil, err
+	}
 	return b.call(ctx, req.Action, payload)
 }
 
-func (b *Broker) applyToken(payload map[string]any) {
+func (b *Broker) applyToken(payload map[string]any) error {
 	token, _ := payload["token"].(string)
 	if token == "" {
-		return
+		return nil
 	}
-	if item, ok := b.resolveToken(token); ok {
+	if item, ok := b.resolveToken(token, payload); ok {
 		if id, _ := item.Track["id"].(string); id != "" {
 			payload["track_id"] = id
 		}
-		if _, has := payload["session_id"]; !has && item.SessionID != "" {
+		if item.SessionID != "" {
 			payload["session_id"] = item.SessionID
 		}
+		return nil
 	}
+	return uds.NewHandlerError(uds.ErrNotFound, "unknown or expired recommendation")
 }
 
 func (b *Broker) feedback(ctx context.Context, req uds.Request) (any, error) {
 	payload := payloadMap(req)
-	b.applyToken(payload)
-	if _, has := payload["event_id"]; !has {
+	if err := b.applyToken(payload); err != nil {
+		return nil, err
+	}
+	trackID, _ := payload["track_id"].(string)
+	signal := numericID(payload["signal"])
+	if numericID(payload["user_id"]) == 0 || (signal != 1 && signal != -1) || strings.TrimSpace(trackID) == "" {
+		return nil, uds.NewHandlerError(uds.ErrBadRequest, "user, track and +1/-1 signal required")
+	}
+	if eventID, _ := payload["event_id"].(string); strings.TrimSpace(eventID) == "" {
 		payload["event_id"] = newEventID()
 	}
 	out, err := b.call(ctx, "ml.feedback", payload)
@@ -114,7 +122,9 @@ func (b *Broker) feedback(ctx context.Context, req uds.Request) (any, error) {
 		// A button tap must not be lost because ML is restarting:
 		// queue the shared feedback event in the outbox.
 		if he, ok := err.(*uds.HandlerError); ok && he.Code == uds.ErrEngineUnavailable {
-			b.enqueue("ml.feedback", payload)
+			if err := b.enqueue("ml.feedback", payload); err != nil {
+				return nil, uds.NewHandlerError(uds.ErrInternal, "feedback could not be saved")
+			}
 			return map[string]any{"status": "queued",
 				"event_id": payload["event_id"]}, nil
 		}
@@ -131,14 +141,22 @@ func (b *Broker) listenTo(ctx context.Context, req uds.Request) (any, error) {
 	if _, err := b.Call(ctx, "ml.ping", map[string]any{}); err != nil {
 		return nil, err
 	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, "ML is closing")
+	}
+	b.workers.Add(1)
+	b.mu.Unlock()
 	go func() {
-		callCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer b.workers.Done()
+		callCtx, cancel := context.WithTimeout(b.ctx, 10*time.Minute)
 		defer cancel()
 		if _, err := b.Call(callCtx, "ml.listen_to", payload); err != nil {
-			chatID := int64(0)
-			if v, ok := payload["chat_id"].(float64); ok {
-				chatID = int64(v)
+			if b.ctx.Err() != nil {
+				return
 			}
+			chatID := numericID(payload["chat_id"])
 			b.server.Emit("MlListenDone", chatID, map[string]any{
 				"user_id": payload["user_id"], "chat_id": chatID,
 				"ok": false, "error": err.Error(),
@@ -150,15 +168,18 @@ func (b *Broker) listenTo(ctx context.Context, req uds.Request) (any, error) {
 
 func (b *Broker) status(ctx context.Context, req uds.Request) (any, error) {
 	out := map[string]any{
-		"connected":    b.Connected(),
-		"outbox_depth": b.st.MlOutboxDepth(),
-		"socket":       b.socketPath,
+		"connected":       b.Connected(),
+		"outbox_depth":    b.st.MlOutboxDepth(),
+		"outbox_rejected": b.st.MlRejectedDepth(),
+		"socket":          b.socketPath,
 	}
 	if raw, err := b.Call(ctx, "ml.status", map[string]any{}); err == nil {
 		var mlStatus any
 		_ = json.Unmarshal(raw, &mlStatus)
 		out["ml"] = mlStatus
 		out["connected"] = true
+	} else {
+		out["connected"] = false
 	}
 	return out, nil
 }
@@ -166,7 +187,7 @@ func (b *Broker) status(ctx context.Context, req uds.Request) (any, error) {
 func (b *Broker) resolve(ctx context.Context, req uds.Request) (any, error) {
 	payload := payloadMap(req)
 	token, _ := payload["token"].(string)
-	item, ok := b.resolveToken(token)
+	item, ok := b.resolveToken(token, payload)
 	if !ok {
 		return nil, uds.NewHandlerError(uds.ErrNotFound, "unknown or expired rec token")
 	}

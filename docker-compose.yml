@@ -3,32 +3,20 @@
 # The unified stack (steps 0-6, cleanup step 8): the Go unified
 # backend + the C++ core + ml-python (NeuroSync/Gate), talking over
 # persistent UDS sockets in
-# the shared data volume. No inter-service HTTP, no Mongo/Redis,
-# no per-service ports.
+# the shared data volume, with a private loopback chat bridge.
+# No Mongo/Redis and no public service ports.
 #
 #   backend-go  Go unified backend (services/backend-go/cmd/backend):
 #               bbolt store data/parlay.db, UDS socket
-#               data/parlay-backend.sock. Spawns the persistent
-#               yt-dlp daemon itself at boot (scripts/yt_dlp_worker.py
-#               on the image's scripts/yt-dlp-venv python). No TCP
-#               port; health = socket file present.
+#               data/parlay-backend.sock. Mini App gateway on :8081,
+#               published to host loopback; ready when UDS is present.
+#               Optional media worker does not handle YouTube.
 #   core-cpp    C++ core (services/core-cpp): dual TDLib sessions
 #               (bot data/tdlib-bot, assistant data/tdlib), legacy
-#               HTTP on :8080 bound to loopback inside the
-#               container, published to host loopback only
-#               (GET /healthz is its only live consumer; the GET
-#               state views are unauthenticated). Depends on
-#               backend-go healthy.
-#   bgutil      bgutil-ytdlp-pot-provider PO-token sidecar on
-#               :4416 (image pinned 2.0.2-node, matching the
-#               bare-metal start.sh sidecar). INTERNAL ONLY: the
-#               provider is unauthenticated, so no host port is
-#               published; only backend-go reaches it, via
-#               PARLAY_POT_URL=http://bgutil:4416.
+#               HTTP on 127.0.0.1:8080 in the backend network
+#               namespace. Private routes are used by the authenticated
+#               gateway and require PARLAY_TOKEN. No host binding.
 #   slskd       optional Soulseek daemon on :5030 (profile: full).
-#               The backend reaches it at http://slskd:5030
-#               (SLSKD_URL); the service is NOT started by a default
-#               `docker compose up`.
 #
 # DATA: one shared volume (parlay-data, mounted at /data in both
 # containers). Both processes MUST share PARLAY_DATA_DIR=/data: the
@@ -81,35 +69,23 @@ services:
       # below. Put a trusted HTTPS reverse proxy in front for the
       # Telegram Mini App; the proxy must forward the static
       # bundle + /api/* (initData-authenticated) and must NOT
-      # expose the legacy unauthenticated /api/v1 surface.
+      # expose the optional local-only /api/v1 operator surface.
       - PARLAY_HTTP_ADDR=0.0.0.0:8081
       - PARLAY_ML_SOCKET=/data/parlay-ml.sock
       # slskd (opt-in): the backend talks to the slskd service when
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
-      # PO-token sidecar (bgutil service below). This is the same
-      # PARLAY_POT_URL the bare-metal path defaults to
-      # (http://127.0.0.1:4416 in internal/pot, started by
-      # start.sh); in compose the host is the service name.
-      - PARLAY_POT_URL=http://bgutil:4416
-      # YouTube cookies (optional): drop a Netscape cookies.txt in
-      # ./cookies/ on the host; the yt-dlp worker retries with it
-      # only on a bot-check/login failure. Never in chat/git.
-      - YTDLP_COOKIEFILE=/cookies/cookies.txt
+      # Optional official YouTube Data API metadata only. Never mount account cookies.
+      - PARLAY_YOUTUBE_DATA_API_KEY=${PARLAY_YOUTUBE_DATA_API_KEY:-}
       - SLSKD_URL=http://slskd:5030
-      - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
-      - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
+      # Soulseek account credentials go to slskd, not its API client.
+      - SLSKD_SLSK_USERNAME=
+      - SLSKD_SLSK_PASSWORD=
     ports:
       - "127.0.0.1:8081:8081"
     volumes:
       - parlay-data:/data
-      - ./cookies:/cookies:ro
-    # service_started, not service_healthy: a dead sidecar must
-    # degrade to tokenless resolves (the backend's existing
-    # behaviour), never block backend startup.
     depends_on:
-      bgutil:
-        condition: service_started
       # service_started, not healthy: ML down degrades ml.* to
       # engine_unavailable (outbox keeps recording), never blocks
       # backend startup or playback.
@@ -120,20 +96,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
-      start_period: 10s
-
-  # PO-token provider. Pinned to the same release start.sh/build.sh
-  # use on bare metal (2.0.2; the -node tag matches that Node
-  # server path). No ports: unauthenticated, compose-network only.
-  bgutil:
-    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
-    expose:
-      - "4416"
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4416/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
       start_period: 10s
 
   core-cpp:
@@ -154,11 +116,17 @@ services:
     environment:
       - PARLAY_DATA_DIR=/data
       - PORT=8080
-    ports:
-      - "127.0.0.1:8080:8080"
+      - PARLAY_LEGACY_API_TOKEN=
+      - PARLAY_YOUTUBE_DATA_API_KEY=
+      - SLSKD_SLSK_USERNAME=
+      - SLSKD_SLSK_PASSWORD=
+    # The token-gated gateway-to-core bridge uses localhost. Keep
+    # core bound to loopback and publish no separate host port.
+    network_mode: "service:backend-go"
     depends_on:
       backend-go:
         condition: service_healthy
+        restart: true
     volumes:
       - parlay-data:/data
     healthcheck:
@@ -213,6 +181,8 @@ services:
     image: slskd/slskd:latest
     environment:
       - SLSKD_API_KEY=${SLSKD_API_KEY:-}
+      - SLSKD_SLSK_USERNAME=${SLSKD_SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSKD_SLSK_PASSWORD:-}
     ports:
       # Host loopback only: the slskd web UI/API is not a public
       # surface; the backend reaches it over the compose network.

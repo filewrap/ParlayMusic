@@ -30,21 +30,21 @@ func call(t *testing.T, svc *Service, payload string) map[string]any {
 	return data.(map[string]any)
 }
 
-func TestDefaultsAll24Keys(t *testing.T) {
+func TestDefaultsIncludeAutoplaySourceAndQualityOverrides(t *testing.T) {
 	svc := testService(t)
 	m := call(t, svc, `{"chat_id":-100}`)
 	settings, ok := m["settings"].(map[string]any)
 	if !ok {
 		t.Fatalf("settings missing: %v", m)
 	}
-	// 17 legacy keys + 7 quality overrides (model.ChatSettings).
-	if len(settings) != 24 {
-		t.Fatalf("settings has %d keys, want 24: %v", len(settings), settings)
+	// 18 base keys + 7 quality overrides (model.ChatSettings).
+	if len(settings) != 25 {
+		t.Fatalf("settings has %d keys, want 25: %v", len(settings), settings)
 	}
 	want := map[string]any{
 		"admin_mode": 0, "play_mode": "everyone", "cmd_delete": false,
 		"clean_mode": false, "clean_delay_min": 0, "thumbnails": true,
-		"autoplay": true, "autoplay_lang": "", "autoplay_mood": "",
+		"autoplay": true, "autoplay_lang": "", "autoplay_mood": "", "autoplay_source": "transport_only",
 		"silent_mode": false, "auto_delete": false, "auto_delete_min": 5,
 		"language": "en", "paginate_purge_old": true, "chat_music_download": true,
 		"transport": "parallel", "hourly_picks": true,

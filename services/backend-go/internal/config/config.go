@@ -726,8 +726,13 @@ func applyEnv(c *Config) {
 	// honoured when OWNER_ID is unset. A malformed value fails
 	// validation via the -1 sentinel, never a silent default.
 	for _, name := range []string{"OWNER_ID", "PARLAY_OWNER_ID"} {
-		if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) != "" {
-			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+		if v, ok := os.LookupEnv(name); ok {
+			v = strings.TrimSpace(v)
+			if v == "" {
+				c.Telegram.OwnerID = 0 // explicit blank means no owner
+				break
+			}
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				c.Telegram.OwnerID = n
 			} else {
 				c.Telegram.OwnerID = -1

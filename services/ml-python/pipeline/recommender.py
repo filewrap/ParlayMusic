@@ -344,7 +344,7 @@ class NeuroSyncPipeline:
         if max_bundle:
             for k, attr in (("als", "_als"), ("feature_mf", "_fmf"), ("retrievers", "_retrievers"),
                             ("sequence", "_sequence"), ("two_tower", "_two_tower"), ("blender", "_blender")):
-                if max_bundle.get(k) is not None:
+                if k in max_bundle:
                     setattr(self, attr, max_bundle[k])
 
     def fit_tfidf(self) -> None:
@@ -358,20 +358,10 @@ class NeuroSyncPipeline:
             logger.info(f"TF-IDF fitted on {len(songs)} catalog songs.")
 
     def _load_embeddings(self) -> None:
-        """Load SVD song embeddings from DB for MMR diversity."""
-        from core.database import DB_EMBEDDINGS, blob_to_ndarray
-        try:
-            with get_conn(DB_EMBEDDINGS) as conn:
-                rows = conn.execute(
-                    "SELECT song_id, vector, dim FROM song_embeddings"
-                ).fetchall()
-            self._song_embeddings = {
-                r["song_id"]: blob_to_ndarray(r["vector"], r["dim"])
-                for r in rows
-            }
-            logger.debug(f"Loaded {len(self._song_embeddings)} song embeddings.")
-        except Exception as e:
-            logger.warning(f"Could not load embeddings: {e}")
+        """Use the loaded checkpoint, never a rejected/staged training run."""
+        svd = self._svd
+        self._song_embeddings = ({sid: svd.Q[idx] for sid, idx in svd.song_idx.items()}
+                                 if svd is not None and getattr(svd, "Q", None) is not None else {})
 
     def _why_top10(
         self,
@@ -416,6 +406,7 @@ class NeuroSyncPipeline:
         exploration_slots: int | None = None,
         mood: str = "",
         use_precompute: bool = True,
+        *, evaluation=None,
     ) -> list[dict]:
         """MAX pipeline: 5+ retrievers → learned blender → MMR + hard rules.
 
@@ -437,13 +428,15 @@ class NeuroSyncPipeline:
         # 1. Candidate generation: retrievers → ~2000 pool, else legacy.
         candidates: list[dict] = []
         retr_ids: list[str] = []
-        if self._retrievers is not None:
+        if evaluation is not None:
+            candidates = evaluation["candidates"]
+        elif self._retrievers is not None:
             try:
                 retr_ids = self._retrievers.candidates_for(int(user_id), limit=REC_CANDIDATE_POOL)
             except Exception as e:
                 logger.warning("Retrievers failed, falling back: %s", e)
         # Hourly fast path: precomputed Top-200 + fresh feed rerank.
-        pre_ranked = load_precompute(int(user_id)) if (BLENDER_AVAILABLE and use_precompute) else None
+        pre_ranked = load_precompute(int(user_id)) if (evaluation is None and BLENDER_AVAILABLE and use_precompute) else None
         if retr_ids:
             ids_list = retr_ids
             if pre_ranked:
@@ -463,7 +456,7 @@ class NeuroSyncPipeline:
             except Exception as e:
                 logger.warning("Catalog fetch failed: %s", e)
                 candidates = []
-        if not candidates:
+        if not candidates and evaluation is None:
             candidates = _get_candidates(int(user_id), limit=REC_CANDIDATE_POOL)
         # Synthetic/owner seed rows are training taste only — never
         # recommended back, whatever path produced the candidate.
@@ -487,7 +480,7 @@ class NeuroSyncPipeline:
         # Fresh ears: inject recently-heard tracks so listening affects
         # behavior even before any collaborative signal exists.
         try:
-            _inject = _heard_candidates(int(user_id), {c["song_id"] for c in candidates})
+            _inject = [] if evaluation is not None else _heard_candidates(int(user_id), {c["song_id"] for c in candidates})
             candidates = candidates + _inject
         except Exception as e:
             logger.warning("Heard inject skipped: %s", e)
@@ -498,22 +491,29 @@ class NeuroSyncPipeline:
         # 2. Score with every available sub-model.
         svd_scores = self._svd.predict_batch(user_id, song_ids) if self._svd else {}
         ncf_scores = self._ncf.predict_batch(user_id, song_ids) if self._ncf else {}
-        content_scores = self._tfidf.score_candidates(user_id, song_ids) if self._tfidf_fitted else {}
-        bandit = ThompsonBandit(user_id)
-        bandit_scores = bandit.sample_batch(song_ids)
-        bandit_expected = bandit.expected_batch(song_ids)
-        # Repeat counts (7d) for the blender repeat_pen feature —
-        # same definition the trainer uses (ranker.blender.build_features).
-        repeat_counts: dict[str, int] = {}
-        try:
-            with get_conn(DB_HISTORY) as conn:
-                for r in conn.execute(
-                        "SELECT song_id, COUNT(*) c FROM listens "
-                        "WHERE user_id=? AND started_at>? GROUP BY song_id",
-                        (int(user_id), time.time() - 7 * 86400)).fetchall():
-                    repeat_counts[r["song_id"]] = int(r["c"])
-        except Exception:
-            pass
+        if evaluation is not None:
+            # Freeze online side channels before held-out feedback existed.
+            # The same values go to challenger and incumbent.
+            content_scores = evaluation["content"]
+            bandit_scores = bandit_expected = evaluation["bandit"]
+            repeat_counts = evaluation["repeats"]
+        else:
+            content_scores = self._tfidf.score_candidates(user_id, song_ids) if self._tfidf_fitted else {}
+            bandit = ThompsonBandit(user_id)
+            bandit_scores = bandit.sample_batch(song_ids)
+            bandit_expected = bandit.expected_batch(song_ids)
+            # Repeat counts (7d) for the blender repeat_pen feature —
+            # same definition the trainer uses (ranker.blender.build_features).
+            repeat_counts: dict[str, int] = {}
+            try:
+                with get_conn(DB_HISTORY) as conn:
+                    for r in conn.execute(
+                            "SELECT song_id, COUNT(*) c FROM listens "
+                            "WHERE user_id=? AND started_at>? GROUP BY song_id",
+                            (int(user_id), time.time() - 7 * 86400)).fetchall():
+                        repeat_counts[r["song_id"]] = int(r["c"])
+            except Exception:
+                pass
         als_scores = self._als.predict_batch(user_id, song_ids) if self._als else {}
         fmf_scores = self._fmf.predict_batch(user_id, song_ids) if self._fmf else {}
         tt_scores = self._two_tower.predict_batch(user_id, song_ids) if self._two_tower else {}
@@ -595,6 +595,8 @@ class NeuroSyncPipeline:
                 top_diverse = top_diverse[:top_k]
         else:
             top_diverse = top_diverse[:top_k]
+        if evaluation is not None:
+            return [{"song_id": sid} for sid, _, _ in top_diverse]
         # Nightly precompute refresh (Top-200 of full scored list).
         try:
             if BLENDER_AVAILABLE:
@@ -685,6 +687,7 @@ class NeuroSyncPipeline:
         song_id: str,
         signal: int,        # +1 or -1
         session_id: Optional[str] = None,
+        event_id: str = "", chat_id: int = 0,
     ) -> dict:
         """
         Process user feedback:
@@ -699,11 +702,14 @@ class NeuroSyncPipeline:
 
         from identity import canonical_id as _canon
         song_id = _canon(str(song_id))
+        from core.database import claim_event
         with get_conn(DB_FEEDBACK) as conn:
+            if not claim_event(conn, event_id):
+                return {"status": "duplicate", "signal": signal}
             conn.execute("""
-            INSERT INTO feedback (user_id, song_id, rec_session_id, signal, created_at, model_version)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """, (user_id, song_id, session_id, signal, now, self._model_version))
+            INSERT INTO feedback (user_id, song_id, rec_session_id, signal, created_at, model_version, event_id, chat_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (user_id, song_id, session_id, signal, now, self._model_version, event_id, chat_id))
 
             # Track dislike count
             if signal < 0:
@@ -718,15 +724,18 @@ class NeuroSyncPipeline:
             ).fetchone()
             dislike_count = row["count"] if row else 0
 
-        # Online model updates
-        if self._svd:
-            self._svd.online_update(user_id, song_id, reward)
-        if self._ncf:
-            self._ncf.online_update(user_id, song_id, reward)
-
-        # Bandit update
-        bandit = ThompsonBandit(user_id)
-        bandit.update(song_id, reward)
+        # Feedback is durable. An optional online learner must not turn a
+        # committed like into an error or apply it twice on a transport retry.
+        for name, model in (("SVD", self._svd), ("NCF", self._ncf)):
+            if model:
+                try:
+                    model.online_update(user_id, song_id, reward)
+                except Exception:
+                    logger.warning("%s online update deferred to retraining", name, exc_info=True)
+        try:
+            ThompsonBandit(user_id).update(song_id, reward)
+        except Exception:
+            logger.warning("bandit online update unavailable", exc_info=True)
 
         auto_disabled = dislike_count >= FEEDBACK_DISLIKE_THRESHOLD
 

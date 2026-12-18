@@ -813,7 +813,7 @@ func TestVCPlayFileVoiceState(t *testing.T) {
 	if vs["streaming"] != false {
 		t.Fatalf("voice_state streaming: %v, want false for a local file", vs)
 	}
-	if vs["detail"] != "local file — audio path lands with the DSP" {
+	if vs["detail"] != "No audio is playing" {
 		t.Fatalf("voice_state detail: %q", vs["detail"])
 	}
 }
@@ -956,33 +956,11 @@ func TestFeedEndErrorGoesIdle(t *testing.T) {
 
 // --- mix picker parsing -------------------------------------------------------
 
-func TestParseMixJSON(t *testing.T) {
-	body := `{"contents":{"twoColumnWatchNextResults":{"playlist":{"playlist":{"contents":[
-		{"playlistPanelVideoRenderer":{"videoId":"aaa111aaa11"}},
-		{"playlistPanelVideoRenderer":{"videoId":"bbb222bbb22"}},
-		{"otherRenderer":{"videoId":"ccc333ccc33"}},
-		{"playlistPanelVideoRenderer":{}},
-		{"playlistPanelVideoRenderer":{"videoId":"ddd444ddd44"}}
-	]}}}}}`
-	ids, err := parseMixJSON([]byte(body), "aaa111aaa11")
-	if err != nil {
-		t.Fatalf("parseMixJSON: %v", err)
-	}
-	want := []string{"aaa111aaa11", "bbb222bbb22", "ddd444ddd44"}
-	if len(ids) != len(want) {
-		t.Fatalf("parseMixJSON: %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Fatalf("parseMixJSON: %v, want %v", ids, want)
-		}
-	}
-	if _, err := parseMixJSON([]byte(`{"contents":{}}`), "x"); err == nil {
-		t.Fatalf("parseMixJSON missing playlist: want an error")
-	}
-	if _, err := parseMixJSON([]byte(`not json`), "x"); err == nil {
-		t.Fatalf("parseMixJSON bad JSON: want an error")
-	}
+// The discontinued RD mix parser is not a playback source. Selecting
+// YouTube must not consume search quota or try alternate transports.
+func TestYouTubeAutoplayNeedsOfficialPlayer(t *testing.T) {
+	got, err := fetchAutoplayCandidates(t.Context(), nil, room.PickRequest{}, 5, "youtube")
+	if !errors.Is(err, resolver.ErrYouTubePlayerOnly) || len(got) != 0 { t.Fatalf("got %v, %v",got,err) }
 }
 
 func TestMixVideoID(t *testing.T) {

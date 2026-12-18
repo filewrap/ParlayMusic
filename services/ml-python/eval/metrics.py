@@ -8,6 +8,8 @@ Promotion rule: deploy only if NDCG@10 beats prod + guardrails
 (coverage must not drop >5%).
 """
 
+import hashlib
+import json
 import logging
 import math
 from collections import Counter, defaultdict
@@ -59,7 +61,9 @@ def evaluate_ranker(predict_fn, valid_frame: list[dict], k: int = 10,
     if not by_user:
         return {"error": "no validation positives"}
 
-    all_valid_songs = list({d["song_id"] for d in valid_frame})
+    all_valid_songs = sorted(set(catalog_meta or {}) | {d["song_id"] for d in valid_frame})
+    design = hashlib.sha256()
+    meaningful = failures = 0
     rng = np.random.default_rng(7)
 
     rec_sum = ndcg_sum = hit_sum = 0.0
@@ -69,17 +73,23 @@ def evaluate_ranker(predict_fn, valid_frame: list[dict], k: int = 10,
     genre_hits: dict[int, list[float]] = defaultdict(list)
     catalog_meta = catalog_meta or {}
 
-    for uid, items in by_user.items():
+    for uid, items in sorted(by_user.items()):
         relevant = {d["song_id"] for d in items}
         # Candidate pool: relevant + random distractors.
-        cands = list(relevant)
+        cands = sorted(relevant)
         pool = [s for s in all_valid_songs if s not in relevant]
         if pool:
             extra = rng.choice(pool, size=min(100, len(pool)), replace=False).tolist()
             cands += extra
+        rng.shuffle(cands)  # no positive-first tie break
+        design.update((json.dumps([uid, sorted(relevant), cands]) + "\n").encode())
+        meaningful += int(len(cands) > len(relevant))
         try:
             ranked = list(predict_fn(uid, cands))[:k]
+            if not ranked or len(set(ranked)) != len(ranked) or not set(ranked) <= set(cands):
+                raise ValueError("invalid ranked candidate list")
         except Exception as e:
+            failures += 1
             logger.warning("predict_fn failed for user %s: %s", uid, e)
             continue
         rec_sum += recall_at_k(ranked, relevant, k)
@@ -113,6 +123,8 @@ def evaluate_ranker(predict_fn, valid_frame: list[dict], k: int = 10,
         "novelty": round(novelty, 4),
         "diversity": round(diversity, 4),
         "n_users_eval": n_users,
+        "n_judged": len(by_user), "users_with_distractors": meaningful,
+        "errors": failures, "candidate_fingerprint": design.hexdigest(),
         "per_genre_hitrate": per_genre,
     }
 
@@ -120,10 +132,24 @@ def evaluate_ranker(predict_fn, valid_frame: list[dict], k: int = 10,
 def should_promote(new_metrics: dict, prod_metrics: dict | None,
                    coverage_drop_tol: float = 0.05) -> tuple[bool, str]:
     """Promotion rule: NDCG@10 must beat prod + coverage must not drop >5%."""
+    def valid(m):
+        if not m or m.get("error") or m.get("errors", 0):
+            return False
+        try:
+            n = int(m["n_users_eval"])
+            return (n >= 2 and n == m["n_judged"] == m["users_with_distractors"]
+                    and bool(m["candidate_fingerprint"])
+                    and all(math.isfinite(float(m[k])) and 0 <= float(m[k]) <= 1
+                            for k in ("ndcg@10", "coverage", "recall@10")))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
+    if not valid(new_metrics) or not valid(prod_metrics):
+        return False, "insufficient or invalid paired evaluation"
+    if new_metrics["candidate_fingerprint"] != prod_metrics["candidate_fingerprint"]:
+        return False, "candidate sets differ"
     new_ndcg = float(new_metrics.get("ndcg@10", 0.0))
     new_cov = float(new_metrics.get("coverage", 0.0))
-    if not prod_metrics:
-        return True, "no prod baseline — promoting staging"
     prod_ndcg = float(prod_metrics.get("ndcg@10", 0.0))
     prod_cov = float(prod_metrics.get("coverage", 0.0))
     if new_ndcg <= prod_ndcg:

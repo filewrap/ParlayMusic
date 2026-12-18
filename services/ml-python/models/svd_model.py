@@ -153,7 +153,6 @@ class FunkSVD:
         self.train_rmse = rmse
         self.trained_at = time.time()
         logger.info(f"✅  SVD training done. Final RMSE: {rmse:.4f}")
-        self._save_embeddings()
         return rmse
 
     def predict(self, user_id: int, song_id: str) -> float:

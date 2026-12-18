@@ -190,15 +190,15 @@ func TestRegistryResolveUsesCache(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)}
 	r := NewRegistry()
 	r.SetCache(NewCacheWithClock(st, 120*time.Second, clock.Now))
-	stub := &stubResolver{src: SourceYouTube, track: model.Track{
-		ID: "dQw4w9WgXcQ", Title: "Song", Source: "youtube",
+	stub := &stubResolver{src: SourceJioSaavn, track: model.Track{
+		ID: "jsvn:abc123", Title: "Song", Source: "jiosaavn",
 		StreamURL: "https://cdn.example.com/a.mp3?expire=" + strconv.FormatInt(clock.now.Add(time.Hour).Unix(), 10),
 	}}
-	r.resolvers[SourceYouTube] = stub
+	r.resolvers[SourceJioSaavn] = stub
 
 	ctx := context.Background()
 	firstStart := time.Now()
-	if _, err := r.Resolve(ctx, "dQw4w9WgXcQ"); err != nil {
+	if _, err := r.Resolve(ctx, "jsvn:abc123"); err != nil {
 		t.Fatalf("first Resolve: %v", err)
 	}
 	firstDur := time.Since(firstStart)
@@ -211,7 +211,7 @@ func TestRegistryResolveUsesCache(t *testing.T) {
 	const n = 100
 	cachedStart := time.Now()
 	for i := 0; i < n; i++ {
-		track, err := r.Resolve(ctx, "dQw4w9WgXcQ")
+		track, err := r.Resolve(ctx, "jsvn:abc123")
 		if err != nil {
 			t.Fatalf("cached Resolve %d: %v", i, err)
 		}
@@ -236,27 +236,27 @@ func TestRegistryResolveReResolvesAfterExpiry(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)}
 	r := NewRegistry()
 	r.SetCache(NewCacheWithClock(st, 120*time.Second, clock.Now))
-	v1 := model.Track{ID: "dQw4w9WgXcQ", Title: "Song", Source: "youtube",
+	v1 := model.Track{ID: "jsvn:abc123", Title: "Song", Source: "jiosaavn",
 		StreamURL: "https://cdn.example.com/a.mp3?expire=" + strconv.FormatInt(clock.now.Add(60*time.Second).Unix(), 10)} // now+60s
-	v2 := model.Track{ID: "dQw4w9WgXcQ", Title: "Song", Source: "youtube",
+	v2 := model.Track{ID: "jsvn:abc123", Title: "Song", Source: "jiosaavn",
 		StreamURL: "https://cdn.example.com/b.mp3?expire=" + strconv.FormatInt(clock.now.Add(2*time.Hour).Unix(), 10)}
-	stub := &stubResolver{src: SourceYouTube, track: v1}
-	r.resolvers[SourceYouTube] = stub
+	stub := &stubResolver{src: SourceJioSaavn, track: v1}
+	r.resolvers[SourceJioSaavn] = stub
 
 	ctx := context.Background()
-	got, err := r.Resolve(ctx, "dQw4w9WgXcQ")
+	got, err := r.Resolve(ctx, "jsvn:abc123")
 	if err != nil || got.StreamURL != v1.StreamURL {
 		t.Fatalf("first Resolve: got %+v err %v", got, err)
 	}
 	// Inside the TTL the cached v1 is served, never re-resolved.
-	if got, err := r.Resolve(ctx, "dQw4w9WgXcQ"); err != nil || got.StreamURL != v1.StreamURL || stub.calls != 1 {
+	if got, err := r.Resolve(ctx, "jsvn:abc123"); err != nil || got.StreamURL != v1.StreamURL || stub.calls != 1 {
 		t.Fatalf("cached Resolve: got %+v calls=%d err %v", got, stub.calls, err)
 	}
 	// Past the CDN expiry the entry is re-resolved: the stale v1
 	// URL is never served again.
 	clock.Advance(61 * time.Second)
 	stub.track = v2
-	got, err = r.Resolve(ctx, "dQw4w9WgXcQ")
+	got, err = r.Resolve(ctx, "jsvn:abc123")
 	if err != nil {
 		t.Fatalf("post-expiry Resolve: %v", err)
 	}

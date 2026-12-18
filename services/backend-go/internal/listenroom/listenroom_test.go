@@ -174,13 +174,15 @@ func TestPasswordKickReentry(t *testing.T) {
 
 func TestGroupRoomMembershipCacheAndPlayback(t *testing.T) {
 	var played []string
+	searches := 0
 	s := testService(t, Hooks{
+		Search: func(context.Context, string) ([]Track, error) { searches++; return nil, nil },
 		Playback: func(ctx context.Context, chatID int64, action string, track *Track, userID int64) (*Playback, error) {
 			played = append(played, action)
 			d := 100.0
-			return &Playback{Track: &Track{ID: "youtube:dQw4w9WgXcQ", Title: "T",
-				SourceURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", Duration: &d},
-				Status: "playing", Queue: []Track{}}, nil
+			return &Playback{Track: &Track{ID: "file:fixture", Title: "T",
+				SourceURL: "/dummy/source", Thumbnail: "https://example.invalid/thumbnail", Duration: &d},
+				Status: "paused", Queue: []Track{{ID: "file:queued", Title: "Q", SourceURL: "/dummy/queue"}}}, nil
 		},
 	})
 	ctx := context.Background()
@@ -210,10 +212,23 @@ func TestGroupRoomMembershipCacheAndPlayback(t *testing.T) {
 	if re := actErr(t, s, snap.ID, 2, joined.Revision, "g1", "settings", `{"capacity":10}`); re.Code != "owner_lock" {
 		t.Fatalf("want owner_lock, got %s", re.Code)
 	}
-	// Authority queues -> VC playback bridge confirms.
-	res := act(t, s, snap.ID, 1, joined.Revision, "g2", "queue_add", `{"query":"x"}`)
-	if len(played) != 1 || played[0] != "queue_add" || res.Snapshot.Playback.Status != "playing" {
-		t.Fatalf("group playback bridge failed played=%v snap=%+v", played, res.Snapshot.Playback)
+	// Browser search cannot enqueue or force-play into Telegram VC.
+	for _, action := range []string{"queue_add", "force_play"} {
+		if re := actErr(t, s, snap.ID, 1, joined.Revision, "g-rejected-"+action, action, `{"query":"x"}`); re.Code != "unsupported_source" || re.Status != 422 {
+			t.Fatalf("expected unsupported source from %s, got %s", action, re.Code)
+		}
+	}
+	if searches != 0 || len(played) != 0 || joined.Permissions.Queue {
+		t.Fatal("group room advertised or invoked browser search/queue")
+	}
+	// Authority can still control authorized audio in the Telegram call.
+	res := act(t, s, snap.ID, 1, joined.Revision, "g2", "pause", `{}`)
+	pb := res.Snapshot.Playback
+	if len(played) != 1 || played[0] != "pause" || pb.Status != "paused" || pb.Track == nil || pb.Track.Title != "T" || len(pb.Queue) != 1 || pb.Queue[0].Title != "Q" {
+		t.Fatalf("group playback bridge failed played=%v snap=%+v", played, pb)
+	}
+	if pb.Track.SourceURL != "" || pb.Track.Thumbnail != "" || pb.Queue[0].SourceURL != "" {
+		t.Fatal("group playback response must contain metadata only")
 	}
 	// Recovering blocks actions with 409.
 	if err := s.SetRecovering(ctx, -100, "transport lost"); err != nil {

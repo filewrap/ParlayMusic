@@ -8,13 +8,12 @@ proven live is stated as such.
 
 | Piece | What it does |
 |---|---|
-| `services/core-cpp` (C++20) | Dual TDLib 1.8.69 sessions (bot + assistant), command dispatcher, permissions, rich-message (tabak) engine. Only process that talks to Telegram. Legacy HTTP on `127.0.0.1:8080` (loopback bind; health checks are its only live consumer). |
+| `services/core-cpp` (C++20) | Dual TDLib 1.8.72 sessions (bot + assistant), command dispatcher, permissions, rich-message (tabak) engine. Only process that talks to Telegram. Private HTTP bridge on `127.0.0.1:8080` (loopback bind; requests other than health need the service token). |
 | `services/backend-go` (Go) | Playback/queue/rooms, resolvers, downloads, Spotify, radio, share, voting, FX/DSP control, listen rooms + Mini App gateway, Gemini Live voice, Compass/ML broker. Answers all **117 IPC actions** (`contracts/ipc.json` v0.4.0) over UDS `data/parlay-backend.sock`. bbolt store `data/parlay.db`. HTTP gateway default `127.0.0.1:8081`. |
 | `services/ml-python` (Python) | NeuroSync recommender + Gate + Compass in one process, UDS `data/parlay-ml.sock`, backend-go is its only client. Never receives `BOT_TOKEN`/`API_HASH`. Down = `ml.*`/`compass.*` answer `engine_unavailable`, playback unaffected. |
 | `services/miniapp` (React/Vite) | Mini App: 2D liquid-glass player primary, 3D room scene click-to-view. Served by backend-go; `/api/*` requires Telegram `initData` auth. |
 | `services/parlay-dsp` (Rust) | In-process DSP linked into backend-go (`-tags parlaydsp`). |
-| bgutil sidecar | PO-token provider on `127.0.0.1:4416` (bare metal) / compose-internal only. Down = tokenless YouTube resolves. See `docs/PO-TOKEN.md`. |
-| yt-dlp daemon | Persistent `scripts/yt_dlp_worker.py` spawned by backend-go at boot (pinned yt-dlp in `scripts/yt-dlp-venv`). |
+| yt-dlp daemon | Persistent worker for supported non-YouTube sources, spawned by backend-go at boot (pinned yt-dlp in `scripts/yt-dlp-venv`). |
 | slskd (opt-in) | Soulseek daemon, only with `--profile full` (compose) or `SLSKD_ENABLED=1` (bare metal). |
 
 `services/audio-fx-rust` is dead code kept as the DSP port source
@@ -44,20 +43,21 @@ Bare metal:
 cp .env.example .env   # fill as above
 cp parlay.toml.example parlay.toml   # optional; defaults apply without it
 ./scripts/fetch-deps.sh   # pinned TDLib + ntgcalls; checks all apt prereqs up front
-./install.sh              # venvs (yt-dlp + ml-python), slskd fetch, .env checks
-./build.sh                # dsp, backend, core, bgutil sidecar, Mini App (Node >= 22)
-./start.sh                # pot + ml + backend + core (+ slskd if enabled)
+./install.sh              # venvs (yt-dlp + ml-python), optional slskd, .env checks
+./build.sh                # dsp, backend, core, Mini App (Node >= 22)
+./start.sh                # ml + backend + core (+ slskd if enabled)
 ./status.sh ; ./stop.sh
 ```
 
-Full guide: `INSTALL.md`.
+Full guide: `INSTALL.md`. [YouTube playback, metadata search and 403s](docs/YOUTUBE.md).
 
 ## Limits, stated plainly
 
 - End-to-end live proof (real VC audio, rooms on phones, Gemini
   Live, ML push) is step 9 and has not happened on this branch yet.
-- Legacy `/api/v1` (backend) is unauthenticated but loopback-peer
-  only; a public Mini App reverse proxy must explicitly block it.
+- The legacy local operator API is disabled unless configured with a
+  separate `PARLAY_LEGACY_API_TOKEN`. A public Mini App reverse proxy
+  must still block `/api/v1`. See [operator API](docs/LEGACY-OPERATOR-API.md).
 - Spotify OAuth callback is manual: nothing listens on
   `http://127.0.0.1:8080/callback`; the code is pasted back.
 - Key-gated paths (Deezer ARL, NetEase `MUSIC_U`, AudD, Lemonic,

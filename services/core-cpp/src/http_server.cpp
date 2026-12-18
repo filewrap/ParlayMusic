@@ -3,7 +3,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -20,11 +20,14 @@ namespace {
 // and its one POST body is small; anything bigger is a 400, not a buffer.
 constexpr size_t kMaxHeadBytes = 64 * 1024;
 constexpr int kReadTimeoutSec = 5;
+constexpr size_t kMaxClients = 16;
 
 const char* reasonPhrase(int status) {
     switch (status) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 502: return "Bad Gateway";
@@ -106,6 +109,7 @@ bool HttpServer::start() {
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0)
         port_.store(ntohs(bound.sin_port));
     listen_fd_.store(fd);
+    workers_.reopen();
     running_.store(true);
     accept_thread_ = std::thread([this] { acceptLoop(); });
     return true;
@@ -113,38 +117,30 @@ bool HttpServer::start() {
 
 void HttpServer::stop() {
     if (!running_.exchange(false)) return;
-    // Snapshot first: the accept thread may be between select() and
-    // FD_ISSET() (see acceptLoop); closing here must not change the
-    // fd it is about to use — it uses its own snapshot.
-    int fd = listen_fd_.exchange(-1);
-    if (fd >= 0) {
-        // Shutdown unblocks the select() in the accept loop promptly.
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
-    }
+    int fd = listen_fd_.load();
+    if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (fd >= 0) ::close(fd);
+    listen_fd_.store(-1);
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (int client : clients_) ::shutdown(client, SHUT_RDWR);
+    }
+    workers_.stop();
 }
 
 void HttpServer::acceptLoop() {
+    const int fd = listen_fd_.load();
     while (running_.load()) {
-        // Snapshot the listen fd once per iteration and use only this
-        // local below: stop() closes the socket and stores -1
-        // concurrently, and FD_SET/FD_ISSET on -1 aborts the process
-        // (glibc FD_SETSIZE fortify check). A closed fd surfaces as
-        // select()/accept() EBADF instead, which breaks the loop.
-        int fd = listen_fd_.load();
-        if (fd < 0) break;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(fd, &rfds);
-        timeval tv{0, 100000};  // 100 ms: stop() stays responsive.
-        int ready = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
+        pollfd listener{fd, POLLIN, 0};
+        int ready = ::poll(&listener, 1, 100);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (ready == 0) continue;  // timeout: re-check running_
-        if (!FD_ISSET(fd, &rfds)) continue;
+        if (!running_.load()) break;
+        if (ready == 0) continue;
+        if (!(listener.revents & POLLIN)) break;
         int conn = ::accept(fd, nullptr, nullptr);
         if (conn < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
@@ -154,7 +150,30 @@ void HttpServer::acceptLoop() {
         timeval timeout{kReadTimeoutSec, 0};
         ::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                      sizeof(timeout));
-        std::thread([this, conn] { handleConnection(conn); }).detach();
+        ::setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                     sizeof(timeout));
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        if (clients_.size() >= kMaxClients) {
+            ::close(conn);
+            continue;
+        }
+        clients_.insert(conn);
+        try {
+            if (workers_.launch([this, conn] {
+                try {
+                    handleConnection(conn);
+                } catch (...) {
+                    std::cerr << "[core] HTTP request handling failed\n";
+                }
+                std::lock_guard<std::mutex> client_lock(clients_mu_);
+                clients_.erase(conn);
+                ::close(conn);
+            })) continue;
+        } catch (...) {
+            std::cerr << "[core] could not start HTTP worker\n";
+        }
+        clients_.erase(conn);
+        ::close(conn);
     }
 }
 
@@ -176,7 +195,6 @@ void HttpServer::handleConnection(int fd) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            ::close(fd);
             return;
         }
         if (n == 0) break;  // client closed before sending a full head
@@ -188,7 +206,6 @@ void HttpServer::handleConnection(int fd) {
     }
     if (!got_head) {
         respond(HttpResponse{400, R"({"ok":false,"error":"bad request"})"});
-        ::close(fd);
         return;
     }
 
@@ -225,7 +242,6 @@ void HttpServer::handleConnection(int fd) {
     }
     if (content_length > 1024 * 1024) {
         respond(HttpResponse{400, R"({"ok":false,"error":"bad request"})"});
-        ::close(fd);
         return;
     }
     size_t already = head.size() > head_end ? head.size() - head_end : 0;
@@ -233,19 +249,21 @@ void HttpServer::handleConnection(int fd) {
     std::string body;
     if (content_length > 0) {
         body.reserve(std::min(content_length, size_t(1024 * 1024)));
-        if (already > 0) body.append(head.substr(head_end, already));
+        if (already > 0)
+            body.append(head.substr(head_end, std::min(already, content_length)));
     }
     while (remaining > 0) {
         ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), remaining), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            ::close(fd);
             return;
         }
         if (n == 0) break;  // client went away mid-body
         body.append(buf, static_cast<size_t>(n));
         remaining -= static_cast<size_t>(n);
     }
+
+    if (remaining != 0) return;
 
     // Request line: METHOD SP TARGET SP HTTP/x.y
     size_t line_end = head.find("\r\n");
@@ -256,7 +274,6 @@ void HttpServer::handleConnection(int fd) {
                      : line.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) {
         respond(HttpResponse{400, R"({"ok":false,"error":"bad request"})"});
-        ::close(fd);
         return;
     }
     HttpRequest req;
@@ -319,7 +336,6 @@ void HttpServer::handleConnection(int fd) {
 
     HttpResponse r = handler_(req);
     respond(r);
-    ::close(fd);
 }
 
 }  // namespace parlay

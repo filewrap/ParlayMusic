@@ -117,6 +117,40 @@ func (s *Store) MlOutboxDepth() int {
 	return n
 }
 
+var mlRejectedBucket = []byte("ml_outbox_rejected")
+
+// MlRejectedDepth reports records awaiting local inspection without disclosing payloads.
+func (s *Store) MlRejectedDepth() int {
+	n := 0
+	_ = s.db.View(func(tx *bbolt.Tx) error {
+		if b := tx.Bucket(mlRejectedBucket); b != nil {
+			n = b.Stats().KeyN
+		}
+		return nil
+	})
+	return n
+}
+
+// QuarantineMl moves a permanently rejected envelope out of the FIFO in the
+// same transaction; admins can inspect it without blocking good later events.
+func (s *Store) QuarantineMl(id string) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		src := tx.Bucket(bucketMlOutbox)
+		v := src.Get([]byte(id))
+		if v == nil {
+			return nil
+		}
+		dst, err := tx.CreateBucketIfNotExists(mlRejectedBucket)
+		if err != nil {
+			return err
+		}
+		if err = dst.Put([]byte(id), v); err != nil {
+			return err
+		}
+		return src.Delete([]byte(id))
+	})
+}
+
 // PutMlRec stores a rec-token mapping (JSON value, broker-owned).
 func (s *Store) PutMlRec(token string, raw json.RawMessage) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {

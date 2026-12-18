@@ -18,6 +18,7 @@ import (
 // want (including zero) means the tiers ran and the filters
 // left that many; a non-nil error means every tier fetch failed.
 func fetchAutoplayCandidates(ctx context.Context, reg *resolver.Registry, req room.PickRequest, want int, source string) ([]model.Track, error) {
+	if source == "youtube" { return nil, resolver.YouTubePlaybackError(req.Last.URL) }
 	ctx, cancel := context.WithTimeout(ctx, autoplayFillTTL)
 	defer cancel()
 	if want <= 0 {
@@ -43,14 +44,7 @@ func fetchAutoplayCandidates(ctx context.Context, reg *resolver.Registry, req ro
 	// resolveAdd resolves one candidate to a playable track and
 	// adds it when it passes the filters with real metadata.
 	resolveAdd := func(track model.Track) bool {
-		if source == "youtube" {
-			q := track.URL
-			if q == "" { q = track.Artist + " " + track.Title }
-			yt, err := reg.ResolveYouTubeYuki(ctx, q)
-			if err != nil { return false }
-			if yt.Title == q || yt.Artist == "" { yt.Title, yt.Artist, yt.DurationSec, yt.DurationStr, yt.Thumbnail = track.Title, track.Artist, track.DurationSec, track.DurationStr, track.Thumbnail }
-			return add(yt)
-		}
+		if resolver.IsYouTubeMedia(track) { return false }
 		if track.StreamURL != "" && !resolver.IsPreviewURL(track.StreamURL) {
 			return add(track)
 		}
@@ -67,9 +61,7 @@ func fetchAutoplayCandidates(ctx context.Context, reg *resolver.Registry, req ro
 			return
 		}
 		var results []model.Track; var err error
-		if source == "youtube" {
-			results, err = reg.Search(ctx, resolver.SourceYouTube, query, 8)
-		} else if source == "jiosaavn" {
+		if source == "jiosaavn" {
 			results, err = reg.Search(ctx, resolver.SourceJioSaavn, query, 8)
 		} else {
 			results, err = searchLadder(ctx, reg, query, 8)

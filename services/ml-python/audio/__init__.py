@@ -1,7 +1,7 @@
 """audio package — let the machine listen.
 
 Native pipeline, no librosa/Essentia (both too heavy for the 8GB box):
-ffmpeg + yt-dlp subprocesses for capture, numpy-only DSP for hearing,
+Authorized local PCM waveform inputs, numpy-only DSP for hearing,
 SQLite for memory. Fetches 90s clips, hears ~24 numbers, deletes audio.
 
     fetch.py    capture a 90s clip → mono 16kHz wav (temp file)

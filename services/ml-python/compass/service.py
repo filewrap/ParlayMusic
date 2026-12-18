@@ -263,12 +263,8 @@ class CompassService:
     async def _scheduler(self) -> None:
         while not self._stopping.is_set():
             slot = datetime.now(UTC).strftime("%Y-%m-%dT%H")
-            if await asyncio.to_thread(self.store.claim_job, "discovery", slot):
-                try:
-                    for item in await self.collector.collect(100):
-                        await asyncio.to_thread(self.store.ingest_track, **item)
-                except Exception:
-                    pass
+            # Official video metadata is for display, not a source of chart
+            # features for model training. Train on authorized catalog intake.
             if await asyncio.to_thread(self.store.claim_job, "training", slot):
                 try:
                     await asyncio.to_thread(self.train)

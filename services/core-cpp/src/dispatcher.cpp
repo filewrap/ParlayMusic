@@ -857,7 +857,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 replyKb(ctx, ui_texts::kBotAdded,
                         ui_texts::startGroupKeyboard(cfg_.updates_url,
                                                      cfg_.support_url));
-            } else if (u.id == cfg_.owner_id) {
+            } else if (isOwner(u.id)) {
                 CommandContext ctx;
                 ctx.message = msg;
                 ctx.message.message_id = 0;
@@ -3042,23 +3042,32 @@ std::string Dispatcher::fmtSeconds(int64_t sec) {
 // core-follow pass are DELETED (Phase 2): track transitions are
 // backend-driven events (onBackendEvent), and autoplay is the
 // backend's job — the core no longer polls engine state on a timer.
+Dispatcher::~Dispatcher() { stopBackground(); }
+
 void Dispatcher::startBackground() {
+    if (bg_thread_.joinable()) return;
     bg_stop_ = false;
+    workers_.reopen();
     bg_thread_ = std::thread([this] { backgroundLoop(); });
 }
 
 void Dispatcher::stopBackground() {
-    bg_stop_ = true;
+    {
+        std::lock_guard<std::mutex> lock(worker_wait_mu_);
+        bg_stop_ = true;
+    }
+    worker_wait_cv_.notify_all();
     if (bg_thread_.joinable()) bg_thread_.join();
+    workers_.stop();
+}
+
+bool Dispatcher::waitForShutdown(std::chrono::seconds duration) {
+    std::unique_lock<std::mutex> lock(worker_wait_mu_);
+    return worker_wait_cv_.wait_for(lock, duration, [this] { return bg_stop_.load(); });
 }
 
 void Dispatcher::backgroundLoop() {
-    while (!bg_stop_) {
-        for (int i = 0; i < 5 && !bg_stop_; ++i)
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (bg_stop_) break;
-        sweepClean();
-    }
+    while (!waitForShutdown(std::chrono::seconds(5))) sweepClean();
 }
 
 void Dispatcher::sweepClean() {
@@ -4379,7 +4388,7 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                                  std::string query, bool was_active,
                                  std::string old_id) {
     int64_t receipt = receiptUs(ctx);
-    std::thread([this, ctx, body, chat, status_id, query, was_active,
+    workers_.launch([this, ctx, body, chat, status_id, query, was_active,
                  old_id, receipt] {
         const int64_t t_post = telemetry::nowUs();
         IpcResult r = vcCall(ctx, "play", body);
@@ -4409,7 +4418,7 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                 finishPlay(ctx, chat, r, query, was_active, old_id,
                            status_id);
             });
-    }).detach();
+    });
 }
 
 // --- shared vc.play / vc.play_file rendering -------------------------------
@@ -6526,7 +6535,7 @@ void Dispatcher::startDownloadWorker(CommandContext ctx,
                                      std::string action, Json body,
                                      std::string query, std::string run_id,
                                      int64_t progress_msg) {
-    std::thread([this, ctx, action, body, query, run_id, progress_msg] {
+    workers_.launch([this, ctx, action, body, query, run_id, progress_msg] {
         IpcResult r = ipc_.post(action, body, 120);
         // Final IPC-4 snapshot for the album checklist + lossy
         // prompt: the server run id rides in the POST response.
@@ -6556,7 +6565,7 @@ void Dispatcher::startDownloadWorker(CommandContext ctx,
                 finishDownload(ctx, action, query, run_id, progress_msg,
                                r, snap, have_snap);
             });
-    }).detach();
+    });
 }
 
 void Dispatcher::finishDownload(const CommandContext& ctx,
@@ -6926,7 +6935,7 @@ void Dispatcher::handleChosenInlineResult(
     int64_t fallback_dur = track.find("duration_sec")
                                ? track.find("duration_sec")->asInt()
                                : 0;
-    std::thread([this, action, body, inline_id, fallback_title,
+    workers_.launch([this, action, body, inline_id, fallback_title,
                  fallback_artist, fallback_dur] {
         IpcResult r = ipc_.post(action, body, 180);
         std::lock_guard<std::mutex> lk(work_mu_);
@@ -6972,7 +6981,7 @@ void Dispatcher::handleChosenInlineResult(
                                  "failed: "
                               << err << "\n";
             });
-    }).detach();
+    });
 }
 
 // Deliver one Spotify playlist/album pick (cbDl zip / 1by1, §8).
@@ -9207,15 +9216,15 @@ void Dispatcher::onStreamStats(const CommandContext& ctx) {
     int64_t id = replyKb(ctx, render(), kb);
     if (id <= 0) return;
     int64_t msg_chat = ctx.message.chat.id;
-    std::thread([this, render, kb, msg_chat, id]() {
+    workers_.launch([this, render, kb, msg_chat, id]() {
         for (int i=0;i<20;i++) {
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            if (waitForShutdown(std::chrono::seconds(3))) return;
             { std::lock_guard<std::mutex> lk(stats_mu_);
               if (stats_cancelled_.erase(id)) return; }
             std::string err;
             if (!tg_.editMessageText(msg_chat, id, render(), kb, &err)) break;
         }
-    }).detach();
+    });
 }
 void Dispatcher::onStats(const CommandContext& ctx) {
     int64_t up = static_cast<int64_t>(
@@ -10020,6 +10029,7 @@ void Dispatcher::cbMl(const TgCallbackQuery& cq,
         IpcResult r = vcCall(ctx, "ml.why",
                              Json::objectOf({
                                  {"user_id", Json(cq.from.id)},
+                                 {"chat_id", Json(cq.chat_id)},
                                  {"token", Json(token)},
                              }));
         if (!r.ok) {
@@ -10037,6 +10047,8 @@ void Dispatcher::cbMl(const TgCallbackQuery& cq,
         IpcResult resolved = vcCall(ctx, "ml.resolve",
                                     Json::objectOf({
                                         {"token", Json(token)},
+                                        {"user_id", Json(cq.from.id)},
+                                        {"chat_id", Json(cq.chat_id)},
                                     }));
         if (!resolved.ok) {
             answerCb(cq, "This pick expired — run /mood again.", true);
@@ -10574,7 +10586,8 @@ void Dispatcher::onCompassDelivery(const Json& data) {
     if (!ok) {
         std::cerr << "[compass] DM delivery to " << user_id
                   << " failed: " << err << "\n";
-        int64_t group = chat_id < 0 ? chat_id : inlineChatId(user_id);
+        // Never tag the recipient in an inferred or unrelated group.
+        int64_t group = chat_id;
         if (group < 0) {
             std::string tag =
                 "<a href=\"tg://user?id=" + std::to_string(user_id) +
@@ -10814,8 +10827,8 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
             int64_t pos = np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
             if (dur > pos) wait_sec = std::min<int64_t>(120, dur - pos);
         }
-        std::thread([this, chat_id, now, wait_sec]() {
-            std::this_thread::sleep_for(std::chrono::seconds(wait_sec));
+        workers_.launch([this, chat_id, now, wait_sec]() {
+            if (waitForShutdown(std::chrono::seconds(wait_sec))) return;
             {
                 std::lock_guard<std::mutex> lk(vc_empty_mu_);
                 auto it = vc_empty_since_.find(chat_id);
@@ -10831,7 +10844,7 @@ void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
             setCallActive(chat_id, false);
             int64_t cid = 0; bool ph = false;
             if (cardInfo(chat_id, cid, ph)) tg_.deleteMessage(chat_id, cid);
-        }).detach();
+        });
     }
 }
 
@@ -13674,7 +13687,7 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
                 tg_.editMessageText(chat_id, cq.message_id,
                                     ui_texts::kDlFetching,
                                     InlineKeyboard{}, &err);
-            std::thread([this, query, chat_id, requester,
+            workers_.launch([this, query, chat_id, requester,
                          msg_id = cq.message_id] {
                 Json body = Json::objectOf({
                     {"query", Json(query)},
@@ -13718,7 +13731,7 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
                     }
                     edit(ui_texts::kDlSuccess);
                 });
-            }).detach();
+            });
             return;
         }
         // Accept the lossy fallback: deliver the stored file as-is.
@@ -15563,7 +15576,7 @@ void Dispatcher::onNelogin(const CommandContext& ctx) {
     session->message_id = msg;
     nelogin_ = session;
     // Poll worker: IPC only; caption edits enqueue to main.
-    std::thread([this, session, expires] {
+    workers_.launch([this, session, expires] {
         auto edit = [this, session](const std::string& text, bool done) {
             std::lock_guard<std::mutex> lk(work_mu_);
             pending_work_.push_back([this, session, text, done] {
@@ -15576,8 +15589,7 @@ void Dispatcher::onNelogin(const CommandContext& ctx) {
         };
         int errors = 0;
         for (int64_t waited = 0; waited < expires + 10; waited++) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            if (session->cancel.load()) return;
+            if (waitForShutdown(std::chrono::seconds(1)) || session->cancel.load()) return;
             IpcResult pr = ipc_.post(
                 "netease.login.poll",
                 Json::objectOf({{"unikey", Json(session->unikey)}}), 15);
@@ -15619,7 +15631,7 @@ void Dispatcher::onNelogin(const CommandContext& ctx) {
             }
         }
         edit("<b>QR code expired.</b>\nRun /nelogin again.", true);
-    }).detach();
+    });
 }
 
 void Dispatcher::cbNelogin(const TgCallbackQuery& cq,
@@ -17647,10 +17659,16 @@ bool Dispatcher::apiChat(const std::string& op, const Json& args,
     };
     int64_t chat = getI("chat_id");
     int64_t user = getI("user_id");
+    auto denied = [&] {
+        error = "chat access denied";
+        return false;
+    };
+    if (user <= 0 || isBlUser(user)) return denied();
     if (op == "dm") {
+        if (!isOwner(user)) return denied();
         int64_t to = getI("to_user_id");
         std::string text = getS("text");
-        if (to == 0 || text.empty()) { error = "to_user_id and text required"; return false; }
+        if (to <= 0 || text.empty()) { error = "to_user_id and text required"; return false; }
         std::string err;
         int64_t id = tg_.sendMessageHtml(to, ui_texts::htmlEscape(text),
                                          InlineKeyboard{}, 0, &err);
@@ -17658,7 +17676,11 @@ bool Dispatcher::apiChat(const std::string& op, const Json& args,
         out = Json::objectOf({{"message_id", Json(id)}});
         return true;
     }
-    if (chat == 0) { error = "chat_id required"; return false; }
+    if (chat == 0 || !chatAllowed(chat) || isBlChat(chat)) return denied();
+    const auto access = chat > 0
+        ? MiniAppChatAccess{chat == user, false, chat == user, false, false}
+        : tg_.miniAppAccess(chat, user, op == "send");
+    if (!access.allows(op)) return denied();
     if (op == "history") {
         int limit = static_cast<int>(getI("limit"));
         if (limit <= 0 || limit > 100) limit = 50;
@@ -17699,16 +17721,15 @@ bool Dispatcher::apiChat(const std::string& op, const Json& args,
         return true;
     }
     if (op == "read") {
-        tg_.viewMessages(chat, {getI("message_id")});
+        const auto id = getI("message_id");
+        if (id <= 0 || !tg_.viewMessages(chat, {id})) {
+            error = "unable to mark message as read";
+            return false;
+        }
         out = Json::objectOf({{"read", Json(true)}});
         return true;
     }
     if (op == "ban" || op == "unban") {
-        // Admin actions need the MiniApp user to be a chat admin.
-        if (user == 0 || (!isSudo(user) && !isChatAdmin(chat, user))) {
-            error = "chat admin required";
-            return false;
-        }
         std::string err;
         if (!tg_.setMemberStatus(chat, getI("target_user_id"), op, 0, &err)) {
             error = err;
@@ -17732,6 +17753,21 @@ Json memberIdJson(int64_t user_id) {
                            {"user_id", Json(user_id)}});
 }
 }  // namespace
+
+MiniAppChatAccess TdLibTelegramSender::miniAppAccess(
+    int64_t chat_id, int64_t user_id, bool for_send) {
+    const auto member = bot_.call(
+        Json::objectOf({{"@type", Json("getChatMember")},
+                        {"chat_id", Json(chat_id)},
+                        {"member_id", memberIdJson(user_id)}}), 8.0);
+    auto* status = member.find("status");
+    if (!status || TdLibClient::isError(member)) return {};
+    auto access = miniAppChatAccess(*status, Json{});
+    if (!for_send || !access.member || access.send) return access;
+    const auto chat = bot_.call(
+        Json::objectOf({{"@type", Json("getChat")}, {"chat_id", Json(chat_id)}}), 8.0);
+    return miniAppChatAccess(*status, chat);
+}
 
 bool TdLibTelegramSender::setMemberStatus(int64_t chat_id, int64_t user_id,
                                           const std::string& kind,

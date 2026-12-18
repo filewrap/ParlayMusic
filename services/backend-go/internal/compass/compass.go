@@ -643,7 +643,7 @@ func (b *Broker) RecordPlayAsync(userID, chatID int64, track model.Track) {
 			"context": json.RawMessage(contextJSON),
 			"track": map[string]any{
 				"title": track.Title, "artist": track.Artist,
-				"source_url": track.URL, "tags": []string{},
+				"source_url": model.PublicTrackURL(track.URL), "tags": []string{},
 				"source": track.Source,
 			},
 		})
@@ -657,7 +657,7 @@ func (b *Broker) RecordPlayAsync(userID, chatID int64, track model.Track) {
 }
 
 // onMLEvent handles CompassDelivery from ml-python: consent gate,
-// token minting, emit to core. Runs on the ML read goroutine.
+// token minting, emit to core. Runs on the ML event worker, not its response reader.
 func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 	if event != "CompassDelivery" {
 		log.Printf("compass: unknown ml event %q ignored", event)
@@ -694,7 +694,12 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 		return
 	}
 	if lastChat != 0 {
-		if st, found, err := b.store.GetSettings(lastChat); err == nil && found && !st.HourlyPicksOn() {
+		st, found, err := b.store.GetSettings(lastChat)
+		if err != nil {
+			log.Printf("compass: skipping delivery after settings read failed: %v", err)
+			return
+		}
+		if found && !st.HourlyPicksOn() {
 			log.Printf("compass: hourly picks off for chat %d", lastChat)
 			b.forwardDeliveryResult(delivery.DeliveryID, true, false)
 			return
@@ -726,37 +731,10 @@ func (b *Broker) onMLEvent(event string, data json.RawMessage) {
 	})
 }
 
-// deliveryChatID is the group fallback target when DM cannot be
-// sent (user order 2026-12-13): last-play group first.
+// Personal recommendations may fall back only to this user's last-play group.
 func (b *Broker) deliveryChatID(userID int64) int64 {
-	// Fallback target only (DM is primary): group where user
-	// last played, else active/most-recent group room.
-	if _, lastChat, played, err := b.store.LastPlay(userID); err == nil && played && lastChat < 0 {
-		return lastChat
-	}
-	ids, err := b.store.ListRoomIDs()
-	if err != nil {
-		return userID
-	}
-	var best int64
-	var bestUpdated int64 = -1
-	for _, id := range ids {
-		if id >= 0 {
-			continue // group chats only
-		}
-		room, found, err := b.store.GetRoom(id)
-		if err != nil || !found {
-			continue
-		}
-		if room.Playing {
-			return id
-		}
-		if room.UpdatedAt > bestUpdated {
-			best, bestUpdated = id, room.UpdatedAt
-		}
-	}
-	if best != 0 {
-		return best
+	if _, chat, ok, err := b.store.LastPlay(userID); err == nil && ok && chat < 0 {
+		return chat
 	}
 	return userID
 }

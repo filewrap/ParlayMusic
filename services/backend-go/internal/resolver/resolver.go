@@ -182,7 +182,7 @@ func NewRegistry() *Registry {
 	r.ytdlp = NewYtDlpClient()
 	yt := NewYouTubeResolver(r.ytdlp)
 	pub := NewPublicResolver()
-	yt.public = pub
+	// Public-prefixed legacy requests return the same player-only policy.
 	js := NewJioSaavnResolver()
 	dz := NewDeezerResolver()
 	ne := NewNetEaseResolver()
@@ -374,6 +374,9 @@ type resolveCall struct {
 // and serves fresh negative-cache failures without re-running
 // the ladder; the work itself is resolveOnce.
 func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
+	if explicitYouTubeInput(query) {
+		return Track{}, YouTubePlaybackError(query)
+	}
 	key := strings.Join(strings.Fields(strings.ToLower(query)), " ")
 	r.inflightMu.Lock()
 	if r.inflight == nil {
@@ -419,13 +422,13 @@ func (r *Registry) Resolve(ctx context.Context, query string) (Track, error) {
 func (r *Registry) resolveOnce(ctx context.Context, query string) (Track, error) {
 	start := time.Now()
 	if r.cache != nil {
-		if track, hit := r.cache.GetQuery(query); hit {
+		if track, hit := r.cache.GetQuery(query); hit && !IsYouTubeMedia(track) {
 			log.Printf("cache hit: query %q -> track %s (%s), no refetch", query, track.ID, track.Source)
 			LogResolve(ClassifyQuery(query), start, nil)
 			return track, nil
 		}
 		if key, ok := CacheKeyForQuery(query); ok {
-			if track, hit := r.cache.Get(key); hit {
+			if track, hit := r.cache.Get(key); hit && !IsYouTubeMedia(track) {
 				LogResolve(ClassifyQuery(query), start, nil)
 				return track, nil
 			}
@@ -442,6 +445,9 @@ func (r *Registry) resolveOnce(ctx context.Context, query string) (Track, error)
 		return Track{}, err
 	}
 	track, err := res.Resolve(ctx, query)
+	if err == nil && IsYouTubeMedia(track) {
+		return Track{}, YouTubePlaybackError(track.URL)
+	}
 	if err == nil && track.StreamURL == "" && track.Title != "" &&
 		(src == SourceApple || src == SourceSpotify ||
 			src == SourceTidal || src == SourceShazam) {
@@ -515,6 +521,9 @@ func (r *Registry) ladderResolveExcluding(ctx context.Context, query string, sta
 			cctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			atrack, aerr := ares.Resolve(cctx, query)
+			if aerr == nil && IsYouTubeMedia(atrack) {
+				aerr = YouTubePlaybackError(atrack.URL)
+			}
 			if aerr == nil && (atrack.StreamURL == "" ||
 				!verifyStreamURL(cctx, atrack.StreamURL)) {
 				aerr = fmt.Errorf("%s stream did not serve bytes", alt)
@@ -612,8 +621,11 @@ func (r *Registry) Invalidate(track Track) {
 // stream URL when the queued copy has expired. A track with no
 // re-resolvable form (soulseek, radio, file) is an honest error.
 func (r *Registry) ResolveTrack(ctx context.Context, track Track) (Track, error) {
+	if IsYouTubeMedia(track) {
+		return Track{}, YouTubePlaybackError(track.URL)
+	}
 	if r.cache != nil {
-		if t, hit := r.cache.Get(CacheKeyForTrack(track)); hit {
+		if t, hit := r.cache.Get(CacheKeyForTrack(track)); hit && !IsYouTubeMedia(t) {
 			return t, nil
 		}
 	}
@@ -675,6 +687,9 @@ func (r *Registry) Search(ctx context.Context, source Source, query string, limi
 // source. Radio tracks have no file to download (the URL is the
 // live stream) and return an honest error.
 func (r *Registry) Download(ctx context.Context, track Track, destDir string, onProgress ProgressFunc) (DownloadResult, error) {
+	if IsYouTubeMedia(track) {
+		return DownloadResult{}, YouTubePlaybackError(track.URL)
+	}
 	if track.Source == string(SourceRadio) {
 		return DownloadResult{}, engineUnavailable(SourceRadio, "radio is a live stream, there is no file to download")
 	}
@@ -999,38 +1014,7 @@ func verifyStreamURL(ctx context.Context, url string) bool {
 	return n >= 64<<10 || (err == io.ErrUnexpectedEOF && n > 0)
 }
 
-// ResolveYouTubeYuki: our YouTube search finds the video id,
-// Yuki streams it (Transport=youtube). Key from YUKI_KEY env.
+// ResolveYouTubeYuki retains the legacy transport signature without streaming media.
 func (r *Registry) ResolveYouTubeYuki(ctx context.Context, query string) (Track, error) {
-	key := os.Getenv("YUKI_KEY")
-	if key == "" {
-		return Track{}, fmt.Errorf("yuki: YUKI_KEY not set")
-	}
-	vid := ExtractYouTubeID(query)
-	var track Track
-	if vid == "" {
-		tracks, err := r.Search(ctx, SourceYouTube, query, 1)
-		if err != nil || len(tracks) == 0 {
-			return Track{}, fmt.Errorf("yuki: youtube search failed: %v", err)
-		}
-		track = tracks[0]
-		vid = ExtractYouTubeID(track.URL)
-		if vid == "" {
-			vid = ExtractYouTubeID(track.ID)
-		}
-		if vid == "" && len(track.ID) == 11 {
-			vid = track.ID
-		}
-	} else {
-		track = Track{ID: vid, Title: query, Source: string(SourceYouTube), URL: "https://www.youtube.com/watch?v=" + vid}
-	}
-	if vid == "" {
-		return Track{}, fmt.Errorf("yuki: no video id for %q", query)
-	}
-	track.Source = string(SourceYouTube)
-	track.StreamURL = "https://music.yukiapi.site/stream/" + vid + "?key=" + key
-	if track.ID == "" {
-		track.ID = vid
-	}
-	return track, nil
+	return Track{}, YouTubePlaybackError(query)
 }

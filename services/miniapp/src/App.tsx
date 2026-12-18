@@ -1,9 +1,5 @@
-// Parlay Mini App (step 4): PRIMARY 2D liquid-glass music player
-// (now playing, queue, controls, search, rooms list, ML picks),
-// Telegram theme-aware, initData-validated, WS-synced (no
-// polling). The 3D room scene (Parlay web/ port) is a
-// click-to-view mode inside the same app, never the default.
-// Room logic ported from Parlay web/components/room-app.tsx.
+// Telegram listening rooms. Shared playback state belongs to the server;
+// the optional browser player and 3D scene are local views of that state.
 import {
   FormEvent,
   Suspense,
@@ -15,20 +11,26 @@ import {
   useState,
 } from "react";
 import {
+  ArrowLeft,
+  AudioLines,
   Box,
   Check,
   ChevronRight,
   Compass,
+  Copy,
   Crown,
   Heart,
   Library,
   Moon,
+  Music2,
   LoaderCircle,
+  ListMusic,
   LogOut,
   Pause,
   Play,
   Plus,
   Radio,
+  SearchX,
   RefreshCw,
   Search,
   Settings,
@@ -56,7 +58,7 @@ import type {
   Track,
 } from "./lib/types";
 import YouTubePlayerView from "./components/YouTubePlayer";
-import ChatPanel from "./components/ChatPanel";
+import { acceptSnapshot, roomFrame } from "./lib/roomState";
 
 const RoomScene = lazy(() => import("./components/RoomScene"));
 
@@ -71,25 +73,22 @@ function applyTelegramTheme() {
   if (!tg) return;
   const root = document.documentElement;
   root.dataset.scheme = tg.colorScheme || "dark";
-  const params = tg.themeParams || {};
-  const map: Record<string, string> = {
-    bg_color: "--tg-bg",
-    text_color: "--tg-text",
-    hint_color: "--tg-hint",
-    link_color: "--tg-link",
-    button_color: "--tg-button",
-    button_text_color: "--tg-button-text",
-    secondary_bg_color: "--tg-secondary-bg",
-  };
-  for (const [key, cssVar] of Object.entries(map)) {
-    if (params[key]) root.style.setProperty(cssVar, params[key]);
-  }
 }
 
 export default function App() {
   const [auth, setAuth] = useState<Auth | null>(null);
   const token = useRef("");
   const [roomId, setRoomId] = useState("");
+  const [homeTab, setHomeTab] = useState<"rooms" | "discover" | "library">("rooms");
+  const [roomRequest, setRoomRequest] = useState<"loading" | "done" | "error">("loading");
+  const [discoveryRequest, setDiscoveryRequest] = useState<"loading" | "done" | "error">("loading");
+  const [restartConnection, setRestartConnection] = useState(0);
+  const [pending, setPending] = useState(false);
+  const [roomActionPending, setRoomActionPending] = useState(false);
+  const selectedRoom = useRef("");
+  const selection = useRef(0);
+  const authRequest = useRef<Promise<Auth> | null>(null);
+  const activeAction = useRef<symbol | null>(null);
   const [rooms, setRooms] = useState<Snapshot[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [presence, setPresence] = useState<Presence[]>([]);
@@ -98,6 +97,7 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [joinId, setJoinId] = useState("");
   const [reentryRequired, setReentryRequired] = useState(false);
+  const [canJoin, setCanJoin] = useState(false);
   const [reentryPending, setReentryPending] = useState(false);
   const [panel, setPanel] = useState<"queue" | "people" | "settings" | "picks" | "library">("queue");
   // Discovery + library (items 22/23/24).
@@ -109,10 +109,16 @@ export default function App() {
   const [genreTracks, setGenreTracks] = useState<DiscoveryTrack[]>([]);
   const [albumPage, setAlbumPage] = useState<{ collection: Collection; tracks: DiscoveryTrack[] } | null>(null);
   const [sleepDeadline, setSleepDeadline] = useState<number | null>(null);
-  const pendingQueue = useRef<string[]>([]);
+  const [queueVersion, bumpQueue] = useState(0);
+  const drainingQueue = useRef(false);
+  const pendingQueue = useRef<{ id: string; queries: string[] } | null>(null);
   const lastRecentId = useRef("");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Track[]>([]);
+  const [searchState, setSearchState] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const searchRequest = useRef(0);
+  const [showLocal, setShowLocal] = useState(false);
+  const [copiedRoom, setCopiedRoom] = useState("");
   const [picks, setPicks] = useState<Track[]>([]);
   const [picksStatus, setPicksStatus] = useState("");
   const [compassEnabled, setCompassEnabled] = useState(false);
@@ -121,20 +127,25 @@ export default function App() {
   const [show3d, setShow3d] = useState(false);
   const [, setTick] = useState(0);
   const socket = useRef<WebSocket | null>(null);
-  const reconnect = useRef<number | undefined>(undefined);
   const moveSent = useRef(0);
   const moveSeq = useRef(0);
   const api = useMemo(() => (token.current ? client(token.current) : null), [auth]);
   const ownId = String(auth?.user.id ?? "");
-  const disabled = connection !== "online" || snapshot?.state !== "active";
+  const disabled = connection !== "online" || snapshot?.state !== "active" || roomActionPending;
+  const canAddFromApp = snapshot?.kind === "personal";
 
   const freshAuth = useCallback(async () => {
     const initData = window.Telegram?.WebApp.initData || "";
     if (!initData) throw new Error("Open this Mini App from Telegram to authenticate.");
-    const session = await authenticate(initData);
-    token.current = session.token;
-    setAuth(session);
-    return session;
+    if (authRequest.current) return authRequest.current;
+    const request = authenticate(initData).then((session) => {
+      token.current = session.token;
+      setAuth(session);
+      return session;
+    });
+    authRequest.current = request;
+    try { return await request; }
+    finally { if (authRequest.current === request) authRequest.current = null; }
   }, []);
 
   const loadLibrary = useCallback(async () => {
@@ -142,7 +153,11 @@ export default function App() {
     const activeApi = client(token.current);
     // Each rail/list is best-effort on its own: one failing source
     // must not blank the rest of the home screen.
-    activeApi.discovery().then(setDiscovery).catch(() => {});
+    setDiscoveryRequest("loading");
+    activeApi.discovery().then((data) => {
+      setDiscovery(data);
+      setDiscoveryRequest("done");
+    }).catch(() => setDiscoveryRequest("error"));
     activeApi.favorites().then((o) => setFavorites(o.favorites)).catch(() => {});
     activeApi.recent().then((o) => setRecent(o.recent)).catch(() => {});
     activeApi.genres().then((o) => setGenres(o.genres)).catch(() => {});
@@ -150,11 +165,12 @@ export default function App() {
 
   const loadRooms = useCallback(async () => {
     if (!token.current) return;
+    setRoomRequest("loading");
     try {
       setRooms((await client(token.current).rooms()).rooms);
+      setRoomRequest("done");
     } catch {
-      // Rooms list is best-effort on the home screen; the room
-      // view surfaces real errors.
+      setRoomRequest("error");
     }
   }, []);
 
@@ -162,16 +178,19 @@ export default function App() {
     const telegram = window.Telegram?.WebApp;
     telegram?.ready();
     telegram?.expand();
-    telegram?.disableVerticalSwipes?.();
     applyTelegramTheme();
     telegram?.onEvent?.("themeChanged", applyTelegramTheme);
     setReduced(
       window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
         (navigator.hardwareConcurrency || 8) <= 4,
     );
+    let active = true;
     freshAuth()
       .then((session) => {
+        if (!active) return;
         const candidate = roomCandidate(session.start_param);
+        selectedRoom.current = candidate;
+        selection.current++;
         setRoomId(candidate);
         if (!candidate) {
           setConnection("online");
@@ -180,159 +199,262 @@ export default function App() {
         void loadLibrary();
       })
       .catch((e) => {
+        if (!active) return;
         setError(errorText(e));
         setConnection("offline");
       });
     return () => {
-      token.current = "";
-      socket.current?.close();
-      if (reconnect.current) clearTimeout(reconnect.current);
+      active = false;
+      telegram?.offEvent?.("themeChanged", applyTelegramTheme);
     };
   }, [freshAuth, loadRooms, loadLibrary]);
 
-  // Local 1s render tick for the progress bar only — state itself
-  // is WS-synced, never polled.
+  // The progress bar is the only periodic UI tick; room state is socket-driven.
   useEffect(() => {
+    if (!roomId) return;
     const id = window.setInterval(() => setTick((v) => v + 1), 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [roomId]);
 
-  const connect = useCallback(
-    async (id: string) => {
-      if (!id || !token.current) return;
-      setConnection((current) => (current === "online" ? "reconnecting" : "connecting"));
-      setError("");
+  useEffect(() => {
+    if (!roomId || !token.current) return;
+    const id = roomId;
+    const epoch = selection.current;
+    let disposed = false;
+    let retryTimer: number | undefined;
+    let activeSocket: WebSocket | null = null;
+    let failures = 0;
+    let reauthed = false;
+    const current = () => !disposed && selection.current === epoch && selectedRoom.current === id;
+    const receive = (next: Snapshot) =>
+      setSnapshot((old) => current() ? acceptSnapshot(id, old, next) : old);
+    const retry = () => {
+      if (!current()) return;
+      failures++;
+      if (failures > 5) {
+        setConnection("offline");
+        setCanJoin(false);
+        setError("Could not reconnect to the room. Reconnect to try again.");
+        return;
+      }
+      setConnection("reconnecting");
+      retryTimer = window.setTimeout(() => void connect(), Math.min(1500 * 2 ** (failures - 1), 15000));
+    };
+    const connect = async () => {
       try {
-        const activeApi = client(token.current);
-        const current = await activeApi.snapshot(id);
-        setSnapshot(current);
-        const { ticket } = await activeApi.ticket(id);
-        socket.current?.close();
+        const api = client(token.current);
+        const next = await api.snapshot(id);
+        if (!current()) return;
+        receive(next);
+        const { ticket } = await api.ticket(id);
+        if (!current()) return;
         const ws = new WebSocket(websocketUrl(id, ticket));
+        activeSocket = ws;
         socket.current = ws;
-        ws.onopen = () => setConnection("online");
-        ws.onmessage = (event) => {
-          const message = JSON.parse(event.data);
-          if (message.type === "snapshot")
-            setSnapshot((old) =>
-              !old || message.snapshot.revision >= old.revision ? message.snapshot : old,
-            );
-          if (message.type === "presence") setPresence(message.players);
+        ws.onopen = () => {
+          if (!current() || activeSocket !== ws) return;
+          failures = 0;
+          setConnection("online");
         };
-        ws.onclose = () => {
-          setConnection("reconnecting");
-          reconnect.current = window.setTimeout(() => connect(id), 1500);
+        ws.onmessage = (event) => {
+          if (!current() || activeSocket !== ws) return;
+          const frame = roomFrame(event.data);
+          if (frame?.type === "snapshot") receive(frame.snapshot);
+          if (frame?.type === "presence") setPresence(frame.players);
+        };
+        ws.onclose = (event) => {
+          if (!current() || activeSocket !== ws) return;
+          activeSocket = null;
+          if (socket.current === ws) socket.current = null;
+          setPresence([]);
+          if (event?.code === 1008) setSnapshot(null); // access or session revoked
+          retry();
         };
         ws.onerror = () => ws.close();
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) {
-          try {
-            await freshAuth();
-            reconnect.current = window.setTimeout(() => connect(id), 100);
-            return;
-          } catch {
-            setError("Telegram authentication expired. Close and relaunch the Mini App.");
+        if (!current()) return;
+        if (e instanceof ApiError) {
+          if (e.status === 401 && !reauthed) {
+            reauthed = true;
+            try {
+              await freshAuth();
+              if (current()) void connect();
+              return;
+            } catch {
+              if (!current()) return;
+            }
           }
-        } else if (e instanceof ApiError && e.status === 403 && e.code === "reentry_required") {
-          setReentryRequired(true);
-          setError("");
-        } else if (e instanceof ApiError && e.status === 403 && e.code === "not_admitted") {
-          setError("");
-        } else setError(errorText(e));
-        setConnection("offline");
+          if (e.status === 403 || e.status === 404 || e.status === 410)
+            setSnapshot(null);
+          setCanJoin(e.status === 403 && e.code === "not_admitted");
+          if (e.status === 403 && e.code === "reentry_required") {
+            setReentryRequired(true);
+            setError("");
+          } else if (e.status === 401 || e.status === 403 || e.status === 404 || e.status === 410) {
+            setError(e.status === 401 ? "Telegram sign-in expired. Close and reopen Parlay." :
+              e.code === "not_admitted" ? "" : errorText(e));
+          } else if (e.status >= 500) {
+            retry();
+            return;
+          } else setError(errorText(e));
+          setConnection("offline");
+        } else retry();
       }
-    },
-    [freshAuth],
-  );
-
-  useEffect(() => {
-    if (auth && roomId) connect(roomId);
-  }, [auth, roomId, connect]);
+    };
+    void connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(retryTimer);
+      if (socket.current === activeSocket) socket.current = null;
+      activeSocket?.close();
+    };
+  }, [roomId, restartConnection, freshAuth]);
 
   const openRoom = (id: string) => {
+    if (id === selectedRoom.current) return;
+    selectedRoom.current = id;
+    selection.current++;
+    searchRequest.current++;
+    activeAction.current = null;
+    setRoomActionPending(false);
     setSnapshot(null);
+    setPresence([]);
+    setQuery("");
+    setResults([]);
+    setSearchState("idle");
+    setPassword("");
+    setSleepDeadline(null);
     setReentryRequired(false);
+    setCanJoin(false);
     setReentryPending(false);
     setShow3d(false);
+    setShowLocal(false);
+    setCopiedRoom("");
+    setPanel("queue");
+    setError("");
+    setConnection(id ? "connecting" : "online");
     setRoomId(id);
+    if (!id) {
+      setHomeTab("rooms");
+      void loadRooms();
+    }
   };
 
-  const createRoom = async () => {
-    if (!api) return;
+  const createRoom = async (queries: string[] = []) => {
+    if (!api || pending) return;
+    setPending(true);
+    setError("");
     try {
       const created = await api.createRoom(7200);
+      pendingQueue.current = queries.length ? { id: created.id, queries } : null;
       openRoom(created.id);
     } catch (e) {
       setError(errorText(e));
+    } finally {
+      setPending(false);
     }
   };
 
   const join = async (event: FormEvent) => {
     event.preventDefault();
-    if (!api || !roomId) return;
+    if (!api || !roomId || pending) return;
+    const epoch = selection.current;
+    setPending(true);
     try {
       setReentryRequired(false);
-      setSnapshot(await api.join(roomId, password || undefined));
-      await connect(roomId);
+      setError("");
+      const joined = await api.join(roomId, password || undefined);
+      if (selection.current !== epoch) return;
+      setPassword("");
+      setSnapshot((old) => acceptSnapshot(roomId, old, joined));
+      setConnection("connecting");
+      setRestartConnection((v) => v + 1);
     } catch (e) {
+      if (selection.current !== epoch) return;
       if (e instanceof ApiError && e.status === 403 && e.code === "reentry_required") {
         setReentryRequired(true);
         setError("");
       } else setError(errorText(e));
-    }
+    } finally { setPending(false); }
   };
 
   const requestReentry = async () => {
-    if (!api || !roomId || reentryPending) return;
+    if (!api || !roomId || reentryPending || pending) return;
+    const epoch = selection.current;
+    setPending(true);
     try {
       setError("");
       const result = await api.requestReentry(roomId);
-      if (result.status === "pending") {
+      if (selection.current === epoch && result.status === "pending") {
         setReentryPending(true);
         setReentryRequired(false);
       }
     } catch (e) {
-      setError(errorText(e));
-    }
+      if (selection.current === epoch) setError(errorText(e));
+    } finally { setPending(false); }
   };
 
-  const act = async (action: string, payload: Record<string, unknown> = {}) => {
-    if (!api || !snapshot) return;
+  const act = async (action: string, payload: Record<string, unknown> = {}): Promise<boolean> => {
+    if (!api || !snapshot || connection !== "online" || activeAction.current) return false;
+    if (!canAddFromApp && (action === "queue_add" || action === "force_play")) return false;
+    const epoch = selection.current;
+    const marker = Symbol(action);
+    activeAction.current = marker;
+    setRoomActionPending(true);
+    const current = () => selection.current === epoch && selectedRoom.current === roomId;
+    const receive = (next: Snapshot) => setSnapshot((old) => current() ? acceptSnapshot(roomId, old, next) : old);
     try {
       setError("");
       const next = await api.action(roomId, snapshot.revision, action, payload);
-      setSnapshot(next);
-      if (action === "leave" || action === "close") {
-        socket.current?.close();
-        setSnapshot(null);
-        setRoomId("");
-        setConnection("online");
-        void loadRooms();
-      }
+      if (!current()) return false;
+      if (action === "leave" || action === "close") openRoom("");
+      else receive(next);
+      return true;
     } catch (e) {
+      if (!current()) return false;
       if (e instanceof ApiError && e.status === 409) {
-        setError("The room changed. The latest snapshot is shown. Review and try again.");
-        if (e.snapshot) setSnapshot(e.snapshot);
+        setError("The room changed. Review the latest queue and try again.");
+        if (e.snapshot) receive(e.snapshot);
         else
-          try {
-            setSnapshot(await api.snapshot(roomId));
-          } catch {
-            /* WS will resync */
-          }
-      } else if (e instanceof ApiError && e.status === 401)
-        setError("Authentication expired. Close and relaunch the Mini App if automatic sign-in does not recover.");
-      else setError(errorText(e));
+          try { receive(await api.snapshot(roomId)); } catch { /* socket will resync */ }
+      } else if (e instanceof ApiError && e.status === 401) {
+        setConnection("connecting");
+        setRestartConnection((v) => v + 1);
+        setError("Session expired. Reconnecting before accepting more controls.");
+      } else if (e instanceof ApiError && e.code === "unsupported_source") {
+        setError("This source cannot be played in a Telegram voice chat.");
+      } else setError(errorText(e));
+      return false;
+    } finally {
+      if (activeAction.current === marker) {
+        activeAction.current = null;
+        setRoomActionPending(false);
+      }
     }
   };
 
   const search = async (event: FormEvent) => {
     event.preventDefault();
-    if (!api || !query.trim()) return;
+    if (!api || !canAddFromApp || !query.trim()) return;
+    const request = ++searchRequest.current;
+    setSearchState("loading");
+    setResults([]);
     try {
-      setResults((await api.search(query.trim())).tracks);
+      const { tracks } = await api.search(query.trim());
+      if (searchRequest.current !== request) return;
+      setResults(tracks);
+      setSearchState("done");
     } catch (e) {
+      if (searchRequest.current !== request) return;
+      setSearchState("error");
       setError(errorText(e));
     }
+  };
+
+  const reconnectRoom = () => {
+    setError("");
+    setConnection("connecting");
+    setRestartConnection((v) => v + 1);
   };
 
   const sendMove = (position: Presence) => {
@@ -367,17 +489,8 @@ export default function App() {
   const queueQuery = (artist: string | undefined, title: string) =>
     artist ? `${artist} - ${title}` : title;
 
-  // Home tap-to-play: create a room, queue once its snapshot lands.
-  const playFromHome = async (queries: string[]) => {
-    if (!api || queries.length === 0) return;
-    try {
-      pendingQueue.current = queries;
-      const created = await api.createRoom(7200);
-      openRoom(created.id);
-    } catch (e) {
-      pendingQueue.current = [];
-      setError(errorText(e));
-    }
+  const playFromHome = (queries: string[]) => {
+    if (queries.length) void createRoom(queries);
   };
 
   const openCollection = async (c: Collection) => {
@@ -411,24 +524,35 @@ export default function App() {
 
   const setSleep = async (minutes: number) => {
     if (!api || !roomId) return;
+    const epoch = selection.current;
     try {
       const out = await api.setSleep(roomId, minutes);
-      setSleepDeadline(out.sleep ? out.sleep.deadline_unix : null);
+      if (selection.current === epoch) setSleepDeadline(out.sleep ? out.sleep.deadline_unix : null);
     } catch (e) {
-      setError(errorText(e));
+      if (selection.current === epoch) setError(errorText(e));
     }
   };
 
-  // Queue pending home picks when the new room's snapshot arrives,
-  // one action per revision (queue_add is revision-checked).
+  // Queue home picks sequentially with the latest room revision. Leave the
+  // remaining list untouched if a request is rejected, rather than silently
+  // skipping one and endlessly replaying the rest.
   useEffect(() => {
-    if (!snapshot || pendingQueue.current.length === 0) return;
-    const [next, ...rest] = pendingQueue.current;
-    pendingQueue.current = rest;
-    void act("queue_add", { query: next });
-    // act is re-created per render; snapshot revision drives the loop.
+    const batch = pendingQueue.current;
+    if (disabled || activeAction.current || drainingQueue.current || !batch || batch.id !== roomId) return;
+    const [next] = batch.queries;
+    if (!next) return;
+    drainingQueue.current = true;
+    void act("queue_add", { query: next }).then((ok) => {
+      drainingQueue.current = false;
+      if (pendingQueue.current === batch) {
+        if (ok && selectedRoom.current === batch.id) batch.queries.shift();
+        else pendingQueue.current = null;
+      }
+      bumpQueue((v) => v + 1);
+    });
+    // Only attempt again once the mutation has settled and rendered.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot?.revision]);
+  }, [roomId, disabled, snapshot?.revision, queueVersion]);
 
   // Recently-played: report each track that starts in this room.
   useEffect(() => {
@@ -455,70 +579,88 @@ export default function App() {
   // Sleep timer state for the open room.
   useEffect(() => {
     if (!api || !roomId) return;
+    let active = true;
     api
       .sleep(roomId)
-      .then((o) => setSleepDeadline(o.sleep ? o.sleep.deadline_unix : null))
+      .then((o) => { if (active) setSleepDeadline(o.sleep ? o.sleep.deadline_unix : null); })
       .catch(() => {});
+    return () => { active = false; };
   }, [api, roomId]);
 
   // --- Home: rooms list (no room selected) ---
   if (!roomId) {
     return (
-      <main className="shell">
-        <header className="topbar">
-          <div>
-            <h1>Parlay</h1>
-            <p className="muted small">
-              {auth ? `Listening as ${auth.user.first_name}` : "Authenticating…"}
-            </p>
-          </div>
-          <span className={`badge ${connection === "online" ? "badge-live" : "badge-warn"}`}>
-            {connection}
+      <main className="shell home-shell">
+        <header className="topbar site-bar">
+          <div className="wordmark"><Brand /><h1>Parlay</h1></div>
+          <span className="account-chip">
+            {auth?.user.photo_url ? <img src={auth.user.photo_url} alt="" /> : <UserRound size={16} />}
+            <span>{auth?.user.first_name || "Telegram"}</span>
           </span>
         </header>
         {error && <ErrorBanner error={error} clear={() => setError("")} />}
-        <section className="glass card">
-          <h2>Your rooms</h2>
-          {rooms.length === 0 && (
-            <p className="muted">
-              {auth ? "No active rooms yet. Create one and share the room link." : "Loading…"}
-            </p>
-          )}
-          <div className="room-list">
-            {rooms.map((room) => (
-              <button key={room.id} className="room-row" onClick={() => openRoom(room.id)}>
-                <span className="room-row-main">
-                  <strong>{room.kind === "group" ? "Group room" : "Personal room"}</strong>
-                  <span className="muted small">
-                    {room.playback.track?.title || "Nothing playing"} · {room.members.length}/
-                    {room.settings.capacity} listening
-                  </span>
-                </span>
-                <ChevronRight size={18} />
+        <nav className="home-nav" aria-label="Parlay sections">
+          {([["rooms", Radio, "Rooms"], ["discover", Compass, "Discover"], ["library", Library, "Library"]] as const)
+            .map(([key, Icon, label]) => (
+              <button key={key} aria-pressed={homeTab === key} onClick={() => {
+                setHomeTab(key);
+                setAlbumPage(null);
+              }}>
+                <Icon size={18} /><span>{label}</span>
               </button>
             ))}
+        </nav>
+        {homeTab === "rooms" && <>
+          <section className="home-hero" aria-labelledby="home-hero-title">
+            <div className="hero-copy">
+              <span className="eyebrow"><Radio size={15} /> PARLAY ROOMS</span>
+              <h2 id="home-hero-title">Get in the room.</h2>
+              <p>Start a queue. Bring someone in. Listen together.</p>
+              <button className="primary" disabled={!auth || pending} onClick={() => void createRoom()}>
+                <Plus size={18} /> {pending ? "Creating…" : "Create a room"}
+              </button>
+            </div>
+            <div className="record-art" aria-hidden="true"><span><AudioLines /></span></div>
+          </section>
+          <div className="home-rooms">
+            <section className="glass card">
+              <div className="section-head at-top"><h2>Your rooms</h2><span className="muted small">{rooms.length || ""}</span></div>
+              {!auth && <p className="muted">{connection === "offline" ? "Open Parlay from Telegram to sign in." : "Signing in…"}</p>}
+              {auth && roomRequest === "loading" && <p className="muted" role="status">Loading your rooms…</p>}
+              {auth && roomRequest === "error" && <button className="ghost" onClick={loadRooms}>Retry room list</button>}
+              {auth && roomRequest === "done" && rooms.length === 0 && <p className="muted">Your active rooms will appear here.</p>}
+              <div className="room-list">
+                {rooms.map((room) => (
+                  <button key={room.id} className="room-row" onClick={() => openRoom(room.id)}>
+                    <TrackArt url={room.playback.track?.thumbnail} />
+                    <span className="room-row-main grow">
+                      <strong className="truncate">{room.playback.track?.title || "Nothing playing"}</strong>
+                      <span className="muted small">
+                        {room.kind === "group" ? "Telegram voice chat" : "Personal room"} · {room.members.length} listening
+                      </span>
+                    </span>
+                    <ChevronRight size={18} />
+                  </button>
+                ))}
+              </div>
+            </section>
+            <section className="glass card join-card">
+              <h2>Join a room</h2>
+              <p className="muted small">Open its invitation in Telegram, or enter a room ID.</p>
+              <form className="join-by-id" onSubmit={(e) => {
+                e.preventDefault();
+                if (auth && joinId.trim()) openRoom(joinId.trim());
+              }}>
+                <input value={joinId} onChange={(e) => setJoinId(e.target.value)} placeholder="Room ID" aria-label="Room ID" />
+                <button className="ghost" type="submit" disabled={!auth || !joinId.trim()}>Open</button>
+              </form>
+            </section>
           </div>
-          <button className="primary wide" disabled={!auth} onClick={createRoom}>
-            <Plus size={18} /> Create a room (2 hours)
-          </button>
-          <form
-            className="join-by-id"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (joinId.trim()) openRoom(joinId.trim());
-            }}
-          >
-            <input
-              value={joinId}
-              onChange={(e) => setJoinId(e.target.value)}
-              placeholder="Room id from a link"
-              aria-label="Room id"
-            />
-            <button className="ghost" type="submit">
-              Open
-            </button>
-          </form>
-        </section>
+        </>}
+        {homeTab === "discover" && <><div className="page-heading"><h2>Discover</h2><p className="muted">Find a track, then open a personal room with a YouTube match.</p></div>
+        {auth && discoveryRequest === "loading" && <p role="status" className="muted">Loading music…</p>}
+        {auth && discoveryRequest === "error" && <button className="ghost" onClick={loadLibrary}>Retry discovery</button>}
+        {!auth && <p className="muted">Open Parlay from Telegram to browse.</p>}
         {albumPage ? (
           <section className="glass card">
             <div className="section-head">
@@ -535,7 +677,7 @@ export default function App() {
                 playFromHome(albumPage.tracks.map((t) => queueQuery(t.artist, t.title)))
               }
             >
-              <Play size={17} /> Play all in a new room
+              <Play size={17} /> Find these tracks in a personal room
             </button>
             <div className="stack">
               {albumPage.tracks.map((t, i) => (
@@ -554,28 +696,15 @@ export default function App() {
           </section>
         ) : (
           <>
-            {api && <ChatPanel chat={api.chat} />}
-            {favorites.length > 0 && (
+            {discovery && (
               <section className="glass card">
-                <h2>Favorites</h2>
-                <div className="chip-row">
-                  {favorites.map((t) => (
-                    <button key={t.id} className="chip" disabled={!auth}
+                <h2>Trending</h2>
+                <div className="discovery-grid">
+                  {discovery.trending.slice(0, 8).map((t) => (
+                    <button className="discovery-tile" key={t.id} disabled={!auth || pending}
                       onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
-                      <Heart size={13} /> {t.title}
-                    </button>
-                  ))}
-                </div>
-              </section>
-            )}
-            {recent.length > 0 && (
-              <section className="glass card">
-                <h2>Recently played</h2>
-                <div className="chip-row">
-                  {recent.map((t) => (
-                    <button key={t.id} className="chip" disabled={!auth}
-                      onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
-                      {t.title}
+                      <TrackArt url={t.thumbnail} /><strong className="truncate">{t.title}</strong>
+                      <span className="muted small truncate">{t.artist || "Track"}</span>
                     </button>
                   ))}
                 </div>
@@ -583,18 +712,6 @@ export default function App() {
             )}
             {discovery && (
               <section className="glass card">
-                <h2>Trending</h2>
-                <div className="stack">
-                  {discovery.trending.slice(0, 8).map((t, i) => (
-                    <button key={t.id} className="list-row" disabled={!auth}
-                      onClick={() => playFromHome([queueQuery(t.artist, t.title)])}>
-                      <span className="muted small">{i + 1}</span>
-                      {t.thumbnail && <img src={t.thumbnail} alt="" className="avatar-img" />}
-                      <span className="grow truncate">{t.title}</span>
-                      <span className="muted small">{t.artist || ""}</span>
-                    </button>
-                  ))}
-                </div>
                 <div className="section-head"><h2>Latest albums</h2></div>
                 <div className="chip-row">
                   {discovery.latest.map((c) => (
@@ -652,6 +769,21 @@ export default function App() {
             )}
           </>
         )}
+        </>}
+        {homeTab === "library" && <><div className="page-heading"><h2>Your library</h2><p className="muted">Favorites and tracks you’ve heard in Parlay.</p></div>
+          {!favorites.length && !recent.length && <p className="muted">{auth ? "Save a track in a room to start your library." : "Open Parlay from Telegram to view your library."}</p>}
+          {([["Favorites", favorites], ["Recently played", recent]] as const).map(([name, tracks]) => {
+            return tracks.length ? <section className="glass card" key={name}>
+              <h2>{name}</h2><div className="discovery-grid">{tracks.map((t) => (
+                <button className="discovery-tile" key={t.id} disabled={!auth || pending}
+                  onClick={() => playFromHome([t.youtube_id ? `https://www.youtube.com/watch?v=${t.youtube_id}` : t.source_url || queueQuery(t.artist, t.title)])}>
+                  <TrackArt url={t.thumbnail} /><strong className="truncate">{t.title}</strong>
+                  <span className="muted small truncate">{t.artist || "Track"}</span>
+                </button>
+              ))}</div>
+            </section> : null;
+          })}
+        </>}
       </main>
     );
   }
@@ -659,9 +791,9 @@ export default function App() {
   // --- Join gate ---
   if (!snapshot) {
     return (
-      <main className="shell center">
+      <main className="shell center gate-shell">
         <section className="glass card gate">
-          <Radio className="accent" size={40} />
+          <Brand />
           <h1>Parlay Room</h1>
           <p className="muted">
             {connection === "connecting"
@@ -669,7 +801,8 @@ export default function App() {
               : error || "Room access is required."}
           </p>
           {connection === "connecting" && <LoaderCircle className="spin" />}
-          {connection !== "connecting" &&
+          {connection === "reconnecting" && <p className="muted" role="status">Waiting for the room gateway…</p>}
+          {connection === "offline" && auth &&
             (reentryRequired || reentryPending ? (
               <div className="stack">
                 <p className="warn-text">
@@ -679,32 +812,30 @@ export default function App() {
                 </p>
                 <button
                   className="primary wide"
-                  disabled={reentryPending}
+                  disabled={reentryPending || pending}
                   onClick={requestReentry}
                 >
                   {reentryPending ? "Request pending" : "Request re-entry"}
                 </button>
               </div>
-            ) : (
+            ) : canJoin ? (
               <form className="stack" onSubmit={join}>
+                <label className="field-label" htmlFor="room-password">Room password</label>
                 <input
+                  id="room-password"
                   type="password"
                   placeholder="Room password, if required"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
-                <button className="primary wide" type="submit">
-                  Join room
+                <button className="primary wide" type="submit" disabled={pending}>
+                  {pending ? "Joining…" : "Join room"}
                 </button>
               </form>
-            ))}
+            ) : <button className="primary wide" onClick={reconnectRoom}>Reconnect</button>)}
           <button
             className="ghost wide"
-            onClick={() => {
-              setRoomId("");
-              setConnection("online");
-              void loadRooms();
-            }}
+            onClick={() => openRoom("")}
           >
             Back to your rooms
           </button>
@@ -721,28 +852,21 @@ export default function App() {
   const duration = snapshot.playback.track?.duration || 0;
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
   return (
-    <main className="shell">
-      <header className="topbar">
-        <div>
-          <div className="title-row">
-            <h1>Parlay Room</h1>
-            <span className={`badge ${connection === "online" ? "badge-live" : "badge-warn"}`}>
-              {connection}
-            </span>
-            {snapshot.state === "recovering" && <span className="badge badge-warn">recovering</span>}
-          </div>
-          <p className="muted small">
-            {snapshot.kind === "group"
-              ? "Telegram group voice chat"
-              : snapshot.expires_at
-                ? `Expires ${new Date(snapshot.expires_at * 1000).toLocaleString()}`
-                : "Personal room"}
-          </p>
+    <main className="shell room-shell">
+      <header className="topbar site-bar">
+        <div className="wordmark">
+          <button className="icon-btn" aria-label="Back to your rooms" onClick={() => openRoom("")}><ArrowLeft size={19} /></button>
+          <div><h1>{snapshot.kind === "group" ? "Telegram voice room" : "Listening room"}</h1>
+          <p className="muted small room-subtitle">
+            {snapshot.members.length} {snapshot.members.length === 1 ? "listener" : "listeners"}
+            {snapshot.expires_at ? ` · ends ${new Date(snapshot.expires_at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}` : ""}
+          </p></div>
         </div>
         <div className="row">
           <button
             className="icon-btn"
             aria-label="Toggle reduced graphics"
+            aria-pressed={reduced}
             title="Toggle reduced graphics"
             onClick={() => setReduced((v) => !v)}
           >
@@ -751,6 +875,7 @@ export default function App() {
           <button
             className={`icon-btn ${show3d ? "icon-btn-on" : ""}`}
             aria-label="Toggle 3D room view"
+            aria-pressed={show3d}
             title="3D room view"
             onClick={() => setShow3d((v) => !v)}
           >
@@ -760,11 +885,15 @@ export default function App() {
       </header>
 
       {connection !== "online" && (
-        <div className="banner banner-warn">
-          <WifiOff size={17} /> Shared controls are disabled. Reconnecting and fetching a
-          fresh snapshot.
+        <div className="banner banner-warn" role="status">
+          <WifiOff size={17} />
+          <span className="grow">{connection === "offline" ? "Room offline. Shared controls are disabled." : "Reconnecting to the room…"}</span>
+          {connection === "offline" && <button className="ghost" onClick={reconnectRoom}>Reconnect</button>}
         </div>
       )}
+      {snapshot.state !== "active" && <p className="banner banner-warn" role="status">
+        {snapshot.state === "ended" ? "This room has ended." : "This room is recovering. Shared controls are paused."}
+      </p>}
       {error && <ErrorBanner error={error} clear={() => setError("")} />}
 
       {show3d && (
@@ -783,46 +912,32 @@ export default function App() {
         </section>
       )}
 
-      <section className="glass player-card">
-        <div
-          className={
-            snapshot.settings.tv_size === "large"
-              ? "player-stage stage-large"
-              : snapshot.settings.tv_size === "small"
-                ? "player-stage stage-small"
-                : "player-stage"
-          }
-        >
-          {snapshot.kind === "group" ? (
-            <div className="yt-empty">
-              <div>
-                <p className="yt-empty-title">
-                  {snapshot.playback.track?.title || "Nothing playing in the voice chat"}
-                </p>
-                <p className="muted small">
-                  Group rooms play in the Telegram voice chat — controls here drive the
-                  same playback.
-                </p>
-              </div>
-            </div>
-          ) : (
-            <YouTubePlayerView playback={snapshot.playback} />
-          )}
+      <div className="room-layout">
+      <section className="glass player-card" aria-label="Room playback">
+        <div className="playing-stage">
+          <TrackArt url={snapshot.playback.track?.thumbnail} />
+          <div>
+            <span className="eyebrow"><AudioLines size={14} /> {snapshot.playback.track ? "NOW PLAYING" : "ON THE DECK"}</span>
+            <h2>{snapshot.playback.track?.title || "Nothing playing"}</h2>
+            <p>{snapshot.playback.track?.artist || (snapshot.playback.track ? "Unknown artist" : canAddFromApp
+              ? "Find a track and add it to the queue."
+              : "Add audio you’re allowed to share from the Telegram group.")}</p>
+          </div>
         </div>
         <div className="now-playing">
           <div className="np-main">
-            <p className="np-title">{snapshot.playback.track?.title || "Nothing playing"}</p>
-            <p className="muted small">
-              {formatTime(position)}
-              {duration > 0 ? ` / ${formatTime(duration)}` : ""} · {snapshot.playback.status}
-            </p>
-            <div className="progress">
+            <div className="progress" role="progressbar" aria-label="Room playback progress"
+              aria-valuenow={Math.round(progress)} aria-valuemin={0} aria-valuemax={100}>
               <div className="progress-fill" style={{ width: `${progress}%` }} />
             </div>
+            <p className="clock muted small">
+              <span>{formatTime(position)}{duration > 0 ? ` / ${formatTime(duration)}` : ""}</span>
+              <span>{snapshot.playback.status}</span>
+            </p>
           </div>
           {snapshot.playback.track && (<>
           <button
-            className="control-btn"
+            className="control-btn control-primary"
             disabled={disabled || !snapshot.permissions.control}
             onClick={() => act(snapshot.playback.status === "playing" ? "pause" : "resume")}
             aria-label={snapshot.playback.status === "playing" ? "Pause room" : "Resume room"}
@@ -830,7 +945,7 @@ export default function App() {
             {snapshot.playback.status === "playing" ? <Pause /> : <Play />}
           </button>
           <button
-            className="control-btn control-primary"
+            className="control-btn"
             disabled={disabled || !snapshot.permissions.control}
             onClick={() => act("skip")}
             aria-label="Skip track"
@@ -869,28 +984,32 @@ export default function App() {
             </button>
           )}
         </div>
-        <p className="muted small pad-x">
-          Local volume affects this device only. Mute it when you also hear the Telegram
-          voice chat to avoid double audio.
-        </p>
+        <div className="device-panel">
+          {snapshot.kind === "group" ? <p className="muted small"><Radio size={15} /> Listen in Telegram voice chat. These playback controls change the shared room.</p> : <>
+            <button className="ghost" aria-expanded={showLocal} onClick={() => setShowLocal((v) => !v)}
+              disabled={!snapshot.playback.track}>{showLocal ? "Close device player" : "Listen on this device"}</button>
+            {showLocal && <YouTubePlayerView playback={snapshot.playback} connected={connection === "online" && snapshot.state === "active"} />}
+          </>}
+        </div>
       </section>
 
       <section className="glass card panels">
-        <nav className="panel-tabs">
+        <nav className={`panel-tabs${canAddFromApp ? "" : " panel-tabs-group"}`} aria-label="Room sections">
           {(
             [
-              ["queue", Search, "Queue"],
+              ["queue", ListMusic, "Queue"],
               ["people", Users, "People"],
               ["picks", Sparkles, "ML picks"],
               ["library", Library, "Library"],
               ["settings", Settings, "Settings"],
             ] as const
-          ).map(([key, Icon, label]) => (
+          ).filter(([key]) => canAddFromApp || (key !== "picks" && key !== "library")).map(([key, Icon, label]) => (
             <button
               key={key}
               className={panel === key ? "tab tab-on" : "tab"}
               onClick={() => (key === "picks" ? loadPicks() : setPanel(key))}
               aria-label={label}
+              aria-pressed={panel === key}
             >
               <Icon size={19} />
               <span>{label}</span>
@@ -904,12 +1023,13 @@ export default function App() {
               query={query}
               setQuery={setQuery}
               results={results}
+              searchState={searchState}
               search={search}
               disabled={disabled}
               act={act}
             />
           )}
-          {panel === "library" && (
+          {panel === "library" && canAddFromApp && (
             <LibraryPanel
               favorites={favorites}
               recent={recent}
@@ -925,7 +1045,7 @@ export default function App() {
           {panel === "settings" && (
             <SettingsPanel snapshot={snapshot} disabled={disabled} act={act} />
           )}
-          {panel === "picks" && (
+          {panel === "picks" && canAddFromApp && (
             <PicksPanel
               picks={picks}
               status={picksStatus}
@@ -933,7 +1053,7 @@ export default function App() {
               setEnabled={setCompassEnabled}
               quiet={quiet}
               setQuiet={setQuiet}
-              disabled={disabled}
+              disabled={disabled || !snapshot.permissions.queue}
               save={async () => {
                 if (!api) return;
                 try {
@@ -961,12 +1081,23 @@ export default function App() {
         </div>
       </section>
 
+      </div>
       <div className="footer-actions">
+        <button className="ghost share-room" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(roomId);
+            if (selectedRoom.current === roomId) setCopiedRoom(roomId);
+          } catch {
+            if (selectedRoom.current === roomId) setError("Room ID could not be copied on this device.");
+          }
+        }}><Copy size={16} /> {copiedRoom === roomId ? "Room ID copied" : "Copy room ID"}</button>
         <button className="ghost" disabled={disabled} onClick={() => act("leave")}>
           <LogOut size={17} /> Leave
         </button>
         {snapshot.permissions.close && (
-          <button className="danger" disabled={disabled} onClick={() => act("close")}>
+          <button className="danger" disabled={disabled} onClick={() => {
+            if (window.confirm("Close this room for everyone?")) void act("close");
+          }}>
             Close room
           </button>
         )}
@@ -976,21 +1107,34 @@ export default function App() {
 }
 
 function cleanError(error: string): string {
-  if (/403|engine_unavailable|voice bind|open stream/i.test(error))
-    return "That song could not start. Try again, or pick another song.";
+  if (/youtube.*(403|bot check)|provider_blocked/i.test(error))
+    return "YouTube blocked this request. Open it in YouTube or choose another source.";
+  if (/engine_unavailable|voice bind|open stream/i.test(error))
+    return "That song could not start. Choose another source or try again later.";
   if (/timed out|deadline/i.test(error)) return "That took too long. Try again.";
   if (/not configured/i.test(error)) return "That is not set up yet.";
   return error.length > 120 ? "Something went wrong. Try again." : error;
 }
 function ErrorBanner({ error, clear }: { error: string; clear(): void }) {
   return (
-    <div className="banner banner-error">
+    <div className="banner banner-error" role="alert">
       <span>{cleanError(error)}</span>
       <button aria-label="Dismiss error" onClick={clear}>
         <X size={17} />
       </button>
     </div>
   );
+}
+
+function Brand() {
+  return <span className="brand-icon" aria-hidden="true"><AudioLines size={22} /></span>;
+}
+
+function TrackArt({ url }: { url?: string }) {
+  const [failed, setFailed] = useState<string>();
+  return <span className="track-art" aria-hidden="true">
+    <Music2 size={25} />{url && failed !== url && <img loading="lazy" alt="" src={url} onError={() => setFailed(url)} />}
+  </span>;
 }
 
 type Act = (action: string, payload?: Record<string, unknown>) => void;
@@ -1000,6 +1144,7 @@ function QueuePanel({
   query,
   setQuery,
   results,
+  searchState,
   search,
   disabled,
   act,
@@ -1008,37 +1153,53 @@ function QueuePanel({
   query: string;
   setQuery(v: string): void;
   results: Track[];
+  searchState: "idle" | "loading" | "done" | "error";
   search(e: FormEvent): void;
   disabled: boolean;
   act: Act;
 }) {
   return (
     <div>
-      <h2>Find music</h2>
+      {snapshot.kind === "group" ? <div className="group-source">
+        <h2>Add audio in Telegram</h2>
+        <p className="muted small">In the Telegram group, reply to audio you’re allowed to share with <code>/play</code>. YouTube isn’t relayed to voice chat.</p>
+      </div> : <>
+      <h2>Find on YouTube</h2>
+      <p className="muted small">The official player runs on each listener’s device, not in Telegram voice chat.</p>
       <form className="search-row" onSubmit={search}>
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Song or URL"
+          aria-label="Song or URL"
         />
         <button className="primary" aria-label="Search">
-          <Search size={18} />
+          {searchState === "loading" ? <LoaderCircle size={18} /> : <Search size={18} />}
         </button>
       </form>
+      {searchState === "loading" && <p className="muted small" role="status">Searching…</p>}
+      {searchState === "done" && results.length === 0 && <p className="muted small"><SearchX size={15} /> No tracks found.</p>}
       {results.length > 0 && (
-        <div className="chip-row">
+        <div className="stack">
           {results.map((track) => (
-            <button
-              key={track.id}
-              className="chip"
-              disabled={disabled || !snapshot.permissions.queue}
-              onClick={() => act("queue_add", { query: trackQuery(track) })}
-            >
-              + {track.title}
-            </button>
+            <div key={track.id} className="list-row result-row">
+              <TrackArt url={track.thumbnail} />
+              <div className="grow"><p className="truncate">{track.title}</p>
+                {track.artist && <p className="muted small truncate">{track.artist}</p>}
+              </div>
+              {snapshot.permissions.queue && <button className="icon-btn" disabled={disabled}
+                onClick={() => act("queue_add", { query: trackQuery(track) })} aria-label={`Queue ${track.title}`}>
+                <Plus size={17} />
+              </button>}
+              {snapshot.permissions.control && <button className="icon-btn" disabled={disabled}
+                onClick={() => act("force_play", { query: trackQuery(track) })} aria-label={`Play ${track.title} now`}>
+                <Play size={16} />
+              </button>}
+            </div>
           ))}
         </div>
       )}
+      </>}
       <div className="section-head">
         <h2>Up next</h2>
         <span className="muted small">{snapshot.playback.queue.length}</span>
@@ -1046,21 +1207,14 @@ function QueuePanel({
       <div className="stack">
         {snapshot.playback.queue.map((track, i) => (
           <div key={`${track.id}-${i}`} className="list-row">
-            <span className="muted small">{i + 1}</span>
-            <p className="truncate">{track.title}</p>
+            <span className="muted small track-index">{i + 1}</span>
+            <TrackArt url={track.thumbnail} />
+            <div className="grow"><p className="truncate">{track.title}</p>
+            {track.artist && <p className="muted small truncate">{track.artist}</p>}</div>
           </div>
         ))}
         {!snapshot.playback.queue.length && <p className="muted center-text">The queue is empty.</p>}
       </div>
-      {snapshot.permissions.queue && (
-        <button
-          className="ghost wide"
-          disabled={disabled || !query.trim()}
-          onClick={() => act("force_play", { query })}
-        >
-          Play search now
-        </button>
-      )}
     </div>
   );
 }

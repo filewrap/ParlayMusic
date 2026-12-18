@@ -309,10 +309,18 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 	// failure cleanup removes only this job's files — never a
 	// concurrent job's finished file in the shared dest.
 	jobDest := jobDestDir(dest, run.ID)
-	staging := jobDest
-	_ = os.MkdirAll(jobDest, 0o755)
 	ctx := context.WithValue(run.Context(), jobDestCtxKey{}, jobDest)
-	data, err := do(ctx, run, jobDest)
+	var data map[string]any
+	err := os.MkdirAll(jobDest, 0o700)
+	publishing := false
+	if err == nil {
+		data, err = do(ctx, run, jobDest)
+		if err == nil { err = ctx.Err() }
+		if err == nil {
+			publishing = true
+			err = publishStaged(data, jobDest, dest, library.SharedIndex().MovePath)
+		}
+	}
 	if s.journal != nil {
 		// Terminal outcome known (success, failure, user-cancel):
 		// the journal entry's job is done. A shutdown mid-job
@@ -320,7 +328,8 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 		s.journal.remove(key)
 	}
 	if err != nil {
-		_ = os.RemoveAll(jobDest)
+		if !publishing { _ = os.RemoveAll(jobDest) }
+		// Retain original files in the owned job directory if publishing failed.
 		// Lossy gate (E6): a Soulseek lossless miss with an
 		// acceptable lossy copy records the preview on the run so
 		// download.progress carries lossy_available for the core
@@ -335,10 +344,7 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 		}
 		return nil, mapDownloadErr(err)
 	}
-	if data != nil {
-		data = promoteStaged(data, staging, dest).(map[string]any)
-	}
-	_ = os.RemoveAll(staging)
+	_ = os.RemoveAll(jobDest)
 	run.Finish(s.registry)
 	if data == nil {
 		data = map[string]any{}
@@ -355,80 +361,6 @@ func (s *Service) executeJob(req uds.Request, run *Run, dest string, async bool,
 		s.emitDownloadOutcome(chatID, run.ID, run.Title, filePath, nil)
 	}
 	return data, nil
-}
-
-// promoteStaged moves every file the job produced from its
-// staging dir into dest (preserving relative paths, never
-// overwriting: a name clash gets a unique suffix), re-points
-// the library index, and rewrites staged paths in the result
-// data to their promoted paths.
-func promoteStaged(data any, staging, dest string) any {
-	moved := map[string]string{}
-	_ = filepath.WalkDir(staging, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		rel, rerr := filepath.Rel(staging, path)
-		if rerr != nil {
-			return nil
-		}
-		target := filepath.Join(dest, rel)
-		if _, serr := os.Stat(target); serr == nil {
-			ext := filepath.Ext(target)
-			base := strings.TrimSuffix(target, ext)
-			for i := 1; ; i++ {
-				cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
-				if _, serr := os.Stat(cand); os.IsNotExist(serr) {
-					target = cand
-					break
-				}
-			}
-		}
-		if merr := os.MkdirAll(filepath.Dir(target), 0o755); merr != nil {
-			return nil
-		}
-		if rerr := os.Rename(path, target); rerr != nil {
-			return nil
-		}
-		moved[path] = target
-		library.SharedIndex().MovePath(path, target)
-		return nil
-	})
-	var rewrite func(v any) any
-	rewrite = func(v any) any {
-		switch t := v.(type) {
-		case string:
-			if to, ok := moved[t]; ok {
-				return to
-			}
-			if strings.HasPrefix(t, staging+string(filepath.Separator)) {
-				if to, ok := moved[t]; ok {
-					return to
-				}
-				rel, _ := filepath.Rel(staging, t)
-				return filepath.Join(dest, rel)
-			}
-			return t
-		case map[string]any:
-			for k, val := range t {
-				t[k] = rewrite(val)
-			}
-			return t
-		case []any:
-			for i, val := range t {
-				t[i] = rewrite(val)
-			}
-			return t
-		case []string:
-			for i, val := range t {
-				t[i] = rewrite(val).(string)
-			}
-			return t
-		default:
-			return v
-		}
-	}
-	return rewrite(data)
 }
 
 // finishFile applies the download prefs to a finished file and
@@ -492,11 +424,7 @@ func (s *Service) finishFile(userID int64, res resolver.DownloadResult, rename b
 			// still exists and the download still succeeded.
 		}
 	}
-	if rename && path != "" {
-		// Single files leave the per-job dir for the shared dest
-		// (E1); album/collection outputs keep their job subdir.
-		path = moveOutOfJobDir(path, res.Track.ID)
-	}
+
 	if path != "" {
 		library.SharedIndex().Record(res.Track, path, size)
 		library.InvalidateTagPreviews()

@@ -485,10 +485,7 @@ func (s *Service) SetRecovering(ctx context.Context, chatID int64, reason string
 // PublishPlayback publishes an actual VC playback snapshot into the
 // group room and marks it active again (Parlay publish_playback).
 func (s *Service) PublishPlayback(ctx context.Context, chatID int64, pb Playback) error {
-	actual, err := CleanPlayback(pb, s.nowF())
-	if err != nil {
-		return err
-	}
+	actual := groupPlaybackSnapshot(pb, s.nowF())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, err := s.groupRecord(chatID)
@@ -791,16 +788,32 @@ func (s *Service) snapshot(rec *roomRecord, userID *int64, groupAuthority bool) 
 	if members == nil {
 		members = []Member{}
 	}
+	now := s.nowF()
+	playback := data.Playback
+	if rec.Kind == "group" {
+		// Remove transport details from records written by older versions
+		// before serving a snapshot or reflecting it into a live session.
+		playback = groupPlaybackSnapshot(playback, playback.ServerTime)
+		if playback.Status == "playing" && playback.Track != nil && playback.ServerTime > 0 {
+			playback.PositionSeconds += math.Max(0, now-playback.ServerTime)
+			if playback.Track.Duration != nil {
+				playback.PositionSeconds = math.Min(playback.PositionSeconds, *playback.Track.Duration)
+			}
+		}
+		playback.ServerTime = now
+	} else {
+		playback = Timeline(playback, now)
+	}
 	return &Snapshot{
 		ID: rec.ID, Kind: rec.Kind, OwnerID: rec.OwnerID, ChatID: rec.ChatID,
 		Revision: rec.Revision, State: rec.State, ExpiresAt: expiresOf(rec),
 		Settings:       SnapshotSettings{Settings: data.Settings, PasswordRequired: data.PasswordHash != ""},
 		Members:        members,
 		PendingReentry: pending,
-		Playback:       Timeline(data.Playback, s.nowF()),
+		Playback:       playback,
 		Permissions: Permissions{
 			ManageSettings: authority,
-			Queue:          canShared || data.Settings.QueueAll,
+			Queue:          rec.Kind == "personal" && (canShared || data.Settings.QueueAll),
 			Control:        canShared || (rec.Kind == "personal" && data.Settings.QueueAll && !data.Settings.OwnerLock),
 			Moderate:       canShared,
 			Close:          authority,
@@ -930,30 +943,48 @@ func YouTubeIDFromURL(raw string) string {
 	return candidate
 }
 
-// CleanPlayback validates a playback snapshot (Parlay _clean_playback).
-func CleanPlayback(pb Playback, now float64) (Playback, error) {
-	out := Playback{Status: pb.Status, PositionSeconds: math.Max(0, pb.PositionSeconds), ServerTime: now, Queue: []Track{}}
-	if out.Status != "idle" && out.Status != "playing" && out.Status != "paused" {
-		out.Status = "idle"
+// groupPlaybackSnapshot accepts metadata about authorized Telegram audio.
+// It is not a playback instruction: omit URLs, provider credentials, signed
+// artwork, local paths and any value that would start a browser YouTube player.
+func groupPlaybackSnapshot(pb Playback, now float64) Playback {
+	position := pb.PositionSeconds
+	if math.IsNaN(position) || math.IsInf(position, 0) || position < 0 {
+		position = 0
 	}
+	out := Playback{Status: "idle", PositionSeconds: position, ServerTime: now, Queue: []Track{}}
 	if pb.Track != nil {
-		t, err := CleanTrack(*pb.Track)
-		if err != nil {
-			return Playback{}, err
-		}
+		t := groupTrackMetadata(*pb.Track)
 		out.Track = &t
-	}
-	for i, q := range pb.Queue {
-		if i >= 100 {
-			break
+		if pb.Status == "playing" || pb.Status == "paused" {
+			out.Status = pb.Status
 		}
-		t, err := CleanTrack(q)
-		if err != nil {
-			return Playback{}, err
-		}
-		out.Queue = append(out.Queue, t)
 	}
-	return out, nil
+	for _, q := range pb.Queue[:min(100, len(pb.Queue))] {
+		out.Queue = append(out.Queue, groupTrackMetadata(q))
+	}
+	return out
+}
+
+func groupTrackMetadata(t Track) Track {
+	label := func(s string, limit int) string {
+		if strings.Contains(s, "://") || strings.HasPrefix(s, "/") || strings.Contains(s, "\\") {
+			return ""
+		}
+		return truncate(s, limit)
+	}
+	id := t.ID
+	if strings.ContainsAny(id, "/\\?#@") {
+		id = ""
+	}
+	title := label(t.Title, 500)
+	if title == "" {
+		title = "Telegram audio"
+	}
+	out := Track{ID: truncate(id, 200), Title: title, Artist: label(t.Artist, 200)}
+	if t.Duration != nil && !math.IsInf(*t.Duration, 0) && !math.IsNaN(*t.Duration) && *t.Duration > 0 {
+		out.Duration = t.Duration
+	}
+	return out
 }
 
 func playbackAnchor(pb Playback) string {

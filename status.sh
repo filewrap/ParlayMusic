@@ -4,8 +4,6 @@
 #   core:    PID alive? + GET /healthz on :8080
 #   ml:      PID alive? + UDS socket data/parlay-ml.sock (warn-only;
 #            down = ml.* engine_unavailable, playback unaffected).
-#   pot:     PID alive? + GET /ping on :4416 (optional; the backend
-#            degrades to tokenless resolves when it is down).
 #   slskd:   PID alive? + any HTTP response on :5030 (optional; shows
 #            SKIPPED when it is not enabled).
 # Exits 0 only when every required process (backend, core) is UP.
@@ -16,7 +14,6 @@ cd "$ROOT"
 
 BACKEND_SOCK="$ROOT/data/parlay-backend.sock"
 CORE_PORT="${PORT:-8080}"
-POT_PORT=4416
 SLSKD_PORT=5030
 
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
@@ -41,7 +38,7 @@ printf '%-12s %-6s %-8s %s\n' "SERVICE" "PORT" "STATUS" "DETAIL"
 ALL_UP=1
 
 # --- backend (UDS socket, no HTTP port) ---
-pid="$(cat "$ROOT/run/backend.pid" 2>/dev/null || true)"
+pid="$(python3 "$ROOT/scripts/service-pid.py" status "$ROOT/run/backend.pid" || true)"
 if pid_alive "$pid"; then
     if [ -S "$BACKEND_SOCK" ]; then status="UP"; detail="pid $pid, socket $BACKEND_SOCK";
     else status="DOWN"; ALL_UP=0; detail="pid $pid alive but no UDS socket at $BACKEND_SOCK"; fi
@@ -51,7 +48,7 @@ fi
 printf '%-12s %-6s %-8s %s\n' "backend" "-" "$status" "$detail"
 
 # --- core (HTTP :8080 /healthz) ---
-pid="$(cat "$ROOT/run/core.pid" 2>/dev/null || true)"
+pid="$(python3 "$ROOT/scripts/service-pid.py" status "$ROOT/run/core.pid" || true)"
 if pid_alive "$pid"; then
     hc="$(health_code "$CORE_PORT" "/healthz" 0)"
     case "$hc" in
@@ -66,7 +63,7 @@ fi
 
 # --- ml (warn-only; backend degrades ml.* when down) ---
 ML_SOCK="${PARLAY_ML_SOCKET:-$ROOT/data/parlay-ml.sock}"
-pid="$(cat "$ROOT/run/ml.pid" 2>/dev/null || true)"
+pid="$(python3 "$ROOT/scripts/service-pid.py" status "$ROOT/run/ml.pid" || true)"
 if pid_alive "$pid"; then
     if [ -S "$ML_SOCK" ]; then status="UP"; detail="pid $pid, socket $ML_SOCK";
     else status="DOWN"; detail="pid $pid alive but no UDS socket at $ML_SOCK"; fi
@@ -75,24 +72,11 @@ else
 fi
 printf '%-12s %-6s %-8s %s\n' "ml" "-" "$status" "$detail"
 
-# --- pot (optional; backend degrades to tokenless resolves when down) ---
-pid="$(cat "$ROOT/run/pot.pid" 2>/dev/null || true)"
-if pid_alive "$pid"; then
-    hc="$(health_code "$POT_PORT" "/ping" 0)"
-    case "$hc" in
-        UP*) status="UP" ;;
-        *)   status="DOWN" ;;
-    esac
-    printf '%-12s %-6s %-8s %s\n' "pot" "$POT_PORT" "$status" "pid $pid, $hc"
-else
-    printf '%-12s %-6s %-8s %s\n' "pot" "$POT_PORT" "DOWN" "not running (backend resolves without PO tokens)"
-fi
-
 # --- slskd (optional) ---
 if ! slskd_enabled; then
     printf '%-12s %-6s %-8s %s\n' "slskd" "$SLSKD_PORT" "SKIPPED" "opt-in, needs Soulseek account"
 else
-    pid="$(cat "$ROOT/run/slskd.pid" 2>/dev/null || true)"
+    pid="$(python3 "$ROOT/scripts/service-pid.py" status "$ROOT/run/slskd.pid" || true)"
     if pid_alive "$pid"; then
         hc="$(health_code "$SLSKD_PORT" "/" 1)"
         case "$hc" in

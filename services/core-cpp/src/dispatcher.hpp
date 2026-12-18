@@ -35,6 +35,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -47,6 +48,7 @@
 #include <thread>
 #include <vector>
 
+#include "chat_authorization.hpp"
 #include "config.hpp"
 #include "ipc.hpp"
 #include "rate_limiter.hpp"
@@ -258,6 +260,7 @@ public:
     // "administrator", "member", "restricted", "left", "kicked") or "".
     virtual std::string getChatMemberStatus(int64_t chat_id,
                                             int64_t user_id) = 0;
+    virtual MiniAppChatAccess miniAppAccess(int64_t, int64_t, bool) { return {}; }
     // getChatAdministrators -> ids of creator + administrators.
     virtual std::vector<int64_t> getChatAdministrators(int64_t chat_id) = 0;
     // getChat(id or @username) -> chat id, or 0.
@@ -469,6 +472,8 @@ public:
                       std::string& error_out) override;
     std::string getChatMemberStatus(int64_t chat_id,
                                     int64_t user_id) override;
+    MiniAppChatAccess miniAppAccess(int64_t chat_id, int64_t user_id,
+                                  bool for_send) override;
     std::vector<int64_t> getChatAdministrators(int64_t chat_id) override;
     int64_t getChatId(const std::string& username_or_id) override;
     bool deleteMessage(int64_t chat_id, int64_t message_id) override;
@@ -609,6 +614,7 @@ public:
     Dispatcher(const Config& cfg, TelegramSender& tg, IpcClient& ipc,
                Store& store, TdLibClient& assistant, RateLimiter& limiter,
                const std::string& bot_username);
+    ~Dispatcher();
 
     // Handle one incoming message. Non-commands and denied commands are
     // answered (or ignored) here, never by the caller.
@@ -1806,6 +1812,10 @@ private:
              std::chrono::steady_clock::time_point>> spam_denials_;
     std::atomic<bool> bg_stop_{false};
     std::thread bg_thread_;
+    WorkerGroup workers_;
+    std::mutex worker_wait_mu_;
+    std::condition_variable worker_wait_cv_;
+    bool waitForShutdown(std::chrono::seconds duration);
 };
 
 }  // namespace parlay

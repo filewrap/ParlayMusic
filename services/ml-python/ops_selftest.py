@@ -49,13 +49,10 @@ def main() -> None:
     set_registry("prod", "run-a", "vA", 0.5)
     set_registry("prod", "run-b", "vB", 0.6)
     r1 = rollback_prod()
-    assert r1["status"] in ("noop", "rolled-back"), r1
-    if r1["status"] == "rolled-back":
-        r2 = rollback_prod()
-        assert r2["status"] == "rolled-back" and r2["to_run"] == r1["from_run"], (r1, r2)
-        print("rollback ok: went and returned:", r1["to_run"], "->", r2["to_run"])
-    else:
-        print("rollback ok (noop, single prod entry):", r1["reason"])
+    assert r1["status"] == "blocked" and r1["missing_files"], r1
+    from trainer.engine import get_registry
+    assert get_registry()["run_id"] == "run-b"
+    print("rollback ok: missing artifact refused, existing production retained")
 
     # 5. MCP handshake without loading models.
     sys.path.insert(0, ".")

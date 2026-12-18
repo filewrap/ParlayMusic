@@ -113,7 +113,7 @@ def build_interaction_frame(alpha: float = IMPLICIT_ALPHA,
     with get_conn(DB_FEEDBACK) as conn:
         try:
             rows = conn.execute(
-                "SELECT user_id, song_id, signal, created_at, rec_session_id FROM feedback"
+                "SELECT user_id, song_id, signal, created_at, rec_session_id FROM feedback ORDER BY created_at, id"
             ).fetchall()
         except Exception:
             rows = []
@@ -142,7 +142,7 @@ def build_interaction_frame(alpha: float = IMPLICIT_ALPHA,
     with get_conn(DB_HISTORY) as conn:
         try:
             rows = conn.execute(
-                "SELECT user_id, song_id, completion_pct, started_at, source FROM listens"
+                "SELECT user_id, song_id, completion_pct, started_at, source FROM listens ORDER BY started_at DESC, id DESC"
             ).fetchall()
         except Exception:
             rows = []
@@ -169,7 +169,7 @@ def build_interaction_frame(alpha: float = IMPLICIT_ALPHA,
             "plan_reward": plan_r,
             "confidence": c,
             "timestamp": ts,
-            "source": "listen",
+            "source": "listen", "completion_pct": pct,
         }
 
     out = sorted(frame.values(), key=lambda d: d["timestamp"])

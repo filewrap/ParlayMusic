@@ -9,6 +9,7 @@ so runs are comparable.
 """
 
 import hashlib
+import json
 import logging
 import time
 
@@ -53,15 +54,13 @@ def temporal_split(frame: list[dict], leave_last_n: int = 5,
             valid.append(d)
         else:
             train.append(d)
-    # Guard: never return empty train when data exists.
-    if not train and valid:
-        train = valid[: max(1, len(valid) // 2)]
-    if not valid and train:
-        valid = train[-max(1, len(train) // 5):]
-
+    # Insufficient history is a reason not to train/promote, never to copy
+    # examples into both sides of a split.
     h = hashlib.sha256()
-    for d in ordered:
-        h.update(f"{d['user_id']}|{d['song_id']}|{d['timestamp']:.0f}".encode())
+    for row in ordered:
+        h.update((json.dumps([row["user_id"], row["song_id"], row["timestamp"],
+                              row["plan_reward"], row.get("source")],
+                             separators=(",", ":")) + "\n").encode())
     fp = {
         "cutoff_ts": cutoff,
         "leave_last_n": leave_last_n,
@@ -72,6 +71,30 @@ def temporal_split(frame: list[dict], leave_last_n: int = 5,
     logger.info("Temporal split: train=%d valid=%d cutoff=%.0f leave_last=%d hash=%s",
                 len(train), len(valid), cutoff, leave_last_n, fp["frame_hash"])
     return train, valid, fp
+
+
+def fit_tune_holdout(frame):
+    """Strict wall-clock split. Identical timestamps never straddle a boundary."""
+    ordered = sorted(frame, key=lambda row: (float(row["timestamp"]),
+                                              int(row["user_id"]), str(row["song_id"])))
+    stamps = sorted({float(row["timestamp"]) for row in ordered})
+    if len(stamps) < 3:
+        return ordered, [], [], {"cutoff_ts": 0, "leave_last_n": 0, "frame_hash": "insufficient",
+                                 "n_train": len(ordered), "n_valid": 0}
+    i = min(max(1, int(.7 * len(stamps))), len(stamps)-2)
+    j = min(max(i+1, int(.85 * len(stamps))), len(stamps)-1)
+    fit = [row for row in ordered if row["timestamp"] < stamps[i]]
+    tune = [row for row in ordered if stamps[i] <= row["timestamp"] < stamps[j]]
+    hold = [row for row in ordered if stamps[j] <= row["timestamp"]]
+    digest = hashlib.sha256()
+    for part, rows in enumerate((fit, tune, hold)):
+        for r in rows:
+            digest.update((json.dumps([part, r["user_id"], r["song_id"], r["timestamp"],
+                                       r["plan_reward"], r.get("source")],
+                                      separators=(",", ":")) + "\n").encode())
+    return fit, tune, hold, {"cutoff_ts": stamps[j], "fit_cutoff_ts": stamps[i],
+                             "leave_last_n": 0, "frame_hash": digest.hexdigest(),
+                             "n_train": len(fit), "n_tune":len(tune), "n_valid":len(hold)}
 
 
 def save_fingerprint(run_id: str, fp: dict) -> None:

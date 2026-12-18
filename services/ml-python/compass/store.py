@@ -214,8 +214,12 @@ class CompassStore:
 
     def training_rows(self) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
         with self.connect() as db:
-            tracks = list(db.execute("SELECT * FROM tracks ORDER BY track_id"))
-            events = list(db.execute("SELECT * FROM events ORDER BY created_at, event_id"))
+            # Preserve historical discovery records for audit, but do not
+            # derive models from the retired official chart metadata feed.
+            source = "youtube_data_api_v3_music_chart"
+            tracks = list(db.execute("SELECT * FROM tracks WHERE source != ? ORDER BY track_id", (source,)))
+            events = list(db.execute("""SELECT e.* FROM events e JOIN tracks t ON t.track_id=e.track_id
+                                     WHERE t.source != ? ORDER BY e.created_at, e.event_id""", (source,)))
         return tracks, events
 
     def claim_job(self, job_type: str, slot: str) -> bool:

@@ -24,10 +24,7 @@ MODELS_DIR = ML_ROOT / "checkpoints"
 LOGS_DIR = ML_ROOT / "logs"
 SOCKET_PATH = Path(os.environ.get("PARLAY_ML_SOCKET", str(STACK_DATA_DIR / "parlay-ml.sock"))).expanduser()
 # External binaries / optional integrations: config, never host paths.
-YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
 FFMPEG_BIN = os.environ.get("FFMPEG_BIN", "ffmpeg")
-APIYT_CORE_PATH = os.environ.get("PARLAY_ML_APIYT_CORE", "").strip()  # opt-in only
-AUDIO_COOKIES = os.environ.get("AUDIO_COOKIES", "").strip()
 CHECKPOINT_KEEP = int(os.environ.get("PARLAY_ML_CHECKPOINT_KEEP", "3"))
 # Scrape is discovery only (catalog truth = backend catalog.upsert);
 # PARLAY_ML_DISCOVERY=0 disables the scrape jobs entirely.

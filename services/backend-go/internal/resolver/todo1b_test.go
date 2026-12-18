@@ -106,16 +106,16 @@ func (s *todo1bStub) Search(ctx context.Context, q string, limit int) ([]Track, 
 
 func TestResolveSingleflightAndNegative(t *testing.T) {
 	reg := NewRegistry()
-	stub := &todo1bStub{src: SourceYouTube, delay: 50 * time.Millisecond,
+	stub := &todo1bStub{src: SourceNavidrome, delay: 50 * time.Millisecond,
 		err: errors.New("no results for query")}
-	reg.resolvers[SourceYouTube] = stub
+	reg.resolvers[SourceNavidrome] = stub
 	c, _ := testCache(t)
 	reg.SetCache(c)
 	done := make(chan error, 8)
 	for i := 0; i < 8; i++ {
 		go func() {
 			_, err := reg.Resolve(context.Background(),
-				"https://www.youtube.com/watch?v=abcdefghijk")
+				"navidrome:library-song")
 			done <- err
 		}()
 	}
@@ -129,7 +129,7 @@ func TestResolveSingleflightAndNegative(t *testing.T) {
 	}
 	// Second resolve served from negative cache, no new call.
 	_, _ = reg.Resolve(context.Background(),
-		"https://www.youtube.com/watch?v=abcdefghijk")
+		"navidrome:library-song")
 	if stub.calls.Load() != 1 {
 		t.Fatalf("negative cache not served: calls=%d", stub.calls.Load())
 	}

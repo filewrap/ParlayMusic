@@ -21,9 +21,9 @@ package ml
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -44,14 +44,18 @@ type Broker struct {
 	st         *store.Store
 	server     *uds.Server
 
-	mu      sync.Mutex
-	conn    net.Conn
-	pending map[int64]chan mlResponse
-	nextID  atomic.Int64
-	flushCh chan struct{}
+	mu        sync.Mutex
+	conn      net.Conn
+	pending   map[int64]chan mlResponse
+	nextID    atomic.Int64
+	flushCh   chan struct{}
+	writeGate chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	workers   sync.WaitGroup
+	closed    bool
 	// compassHandler receives CompassDelivery events (set by
-	// internal/compass via SetEventHandler); nil = emit to core
-	// raw (compass broker not registered).
+	// internal/compass via SetEventHandler). Unregistered notices are not delivered.
 	compassHandler func(event string, data json.RawMessage)
 	// gate is the shared recommendation-push cooldown (step 7):
 	// RecReady and CompassDelivery arbitrate through one window.
@@ -67,25 +71,44 @@ type mlResponse struct {
 
 // New builds a broker; Start launches the outbox flusher.
 func New(socketPath string, st *store.Store, server *uds.Server) *Broker {
-	return &Broker{socketPath: socketPath, st: st, server: server,
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Broker{ctx: ctx, cancel: cancel, writeGate: make(chan struct{}, 1), socketPath: socketPath, st: st, server: server,
 		pending: map[int64]chan mlResponse{}, flushCh: make(chan struct{}, 1),
 		gate: pushgate.Shared()}
 }
 
 // Start drains the outbox now and every 5s (ML may come up later).
 func (b *Broker) Start(ctx context.Context) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.workers.Add(1)
+	b.mu.Unlock()
 	go func() {
+		defer b.workers.Done()
+		ctx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(b.ctx, cancel)
+		defer cancel()
+		defer stop()
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
-		b.Flush(ctx)
-		b.FlushSharedFeedback(ctx)
+		tick := func() {
+			// Establish an event subscription even when there are no outbox records.
+			if _, err := b.ensureConn(ctx); err != nil {
+				return
+			}
+			b.Flush(ctx)
+			b.FlushSharedFeedback(ctx)
+		}
+		tick()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				b.Flush(ctx)
-				b.FlushSharedFeedback(ctx)
+				tick()
 			case <-b.flushCh:
 				b.Flush(ctx)
 			}
@@ -115,18 +138,35 @@ func (b *Broker) Connected() bool {
 	return b.conn != nil
 }
 
-func (b *Broker) ensureConn() (net.Conn, error) {
+// Close cancels background work, tears down pending calls and waits before the store closes.
+func (b *Broker) Close() {
+	b.cancel()
+	b.mu.Lock()
+	b.closed = true
+	conn := b.conn
+	b.mu.Unlock()
+	if conn != nil {
+		b.dropConn(conn)
+	}
+	b.workers.Wait()
+}
+
+func (b *Broker) ensureConn(ctx context.Context) (net.Conn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed || ctx.Err() != nil {
+		return nil, context.Canceled
+	}
 	if b.conn != nil {
 		return b.conn, nil
 	}
-	conn, err := net.DialTimeout("unix", b.socketPath, 2*time.Second)
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", b.socketPath)
 	if err != nil {
 		return nil, err
 	}
 	b.conn = conn
-	go b.readLoop(conn)
+	b.workers.Add(1)
+	go func() { defer b.workers.Done(); b.readLoop(conn) }()
 	return conn, nil
 }
 
@@ -144,6 +184,27 @@ func (b *Broker) dropConn(conn net.Conn) {
 }
 
 func (b *Broker) readLoop(conn net.Conn) {
+	// Never run a callback on the only goroutine that can read its reply.
+	// Keep ordering; if the consumer is overloaded terminate the subscription
+	// rather than deadlock request/response traffic or grow an unbounded queue.
+	type notice struct {
+		name string
+		chat int64
+		data json.RawMessage
+	}
+	events := make(chan notice, 64)
+	var worker sync.WaitGroup
+	worker.Add(1)
+	go func() {
+		defer worker.Done()
+		for e := range events {
+			if b.ctx.Err() != nil {
+				return
+			}
+			b.onEvent(e.name, e.chat, e.data)
+		}
+	}()
+	defer func() { close(events); worker.Wait() }()
 	for {
 		raw, err := uds.ReadFrame(conn)
 		if err != nil {
@@ -179,7 +240,13 @@ func (b *Broker) readLoop(conn net.Conn) {
 				ch <- r
 			}
 		case "event":
-			b.onEvent(frame.Event, frame.ChatID, frame.Data)
+			select {
+			case events <- notice{frame.Event, frame.ChatID, frame.Data}:
+			default:
+				log.Print("ml: event queue saturated; reconnecting subscription")
+				b.dropConn(conn)
+				return
+			}
 		}
 	}
 }
@@ -195,8 +262,8 @@ func (b *Broker) onEvent(event string, chatID int64, data json.RawMessage) {
 			// Compass broker mints +/- tokens + consent-gates,
 			// then emits to core itself.
 			handler(event, data)
-			return
 		}
+		return // never bypass consent logic if the consumer is not registered
 	}
 	var payload map[string]any
 	_ = json.Unmarshal(data, &payload)
@@ -213,7 +280,10 @@ func (b *Broker) onEvent(event string, chatID int64, data json.RawMessage) {
 			log.Printf("ml: RecReady for %d suppressed by shared push cooldown", int64(uid))
 			return
 		}
-		b.enrichItems(payload)
+		if err := b.enrichItems(payload); err != nil {
+			log.Printf("ml: could not prepare recommendation: %v", err)
+			return
+		}
 	}
 	if cid, ok := payload["chat_id"].(float64); ok && cid != 0 {
 		chatID = int64(cid)
@@ -227,28 +297,61 @@ func (b *Broker) onEvent(event string, chatID int64, data json.RawMessage) {
 // Call sends one action to ml-python. Connection failure maps to
 // engine_unavailable; ML error codes pass through.
 func (b *Broker) Call(ctx context.Context, action string, payload any) (json.RawMessage, error) {
-	conn, err := b.ensureConn()
-	if err != nil {
-		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable,
-			"ml-python unavailable: "+err.Error())
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
 	}
+	unavailable := func(err error) error {
+		return uds.NewHandlerError(uds.ErrEngineUnavailable, "ml-python unavailable: "+err.Error())
+	}
+	deadline, _ := ctx.Deadline()
 	id := b.nextID.Add(1)
+	frame, err := json.Marshal(map[string]any{"type": "request", "request_id": id, "action": action, "deadline_ms": max(1, time.Until(deadline).Milliseconds()), "payload": payload})
+	if err != nil {
+		return nil, uds.NewHandlerError(uds.ErrBadRequest, "invalid ML request payload")
+	}
+	select {
+	case b.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, unavailable(ctx.Err())
+	case <-b.ctx.Done():
+		return nil, unavailable(b.ctx.Err())
+	}
 	ch := make(chan mlResponse, 1)
-	b.mu.Lock()
-	b.pending[id] = ch
-	b.mu.Unlock()
-	rawPayload, _ := json.Marshal(payload)
-	frame, _ := json.Marshal(map[string]any{
-		"type": "request", "request_id": id, "action": action,
-		"deadline_ms": 25000, "payload": json.RawMessage(rawPayload),
-	})
-	b.mu.Lock()
-	werr := uds.WriteFrame(conn, frame)
-	b.mu.Unlock()
-	if werr != nil {
-		b.dropConn(conn)
-		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable,
-			"ml-python write failed: "+werr.Error())
+	writeErr := func() error {
+		defer func() { <-b.writeGate }()
+		conn, err := b.ensureConn(ctx)
+		if err != nil {
+			return err
+		}
+		b.mu.Lock()
+		if b.closed || b.conn != conn {
+			b.mu.Unlock()
+			return net.ErrClosed
+		}
+		b.pending[id] = ch
+		b.mu.Unlock()
+		if err = conn.SetWriteDeadline(deadline); err != nil {
+			b.dropConn(conn)
+			return err
+		}
+		// An explicit cancel can arrive earlier than its deadline.
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() { _ = conn.SetWriteDeadline(time.Now()); close(done) })
+		err = uds.WriteFrame(conn, frame)
+		if !stop() {
+			<-done
+		}
+		if err != nil {
+			b.dropConn(conn)
+			return err
+		}
+		_ = conn.SetWriteDeadline(time.Time{})
+		return nil
+	}()
+	if writeErr != nil {
+		return nil, unavailable(writeErr)
 	}
 	select {
 	case r := <-ch:
@@ -281,7 +384,15 @@ func (b *Broker) Flush(ctx context.Context) {
 		_, err := b.Call(callCtx, e.Action, json.RawMessage(e.Payload))
 		cancel()
 		if err != nil {
-			break // ML down or rejecting: keep order, retry later
+			var he *uds.HandlerError
+			if errors.As(err, &he) && (he.Code == uds.ErrBadRequest || he.Code == uds.ErrNotFound) {
+				if err := b.st.QuarantineMl(e.EventID); err != nil {
+					break
+				}
+				log.Printf("ml: isolated rejected outbox record %s (%s)", e.EventID, he.Code)
+				continue
+			}
+			break // transient: keep order, retry later
 		}
 		acked = append(acked, e.EventID)
 	}
@@ -326,26 +437,27 @@ func isSeedID(id string) bool {
 func trackPayload(t model.Track) map[string]any {
 	return map[string]any{
 		"id": CanonicalTrackID(t), "source": t.Source, "title": t.Title,
-		"artist": t.Artist, "duration_sec": t.DurationSec, "url": t.URL,
+		"artist": t.Artist, "duration_sec": t.DurationSec, "url": model.PublicTrackURL(t.URL),
 		"thumbnail": t.Thumbnail, "is_live": t.IsLive,
 	}
 }
 
-func (b *Broker) enqueue(action string, payload any) {
+func (b *Broker) enqueue(action string, payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return err
 	}
 	if err := b.st.EnqueueMl(newEventID(), action, raw); err != nil {
 		log.Printf("ml: outbox enqueue %s: %v", action, err)
-		return
+		return err
 	}
 	b.kick()
+	return nil
 }
 
 // RecordStarted queues catalog.upsert + TrackStarted.
 func (b *Broker) RecordStarted(chatID int64, t model.Track, requestedBy int64, source string) {
-	if isSeedID(CanonicalTrackID(t)) {
+	if t.ID == "" || isSeedID(t.ID) || isSeedID(CanonicalTrackID(t)) {
 		return
 	}
 	b.enqueue("catalog.upsert", map[string]any{"tracks": []any{trackPayload(t)}})
@@ -358,7 +470,7 @@ func (b *Broker) RecordStarted(chatID int64, t model.Track, requestedBy int64, s
 
 // RecordAdvanced queues TrackAdvanced for the new front track.
 func (b *Broker) RecordAdvanced(chatID int64, t model.Track, requestedBy int64, previousID string) {
-	if isSeedID(CanonicalTrackID(t)) {
+	if t.ID == "" || isSeedID(t.ID) || isSeedID(CanonicalTrackID(t)) {
 		return
 	}
 	b.enqueue("interaction.record", map[string]any{"events": []any{map[string]any{
@@ -371,7 +483,7 @@ func (b *Broker) RecordAdvanced(chatID int64, t model.Track, requestedBy int64, 
 // RecordEnded queues TrackEnded with completion inputs. Reason is
 // natural|skip|stop|loop_replay|autoplay_pick|queue_remove|call_ended.
 func (b *Broker) RecordEnded(chatID int64, t model.Track, requestedBy, positionSec int64, reason string) {
-	if isSeedID(CanonicalTrackID(t)) {
+	if t.ID == "" || isSeedID(t.ID) || isSeedID(CanonicalTrackID(t)) {
 		return
 	}
 	b.enqueue("interaction.record", map[string]any{"events": []any{map[string]any{
@@ -393,25 +505,50 @@ type recItem struct {
 	CreatedAt int64          `json:"created_at"`
 }
 
-func (b *Broker) mintToken(item map[string]any, sessionID string, userID, chatID int64) string {
+const recTokenTTL = 24 * time.Hour
+
+func (b *Broker) mintToken(item map[string]any, sessionID string, userID, chatID int64) (string, error) {
+	if userID == 0 {
+		return "", fmt.Errorf("missing recommendation owner")
+	}
+	var key [8]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(key[:])
 	track, _ := item["track"].(map[string]any)
-	seed := fmt.Sprintf("%s|%s|%d|%d", sessionID, track["id"], userID, time.Now().UnixNano())
-	sum := sha256.Sum256([]byte(seed))
-	token := hex.EncodeToString(sum[:])[:16]
 	why, _ := item["why_text"].(string)
-	raw, _ := json.Marshal(recItem{Track: track, SessionID: sessionID,
-		WhyText: why, UserID: userID, ChatID: chatID, CreatedAt: time.Now().Unix()})
-	_ = b.st.PutMlRec(token, raw)
-	return token
+	raw, err := json.Marshal(recItem{Track: track, SessionID: sessionID, WhyText: why, UserID: userID, ChatID: chatID, CreatedAt: time.Now().Unix()})
+	if err != nil {
+		return "", err
+	}
+	return token, b.st.PutMlRec(token, raw)
 }
 
-func (b *Broker) resolveToken(token string) (*recItem, bool) {
-	raw, ok := b.st.GetMlRec(token)
-	if !ok {
+func numericID(v any) int64 {
+	switch id := v.(type) {
+	case int64:
+		return id
+	case float64:
+		if id != float64(int64(id)) {
+			return 0
+		}
+		return int64(id)
+	case int:
+		return int64(id)
+	}
+	return 0
+}
+
+func (b *Broker) resolveToken(token string, payload map[string]any) (*recItem, bool) {
+	if len(token) != 16 {
 		return nil, false
 	}
+	raw, ok := b.st.GetMlRec(token)
 	var item recItem
-	if err := json.Unmarshal(raw, &item); err != nil {
+	if !ok || json.Unmarshal(raw, &item) != nil || item.UserID == 0 ||
+		item.UserID != numericID(payload["user_id"]) || (item.ChatID != 0 && item.ChatID != numericID(payload["chat_id"])) ||
+		time.Since(time.Unix(item.CreatedAt, 0)) >= recTokenTTL {
 		return nil, false
 	}
 	return &item, true
@@ -420,17 +557,11 @@ func (b *Broker) resolveToken(token string) (*recItem, bool) {
 // enrichItems validates/hydrates rec items in-place: seed and
 // non-playable rows dropped, youtube discovery rows get a watch
 // URL, every survivor gets a callback token.
-func (b *Broker) enrichItems(payload map[string]any) {
+func (b *Broker) enrichItems(payload map[string]any) error {
 	items, _ := payload["items"].([]any)
 	sessionID, _ := payload["session_id"].(string)
-	userID := int64(0)
-	if v, ok := payload["user_id"].(float64); ok {
-		userID = int64(v)
-	}
-	chatID := int64(0)
-	if v, ok := payload["chat_id"].(float64); ok {
-		chatID = int64(v)
-	}
+	userID := numericID(payload["user_id"])
+	chatID := numericID(payload["chat_id"])
 	out := []any{}
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
@@ -439,15 +570,22 @@ func (b *Broker) enrichItems(payload map[string]any) {
 		if id == "" || isSeedID(id) || !strings.Contains(id, ":") {
 			continue
 		}
-		if url, _ := track["url"].(string); url == "" &&
+		rawURL, _ := track["url"].(string)
+		track["url"] = model.PublicTrackURL(rawURL)
+		if track["url"] == "" &&
 			strings.HasPrefix(id, "youtube:") {
 			track["url"] = "https://www.youtube.com/watch?v=" +
 				strings.TrimPrefix(id, "youtube:")
 		}
-		item["token"] = b.mintToken(item, sessionID, userID, chatID)
+		token, err := b.mintToken(item, sessionID, userID, chatID)
+		if err != nil {
+			return err
+		}
+		item["token"] = token
 		out = append(out, item)
 	}
 	payload["items"] = out
+	return nil
 }
 
 // --- shared feedback (Compass feedback_outbox -> Parlay-ML) --------
@@ -510,6 +648,10 @@ func (b *Broker) FlushSharedFeedback(ctx context.Context) {
 // two rankers each see the tap once, in their own vocabulary, with
 // distinct event_ids (room eventID vs eventID+"-ml").
 func (b *Broker) RecordRoomAction(userID int64, action, trackID, title, artist, sourceURL, eventID string) {
+	src, _, ok := strings.Cut(trackID, ":")
+	if !ok {
+		src = "youtube"
+	}
 	kind := "RoomQueueAdd"
 	if action == "force_play" {
 		kind = "RoomForcePlay"
@@ -520,7 +662,7 @@ func (b *Broker) RecordRoomAction(userID int64, action, trackID, title, artist, 
 		"track_id": trackID, "play_source": "listenroom",
 		"track": map[string]any{
 			"id": trackID, "title": title, "artist": artist,
-			"url": sourceURL, "source": "youtube",
+			"url": model.PublicTrackURL(sourceURL), "source": src,
 		},
 	}}})
 }

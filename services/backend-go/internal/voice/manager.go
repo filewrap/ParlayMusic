@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -639,13 +638,7 @@ func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts 
 // fetched (the body streams; a non-2xx status is an error), any
 // other path is opened as a local file.
 //
-// A YouTube signed URL 403s for a few seconds after it is issued —
-// the videoplayback edge's signature check lags the player API's
-// response. The play path opens the URL 2-4s after resolve (the join
-// handshake runs first), so the first attempt can still land inside
-// the window. A 403 is therefore retried with a 2s backoff (up to
-// 4 retries, ~8s worst case; the URL is valid for hours) before
-// surfacing as an error.
+// Access denials are terminal. Do not replay a request to get past them.
 //
 // The returned body is validated before the DSP ever sees it
 // (queue-port Tier 2, item 15 — the streaming twin of the
@@ -728,20 +721,15 @@ type hlsReader struct {
 	base   string
 	segs   []string
 	seen   map[string]bool
-	cur    io.ReadCloser
+	cur    io.ReadCloser // accessed only by the Read goroutine
 	live   bool
-	closed bool
+	ctx context.Context
+	cancel context.CancelFunc
 }
 
 func fetchPlaylist(ctx context.Context, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
+	resp, err := getMedia(ctx, url, 0)
+	if err != nil { return "", err }
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("hls playlist HTTP %d", resp.StatusCode)
@@ -798,12 +786,14 @@ func openHLS(ctx context.Context, source string) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("hls: no segments in %s", streamURLShort(source))
 	}
 	log.Printf("voice: hls %s %d segments live=%v", streamURLShort(source), len(segs), live)
-	return &hlsReader{base: source, segs: segs, seen: map[string]bool{}, live: live}, nil
+	// Initial handshake observes ctx; subsequent playback belongs to this reader.
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return &hlsReader{base: source, segs: segs, seen: map[string]bool{}, live: live, ctx: life, cancel: cancel}, nil
 }
 
 func (h *hlsReader) Read(p []byte) (int, error) {
 	for {
-		if h.closed {
+		if h.ctx.Err() != nil {
 			return 0, io.ErrClosedPipe
 		}
 		if h.cur == nil {
@@ -811,26 +801,27 @@ func (h *hlsReader) Read(p []byte) (int, error) {
 				if !h.live {
 					return 0, io.EOF
 				}
-				time.Sleep(2 * time.Second)
-				body, err := fetchPlaylist(context.Background(), h.base)
+				select { case <-h.ctx.Done(): return 0,io.ErrClosedPipe; case <-time.After(2*time.Second): }
+				body, err := fetchPlaylist(h.ctx, h.base)
 				if err != nil {
 					return 0, err
 				}
 				_, segs, live := parseHLS(body, h.base)
 				h.live = live
-				for _, s := range segs {
-					if !h.seen[s] {
-						h.segs = append(h.segs, s)
-					}
+				window := make(map[string]bool, len(segs))
+				for _, segment := range segs {
+					if !h.seen[segment] { h.segs = append(h.segs, segment) }
+					window[segment] = h.seen[segment]
 				}
+				h.seen = window
 				continue
 			}
 			seg := h.segs[0]
 			h.segs = h.segs[1:]
 			h.seen[seg] = true
-			resp, err := http.Get(seg)
+			resp, err := getMedia(h.ctx, seg, 0)
 			if err != nil {
-				continue
+				return 0, err
 			}
 			if resp.StatusCode != 200 {
 				_ = resp.Body.Close()
@@ -852,16 +843,14 @@ func (h *hlsReader) Read(p []byte) (int, error) {
 }
 
 func (h *hlsReader) Close() error {
-	h.closed = true
-	if h.cur != nil {
-		return h.cur.Close()
-	}
+	h.cancel() // also unblocks reads and closes an in-flight response body
 	return nil
 }
 
 // WarmAudioCache downloads a stream URL into the persistent audio
 // cache in background (autoplay prefetch while current plays).
 func WarmAudioCache(source string) {
+	if allowedMediaURL(source) != nil { return }
 	cp := audioCachePath(source)
 	if cp != "" && audioCacheValid(cp) {
 		return
@@ -875,14 +864,8 @@ func WarmAudioCache(source string) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-		if err != nil {
-			return
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != 200 {
-			return
-		}
+		resp, err := getMedia(ctx, source, 0)
+		if err != nil { return }
 		defer resp.Body.Close()
 		tmp, err := os.CreateTemp("", "parlay-warm-*")
 		if err != nil {
@@ -905,6 +888,7 @@ func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 
 func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		if err:=allowedMediaURL(source); err!=nil { return nil,err }
 		if strings.Contains(strings.ToLower(source), ".m3u8") {
 			hls, herr := openHLS(ctx, source)
 			if herr != nil {
@@ -927,42 +911,9 @@ func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.Rea
 		// the request context (own 10m cap); the returned reader's
 		// Close cancels it.
 		spoolCtx, spoolCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
-		var resp *http.Response
-		for attempt := 0; ; attempt++ {
-			req, err := http.NewRequestWithContext(spoolCtx, http.MethodGet, source, nil)
-			if err != nil {
-				spoolCancel()
-				return nil, fmt.Errorf("open stream URL: %w", err)
-			}
-			if offsetBytes > 0 {
-				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offsetBytes))
-			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-			if u, perr := url.Parse(source); perr == nil && (strings.HasSuffix(u.Hostname(), "music.126.net") || strings.HasSuffix(u.Hostname(), "music.163.com")) {
-				req.Header.Set("Referer", "https://music.163.com/")
-			}
-			resp, err = http.DefaultClient.Do(req)
-			if err != nil {
-				spoolCancel()
-				return nil, fmt.Errorf("open stream URL: %w", err)
-			}
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return validateMediaStream(ctx, resp.Body, source, spoolCancel)
-			}
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusForbidden || attempt >= 4 {
-				log.Printf("voice: open stream URL: HTTP %d (%s)", resp.StatusCode, streamURLShort(source))
-				spoolCancel()
-				return nil, fmt.Errorf("open stream URL: HTTP %d", resp.StatusCode)
-			}
-			log.Printf("voice: open stream URL: HTTP 403 on fresh signed URL, retry %d/4 in 2s", attempt+1)
-			select {
-			case <-ctx.Done():
-				spoolCancel()
-				return nil, fmt.Errorf("open stream URL: %w", ctx.Err())
-			case <-time.After(2 * time.Second):
-			}
-		}
+		resp, err := getMedia(spoolCtx, source, offsetBytes)
+		if err != nil { spoolCancel(); return nil, err }
+		return validateMediaStream(ctx, resp.Body, source, spoolCancel)
 	}
 	f, err := os.Open(source)
 	if err != nil {
@@ -1273,10 +1224,8 @@ func (f *temporaryAudioFile) Close() error {
 // itag/ip query params that identify the signed format.
 func streamURLShort(source string) string {
 	u, err := url.Parse(source)
-	if err != nil {
-		return source[:min(len(source), 80)]
-	}
-	return fmt.Sprintf("%s itag=%s ip=%s", u.Host, u.Query().Get("itag"), u.Query().Get("ip"))
+	if err != nil { return "media source" }
+	return u.Hostname()
 }
 
 // PlayStream starts playback of a pre-buffered stream (the
@@ -1410,6 +1359,13 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	var first frameRes
 	select {
 	case first = <-resCh:
+		if ctx.Err() != nil {
+			_ = stream.Close()
+			return ctx.Err()
+		}
+	case <-ctx.Done():
+		_ = stream.Close()
+		return ctx.Err()
 	case <-time.After(20 * time.Second):
 		_ = stream.Close()
 		return fmt.Errorf("voice: play stream chat %d: first frame timeout", chatID)

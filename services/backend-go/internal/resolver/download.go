@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -79,6 +80,27 @@ func downloadHTTP(ctx context.Context, track Track, destDir, name, url, runID st
 
 // downloadHTTPWithHeaders is downloadHTTP with extra request headers.
 func downloadHTTPWithHeaders(ctx context.Context, track Track, destDir, name, url, runID string, headers map[string]string, onProgress ProgressFunc) (DownloadResult, error) {
+	client := httpClient(180 * time.Second)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if isYouTubeMediaURL(req.URL.String()) {
+			return ErrYouTubePlayerOnly
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("too many media redirects")
+		}
+		return nil
+	}
+	return downloadHTTPClient(ctx, track, destDir, name, url, runID, headers, onProgress, client)
+}
+
+func downloadHTTPClient(ctx context.Context, track Track, destDir, name, url, runID string, headers map[string]string, onProgress ProgressFunc, client *http.Client) (DownloadResult, error) {
+	if IsYouTubeMedia(track) || isYouTubeMediaURL(url) {
+		return DownloadResult{}, YouTubePlaybackError(track.URL)
+	}
+	if name == "" || filepath.Base(name) != name || name == "." || name == ".." {
+		return DownloadResult{}, fmt.Errorf("invalid output filename")
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return DownloadResult{}, err
@@ -87,22 +109,29 @@ func downloadHTTPWithHeaders(ctx context.Context, track Track, destDir, name, ur
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := httpClient(180 * time.Second).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return DownloadResult{}, fmt.Errorf("download failed: %w", err)
+		if ctx.Err() != nil {
+			return DownloadResult{}, ctx.Err()
+		}
+		if errors.Is(err, ErrYouTubePlayerOnly) {
+			return DownloadResult{}, ErrYouTubePlayerOnly
+		}
+		return DownloadResult{}, fmt.Errorf("download request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return DownloadResult{}, fmt.Errorf("download: HTTP %d from %s", resp.StatusCode, url)
+		return DownloadResult{}, fmt.Errorf("download: HTTP %d", resp.StatusCode)
 	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return DownloadResult{}, err
 	}
 	destPath := filepath.Join(destDir, name)
-	fh, err := os.Create(destPath)
+	fh, err := os.CreateTemp(destDir, ".parlay-part-*")
 	if err != nil {
 		return DownloadResult{}, err
 	}
+	defer os.Remove(fh.Name())
 	defer fh.Close()
 	start := time.Now()
 	var total int64 = -1
@@ -139,12 +168,24 @@ func downloadHTTPWithHeaders(ctx context.Context, track Track, destDir, name, ur
 			written += int64(n)
 			report("downloading", written)
 		}
-		if rerr != nil {
+		if rerr == io.EOF {
 			break
+		}
+		if rerr != nil {
+			return DownloadResult{}, fmt.Errorf("media response interrupted after %d bytes", written)
 		}
 	}
 	if written < 1024 {
 		return DownloadResult{}, fmt.Errorf("download produced an empty file (%d bytes)", written)
+	}
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		return DownloadResult{}, fmt.Errorf("incomplete media response (%d of %d bytes)", written, resp.ContentLength)
+	}
+	if err := fh.Close(); err != nil {
+		return DownloadResult{}, err
+	}
+	if err := os.Link(fh.Name(), destPath); err != nil {
+		return DownloadResult{}, err
 	}
 	report("done", written)
 	return DownloadResult{FilePath: destPath, Track: track, RunID: runID, SizeBytes: written}, nil

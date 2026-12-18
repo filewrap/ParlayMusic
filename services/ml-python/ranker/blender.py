@@ -99,7 +99,7 @@ class Blender:
                         "SELECT user_id, mood, weights_json FROM blender_weights "
                         "WHERE version=?", (self.version,)).fetchall()
                 else:
-                    rows = conn.execute("SELECT user_id, mood, weights_json FROM blender_weights").fetchall()
+                    rows = conn.execute("SELECT user_id, mood, weights_json FROM blender_weights WHERE version IN ('','v0')").fetchall()
             for r in rows:
                 try:
                     w = np.array(json.loads(r["weights_json"]), dtype=np.float64)

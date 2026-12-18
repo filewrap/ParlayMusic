@@ -27,7 +27,7 @@ import time
 import uuid
 
 from config import DB_CATALOG, DB_FEEDBACK, DB_HISTORY
-from core.database import get_conn
+from core.database import claim_event, get_conn
 from identity import canonical_id, canonical_track_id, is_playable_id, is_seed_id, split_canonical
 
 logger = logging.getLogger("parlay.ml.service")
@@ -158,14 +158,20 @@ class MLService:
 
     # ── interactions (playback firehose) ──────────────────────
     def _seen(self, event_id: str, kind: str) -> bool:
-        """True if already applied (dedup); records otherwise."""
+        """Honor receipts emitted by older releases; new receipts follow commit."""
         if not event_id:
             return False
         with get_conn(DB_CATALOG) as conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO ml_events_seen (event_id, kind, received_at) "
-                "VALUES (?,?,?)", (event_id, kind, _now()))
-            return cur.rowcount == 0
+            return conn.execute("SELECT 1 FROM ml_events_seen WHERE event_id=?",
+                                (event_id,)).fetchone() is not None
+
+    def _complete(self, event_id, kind):
+        if not event_id:
+            return True
+        with get_conn(DB_CATALOG) as conn:
+            return conn.execute(
+                "INSERT OR IGNORE INTO ml_events_seen(event_id, kind, received_at) VALUES (?,?,?)",
+                (event_id, kind, _now())).rowcount == 1
 
     def interaction_record(self, payload: dict) -> dict:
         events = payload.get("events") or [payload]
@@ -204,9 +210,9 @@ class MLService:
             # with completion, so a start never mints fake confidence.
             if user_id:
                 self._touch_user(user_id, chat_id)
-            return True
+            return self._complete(event_id, kind)
         if kind != "TrackEnded":
-            return True  # logged; unknown kinds are forward-compatible
+            return self._complete(event_id, kind)  # logged; unknown kinds are forward-compatible
         # TrackEnded → listens row (the training signal).
         duration = float(ev.get("duration_sec") or (track.get("duration_sec") if track else 0) or 0)
         position = float(ev.get("position_sec") or 0)
@@ -232,6 +238,8 @@ class MLService:
                     genre = int(row["genre_code"] or 20)
         if user_id and sid and not is_seed_id(sid):
             with get_conn(DB_HISTORY) as conn:
+                if not claim_event(conn, event_id):
+                    return False
                 conn.execute("""
                 INSERT INTO listens (user_id, song_id, started_at, duration_played,
                     completion_pct, source, context_genre, context_hour, context_dow,
@@ -247,7 +255,7 @@ class MLService:
             except Exception:
                 pass
             self._touch_user(user_id, chat_id)
-        return True
+        return self._complete(event_id, kind)
 
     def _touch_user(self, user_id: int, chat_id: int = 0) -> None:
         with get_conn(DB_CATALOG) as conn:
@@ -326,9 +334,14 @@ class MLService:
             return {"status": "duplicate", "track_id": sid, "signal": signal}
         if self.pipeline is not None:
             out = self.pipeline.record_feedback(
-                user_id, sid, signal, session_id=payload.get("session_id") or None)
+                user_id, sid, signal, session_id=payload.get("session_id") or None,
+                event_id=event_id, chat_id=int(payload.get("chat_id") or 0))
+            if out.get("status") == "duplicate":
+                return {**out, "track_id":sid}
         else:
             with get_conn(DB_FEEDBACK) as conn:
+                if not claim_event(conn, event_id):
+                    return {"status": "duplicate", "track_id": sid, "signal": signal}
                 conn.execute(
                     "INSERT INTO feedback (user_id, song_id, rec_session_id, signal, "
                     "created_at, chat_id, event_id) VALUES (?,?,?,?,?,?,?)",
@@ -342,6 +355,7 @@ class MLService:
                 record_journal_day(user_id, plays=0, likes=1)
             except Exception:
                 pass
+        self._complete(event_id, "feedback")
         out = dict(out)
         out["status"] = "recorded"
         out["track_id"] = sid

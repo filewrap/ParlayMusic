@@ -136,15 +136,14 @@ url_cache_ttl_sec = 120
 # --- Telegram: owner ------------------------------------------------------
 # owner_id: the Telegram user id with complete owner-level access
 # (owner-only commands, sudo rights, blacklist exemption, group-admin
-# rights, and the destination for engine error reports). Default
-# 8495104954 (the bot owner). The OWNER_ID env var always wins over
-# this key (backend: OWNER_ID, else PARLAY_OWNER_ID). Set it to 0 to
-# disable owner access entirely. Both parsers know this table: the
+# rights, and the destination for engine error reports). Owner access
+# is disabled until explicitly configured. OWNER_ID takes precedence
+# over PARLAY_OWNER_ID and this value. Use 0 to disable owner access. Both parsers know this table: the
 # core owns it, the Go loader parses it so the shared file loads
 # cleanly on both sides (step 8 — it previously failed the Go
 # strict loader as an unknown key).
 [telegram]
-owner_id = 8495104954
+owner_id = 0
 
 # --- Backend-only keys ------------------------------------------------------
 # The Go backend reads these from the [backend] table

@@ -172,7 +172,7 @@ func TestPreviousTrack(t *testing.T) {
 }
 
 func TestForcePlayPreservesPending(t *testing.T) {
-	m := NewManager(20)
+	m := newTestManager(t)
 	_, _ = m.Play(1, model.Track{ID: "a", Title: "A"}, 1)
 	_, _ = m.Play(1, model.Track{ID: "b", Title: "B"}, 1)
 	_, _ = m.Play(1, model.Track{ID: "c", Title: "C"}, 1)

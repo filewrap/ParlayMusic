@@ -32,6 +32,7 @@ import (
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
+	"parlay/backend-go/internal/replymedia"
 	"parlay/backend-go/internal/settings"
 	"parlay/backend-go/internal/thumbs"
 	"parlay/backend-go/internal/uds"
@@ -1531,19 +1532,8 @@ func (h *Handlers) vcRadioStop(ctx context.Context, chatID int64) (any, error) {
 // The path must be under the data dir (.. is rejected) and the
 // file must exist (missing is not_found). The track is
 // {id: "file:<file_id or basename-hash>", source: "file"} and
-// plays now when idle, else enqueues, exactly like vc.play. In
-// Phase 3 the room records it as current with an empty stream_url
-// and NO feed is bound: the file is decoded by parlay-dsp from the
-// local path in Phase 5 (inventory §3.3). The empty stream_url in
-// now_playing plus the voice_state detail are the honest signals —
-// never a fake join/play claim. Duration 0 (unknown) never
-// auto-advances: there is no feed, so no EOF ever fires.
-//
-// This is the ONLY registered vc.play_file (main.go registers
-// handlers after download, so this record-only version wins the
-// silent-overwrite slot over download's feed-binding duplicate in
-// internal/download/playfile.go; the verification worker deletes
-// or neutralizes that file).
+// plays now when idle, else enqueues, exactly like vc.play. Local paths
+// stay in the backend-only reply-media index, scoped to this chat.
 func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error) {
 	var p struct {
 		ChatID      int64  `json:"chat_id"`
@@ -1576,38 +1566,19 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 	if err != nil {
 		return nil, errInternal("cannot resolve data dir: %v", err)
 	}
-	// A relative path resolves against the data dir (same rule as
-	// download's validateRepliedPath); an absolute path must
-	// already be under it.
-	absPath := p.FilePath
-	if !filepath.IsAbs(absPath) {
-		absPath = filepath.Join(dataDir, absPath)
-	}
-	absPath, err = filepath.Abs(absPath)
-	if err != nil {
-		return nil, errBadRequest("bad file_path: %v", err)
-	}
-	if absPath != dataDir && !strings.HasPrefix(absPath, dataDir+string(os.PathSeparator)) {
-		return nil, errBadRequest("file_path must be under the data dir")
-	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, errNotFound("replied file not found on disk")
-		}
-		return nil, errInternal("cannot stat replied file: %v", err)
-	}
-	if info.IsDir() {
-		return nil, errBadRequest("file_path is a directory, not a file")
+	rel, err := replymedia.Validate(dataDir,p.FilePath)
+	if err!=nil {
+		if os.IsNotExist(err) { return nil,errNotFound("replied file not found on disk") }
+		return nil,errBadRequest("file_path must reference a regular file under the data dir")
 	}
 	id := p.FileID
 	if id == "" {
-		sum := sha1.Sum([]byte(absPath))
+		sum := sha1.Sum([]byte(rel))
 		id = hex.EncodeToString(sum[:])[:12]
 	}
 	title := strings.TrimSpace(p.Title)
 	if title == "" {
-		title = filepath.Base(absPath)
+		title = filepath.Base(rel)
 	}
 	var duration int64
 	if p.DurationSec != nil {
@@ -1628,6 +1599,8 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 		h.events.VoiceError(chatID, "join_failed", err.Error())
 		return nil, errEngineUnavailable("voice join failed: %v", err)
 	}
+	if err:=replymedia.Remember(h.deps.Store,chatID,track.ID,rel);err!=nil { return nil,errInternal("cannot save replied media reference") }
+	before,_:=h.rooms.Snapshot(chatID)
 	var out room.PlayOutcome
 	if p.Force {
 		out, err = h.rooms.ForcePlay(chatID, track, by)
@@ -1648,9 +1621,15 @@ func (h *Handlers) vcPlayFile(ctx context.Context, req uds.Request) (any, error)
 			"voice_state": h.voiceStateForFile(chatID),
 		}, nil
 	}
-	// No feed is bound for a local file in Phase 3 (§3.3): the
-	// DSP decodes it in Phase 5. TrackStarted still fires — the
-	// room started the track.
+	if _,err=h.bindTrack(ctx,chatID,track);err!=nil {
+		if p.Force && before.Track!=nil {
+			_ = h.rooms.RestorePlayingQueue(chatID,*before.Track,before.RequestedBy,before.PositionSec,before.Queue)
+			if before.IsPaused { _,_ = h.rooms.Pause(chatID) }
+		} else { _,_ = h.rooms.ClearCurrent(chatID) }
+		h.events.VoiceError(chatID,"stream_error","Could not play replied media")
+		return nil,errEngineUnavailable("could not start replied media: %v",err)
+	}
+	h.applyMuteIfNeeded(chatID)
 	h.events.TrackStarted(chatID, track)
 	h.recordStarted(chatID, track, by, "file")
 	snap, _ = h.rooms.Snapshot(chatID)
@@ -1666,22 +1645,15 @@ var playFileKinds = map[string]bool{
 	"audio": true, "video": true, "voice": true, "video_note": true, "document": true,
 }
 
-// voiceStateForFile reports the voice side for a replied file,
-// honestly and from the real Manager state — never a claim. A
-// local file has no feed in Phase 3 (streaming is always false);
-// the detail is the §3.3 wording verbatim, so the core can show
-// the user why no audio is flowing. joined reads the live call
-// record: true only when a call is actually connected.
+// voiceStateForFile reports the live room output, not mere join success.
 func (h *Handlers) voiceStateForFile(chatID int64) map[string]any {
-	joined := false
-	if call, ok := h.deps.Voice.Get(chatID); ok && call.State == voice.StateConnected {
-		joined = true
-	}
-	return map[string]any{
-		"joined":    joined,
-		"streaming": false,
-		"detail":    "local file — audio path lands with the DSP",
-	}
+	call, ok := h.deps.Voice.Get(chatID)
+	joined := ok && call.State==voice.StateConnected
+	_, feeding := h.getFeeding(chatID)
+	streaming := joined && feeding && !call.Paused && !call.FeedEnded
+	detail:="No audio is playing"
+	if streaming { detail="Audio is playing in the voice chat" }
+	return map[string]any{"joined":joined,"streaming":streaming,"detail":detail}
 }
 
 // mustChatID decodes a {chat_id}-only payload (the common case for

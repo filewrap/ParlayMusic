@@ -57,6 +57,17 @@ fn sine_fixture(dir: &Path, name: &str, rate: u32, dur_s: u32, fmt: &str) -> Pat
     path
 }
 
+/// Reference for gapless tests: join the actual lossless input samples.
+/// Even an integer number of sine periods does not guarantee FFmpeg's
+/// quantized oscillator restarts with the same samples in a longer render.
+fn join_lossless(a: &Path, b: &Path, full: &Path, codec: &str) {
+    ffmpeg(&[
+        "-i", a.to_str().unwrap(), "-i", b.to_str().unwrap(),
+        "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+        "-c:a", codec, full.to_str().unwrap(),
+    ]);
+}
+
 /// Hand-written f32 WAV: 440 Hz @ 0.5 + 12 kHz @ `fine_amp`, stereo,
 /// 44.1 kHz. Exact sample control (ffmpeg cannot emit sub-LSB detail
 /// reliably through its filter graph).
@@ -372,16 +383,17 @@ fn opus_sample_count_matches_ffmpeg() {
 
 #[test]
 fn gapless_two_track_exact() {
-    // Two identical 2 s halves (440 Hz = 880 whole periods per 2 s, so the
-    // concatenation is a continuous sine) vs the 4 s file played as one
-    // track. The outputs must be bit-identical: zero silence/click.
+    // Play two tracks separately and joined. Different lengths also catch
+    // an unintended repeat of the first slot in place of the second.
     let dir = tmpdir("gapless");
     let half = sine_fixture(&dir, "half.flac", 44100, 2, "flac");
-    let full = sine_fixture(&dir, "full.flac", 44100, 4, "flac");
+    let next = sine_fixture(&dir, "next.flac", 44100, 1, "flac");
+    let full = dir.join("full.flac");
+    join_lossless(&half, &next, &full, "flac");
 
     let d = Driver::new();
     d.push_file(0, &half);
-    d.push_file(1, &half);
+    d.push_file(1, &next);
     let (two, tr) = d.pull_all_f32(300);
     let st_two = d.stats();
 
@@ -401,15 +413,18 @@ fn gapless_two_track_exact() {
 
     // Same check for WAV (no codec delay/padding at all).
     let half_wav = sine_fixture(&dir, "half.wav", 44100, 2, "pcm_s16le");
-    let full_wav = sine_fixture(&dir, "full.wav", 44100, 4, "pcm_s16le");
+    let next_wav = sine_fixture(&dir, "next.wav", 44100, 1, "pcm_s16le");
+    let full_wav = dir.join("full.wav");
+    join_lossless(&half_wav, &next_wav, &full_wav, "pcm_s16le");
     let d3 = Driver::new();
     d3.push_file(0, &half_wav);
-    d3.push_file(1, &half_wav);
+    d3.push_file(1, &next_wav);
     let (two_w, tr_w) = d3.pull_all_f32(300);
     let d4 = Driver::new();
     d4.push_file(0, &full_wav);
     let (one_w, _) = d4.pull_all_f32(300);
     assert_eq!(tr_w, vec![1]);
+    assert_eq!(two_w.len(), one_w.len(), "WAV handoff length mismatch");
     let mut max_diff_w = 0.0f32;
     for i in 0..two_w.len() {
         max_diff_w = max_diff_w.max((two_w[i] - one_w[i]).abs());
@@ -424,7 +439,8 @@ fn gapless_loop_exact() {
     // Loop a 2 s sine twice; must equal the 4 s file played once.
     let dir = tmpdir("loop");
     let half = sine_fixture(&dir, "half.flac", 44100, 2, "flac");
-    let full = sine_fixture(&dir, "full.flac", 44100, 4, "flac");
+    let full = dir.join("full.flac");
+    join_lossless(&half, &half, &full, "flac");
     let d = Driver::new();
     assert_eq!(unsafe { parlay_dsp_set_loop(d.handle, 1) }, 0);
     d.push_file(0, &half);

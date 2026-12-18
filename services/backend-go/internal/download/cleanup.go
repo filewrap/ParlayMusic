@@ -107,6 +107,7 @@ func cleanupIdle(dir string, maxAge time.Duration, dryRun bool, protected func(s
 		return res // missing dir = nothing to clean, not an error
 	}
 	_ = filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
+		if err == nil && e.IsDir() && path == filepath.Join(root, ".jobs") { return filepath.SkipDir }
 		if err != nil || e.IsDir() || !e.Type().IsRegular() {
 			return nil
 		}
@@ -224,6 +225,7 @@ func cleanupAudioless(root string, dryRun bool, protected func(string) bool) Cle
 			return nil
 		}
 		if d.IsDir() {
+			if path == filepath.Join(rootAbs, ".jobs") { return filepath.SkipDir }
 			if path != rootAbs {
 				dirs[path] = &dirInfo{}
 				order = append(order, path)

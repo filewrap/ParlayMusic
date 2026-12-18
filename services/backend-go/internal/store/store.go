@@ -108,7 +108,7 @@ var topBuckets = [][]byte{
 	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
 	bucketSongCache, bucketUploads, bucketNetEaseAuth,
 	bucketMiniAppLibrary, bucketDownloadJournal, bucketSoulseekChat,
-	bucketMiniAppLibrary, bucketTodo1D,
+	[]byte(BucketReplyMedia), bucketTodo1D,
 }
 
 // Listen-room bucket names for the generic KV surface below. The
@@ -125,6 +125,7 @@ const (
 	// Port group B buckets (see bucketSongCache above).
 	BucketSongCache      = "songcache"
 	BucketUploads        = "uploads"
+	BucketReplyMedia = "reply_media"
 	BucketNetEaseAuth    = "netease_auth"
 	BucketMiniAppLibrary = "miniapp_library"
 	// TODO1 group C buckets.
@@ -143,6 +144,7 @@ var kvBuckets = map[string][]byte{
 	BucketMembershipCache:   bucketMembershipCache,
 	BucketSongCache:         bucketSongCache,
 	BucketUploads:           bucketUploads,
+	BucketReplyMedia: []byte(BucketReplyMedia),
 	BucketNetEaseAuth:       bucketNetEaseAuth,
 	BucketMiniAppLibrary:    bucketMiniAppLibrary,
 	BucketDownloadJournal:   bucketDownloadJournal,
@@ -284,28 +286,35 @@ func posKey(pos int) []byte {
 // one list, not a waiting-only queue). Positions are renumbered
 // 0..n-1 in slice order.
 func (s *Store) PutQueue(chatID int64, items []model.QueueItem) error {
+	return s.db.Update(func(tx *bbolt.Tx) error { return replaceQueue(tx, chatID, items) })
+}
+
+// PutRoomAndQueue commits one recoverable playback state. If either write
+// fails, bbolt rolls both back; a restart cannot mix different generations.
+func (s *Store) PutRoomAndQueue(st model.RoomState) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		qb, err := queueBucket(tx, chatID)
-		if err != nil {
+		if err := putJSON(tx.Bucket(bucketRooms), chatKey(st.ChatID), st); err != nil {
 			return err
 		}
-		// Drop the old items first so a shorter queue leaves no
-		// stale tail.
-		if err := tx.Bucket(bucketQueue).DeleteBucket(chatKey(chatID)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
-			return err
-		}
-		qb, err = queueBucket(tx, chatID)
-		if err != nil {
-			return err
-		}
-		for i, item := range items {
-			item.Position = i
-			if err := putJSON(qb, posKey(i), item); err != nil {
-				return err
-			}
-		}
-		return nil
+		return replaceQueue(tx, st.ChatID, st.Queue)
 	})
+}
+
+func replaceQueue(tx *bbolt.Tx, chatID int64, items []model.QueueItem) error {
+	if err := tx.Bucket(bucketQueue).DeleteBucket(chatKey(chatID)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+		return err
+	}
+	qb, err := queueBucket(tx, chatID)
+	if err != nil {
+		return err
+	}
+	for i, item := range items {
+		item.Position = i
+		if err := putJSON(qb, posKey(i), item); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetQueue returns the whole ordered list for a chat in play

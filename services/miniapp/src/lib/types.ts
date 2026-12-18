@@ -80,6 +80,7 @@ export type TelegramWebApp = {
   expand(): void;
   disableVerticalSwipes?(): void;
   onEvent?(event: string, cb: () => void): void;
+  offEvent?(event: string, cb: () => void): void;
   HapticFeedback?: { impactOccurred(style: string): void };
 };
 

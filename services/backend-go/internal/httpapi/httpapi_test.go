@@ -38,6 +38,8 @@ type testEnv struct {
 	voiceM *voice.Manager
 }
 
+const testOperatorKey = "unit-test-only-operator-key"
+
 func newTestEnv(t *testing.T, staticDir string) *testEnv {
 	return newTestEnvWithJoin(t, staticDir, nil)
 }
@@ -77,6 +79,7 @@ func newTestEnvWithJoin(t *testing.T, staticDir string, join voice.JoinFunc) *te
 	gui.Register(server, deps)
 	handlers.Register(server, deps)
 	index := library.NewIndex()
+	t.Setenv("PARLAY_LEGACY_API_TOKEN", testOperatorKey)
 	srv := New(server, rooms, index, staticDir)
 	return &testEnv{srv: srv, rooms: rooms, index: index, voiceM: voiceMgr}
 }
@@ -115,6 +118,7 @@ func (e *testEnv) get(t *testing.T, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
 	return rec
@@ -124,6 +128,7 @@ func (e *testEnv) post(t *testing.T, path, body string) *httptest.ResponseRecord
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -211,6 +216,7 @@ func TestStreamFLACRanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
 			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 			req.Header.Set("Range", tc.rangeHdr)
 			rec := httptest.NewRecorder()
 			e.srv.Handler().ServeHTTP(rec, req)
@@ -232,6 +238,7 @@ func TestStreamFLACRanges(t *testing.T) {
 	// Out-of-range: 416 with the size in Content-Range.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", size+100))
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -375,8 +382,8 @@ func TestControlEndpointsReuseVcActions(t *testing.T) {
 		t.Fatalf("resume without a call status=%d, want 502: %s", rec.Code, rec.Body.String())
 	}
 	body = decodeBody(t, rec)
-	if !strings.Contains(fmt.Sprint(body["error"]), "use vc.join first") {
-		t.Fatalf("resume without a call error=%v, want it to name vc.join", body["error"])
+	if body["code"] != string(uds.ErrEngineUnavailable) {
+		t.Fatalf("resume without a call code=%v", body["code"])
 	}
 
 	// Volume: the vc.volume range rule applies unchanged.

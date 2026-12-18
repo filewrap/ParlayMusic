@@ -95,8 +95,9 @@ type Service struct {
 	// record-only and reports applied:false honestly.
 	voice liveFX
 
-	mu    sync.Mutex
-	files map[string]fileRecord
+	applyLocks [64]sync.Mutex
+	mu         sync.Mutex
+	files      map[string]fileRecord
 }
 
 // Register registers fx.apply on s.
@@ -169,67 +170,57 @@ func (s *Service) handleApply(ctx context.Context, req uds.Request) (any, error)
 		}
 	}
 
-	// Record the preset on the room first (through the shared
-	// Manager only — see the package doc), then push it live.
-	// The live push reads the room's full DSP options (speed,
-	// bass, volume, plus the preset just stored), so a mid-track
-	// fx.apply changes ONLY the preset and never resets the
-	// room's speed/bass/volume.
+	// Validate the complete settings before changing either the live engine
+	// or the next-track preset. Serialize FX requests for the same room.
 	chatID := body.ChatID
 	if chatID == 0 {
 		chatID = req.ChatID
 	}
+	lock := &s.applyLocks[uint64(chatID)%uint64(len(s.applyLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	previous := dsp.DefaultOptions()
 	if chatID != 0 {
-		if _, err := s.rooms.SetFX(chatID, body.Effect, params); err != nil {
-			return nil, uds.NewHandlerError(uds.ErrInternal, fmt.Sprintf("fx room store failed: %v", err))
-		}
+		previous = s.rooms.DSPOptions(chatID)
 	}
-
-	// Live apply: applied=true only when the DSP confirms.
-	applied := false
-	liveApplied := false
+	candidate := previous
+	candidate.Effect, candidate.EffectParams = body.Effect, params
+	if err := candidate.ValidateEngine(); err != nil {
+		return nil, uds.NewHandlerError(uds.ErrBadRequest, err.Error())
+	}
+	noFeed := chatID == 0 || s.voice == nil
+	var applyErr error
+	if !noFeed {
+		applyErr = s.voice.ApplyFX(chatID, candidate)
+		noFeed = errors.Is(applyErr, voice.ErrNoFeed)
+	}
+	applied, liveApplied := false, false
 	detail := ""
-	if body.Effect == "original" {
-		// No-op by definition: the input IS the output. With a
-		// live stream the clear is still pushed so the previous
-		// effect stops now; without one there is nothing to
-		// clear. Either way the effect is "applied" — there is
-		// nothing to apply — but live_applied stays false: the
-		// live clear is not an effect sounding on the stream,
-		// and the original file remains the deliverable (the
-		// core sends it when applied:true and live_applied is
-		// false). live_applied is true only for a non-original
-		// effect now sounding live, where there is no file to
-		// send.
-		if chatID != 0 && s.voice != nil {
-			if err := s.voice.ApplyFX(chatID, s.rooms.DSPOptions(chatID)); err != nil {
-				if errors.Is(err, voice.ErrNoFeed) {
-					applied = true
-					detail = "no live stream; nothing to clear"
-				} else {
-					detail = fmt.Sprintf("live clear failed: %v", err)
-				}
-			} else {
-				applied = true
-				detail = "live effect cleared"
-			}
-		} else {
-			applied = true
-			detail = "no live stream; nothing to clear"
-		}
-	} else if chatID == 0 || s.voice == nil {
+	switch {
+	case !noFeed && applyErr != nil:
+		detail = fmt.Sprintf("DSP rejected the effect: %v", applyErr)
+	case noFeed && body.Effect == "original":
+		applied = true
+		detail = "no live stream; nothing to clear"
+	case noFeed:
 		detail = "recorded for the next track; no live stream to apply to"
-	} else if err := s.voice.ApplyFX(chatID, s.rooms.DSPOptions(chatID)); err != nil {
-		if errors.Is(err, voice.ErrNoFeed) {
-			detail = "recorded for the next track; no live stream to apply to"
-		} else {
-			detail = fmt.Sprintf("DSP rejected the effect: %v", err)
-		}
-	} else {
+	case body.Effect == "original":
+		applied = true
+		detail = "live effect cleared"
+	default:
 		applied = true
 		liveApplied = true
 	}
-
+	if chatID != 0 && (applyErr == nil || noFeed) {
+		if _, err := s.rooms.SetFX(chatID, body.Effect, params); err != nil {
+			if !noFeed {
+				if revertErr := s.voice.ApplyFX(chatID, previous); revertErr != nil && !errors.Is(revertErr, voice.ErrNoFeed) {
+					return nil, uds.NewHandlerError(uds.ErrInternal, fmt.Sprintf("fx room store failed: %v; live rollback failed: %v", err, revertErr))
+				}
+			}
+			return nil, uds.NewHandlerError(uds.ErrInternal, fmt.Sprintf("fx room store failed: %v", err))
+		}
+	}
 	s.mu.Lock()
 	s.files[body.InputPath] = fileRecord{
 		effect: body.Effect, params: params,

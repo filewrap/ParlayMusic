@@ -7,6 +7,7 @@
 //   -o /tmp/ui_test && /tmp/ui_test
 // Exit 0 = all checks pass.
 #include <cstdio>
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -252,31 +253,37 @@ int main() {
         s.auto_delete = false;
         s.auto_delete_min = 5;
         s.silent = false;
-        // Paginated: 5 settings + nav row per page, 3 pages.
+        // Paginated: 5 settings + nav row per page, 4 pages.
         InlineKeyboard kb = settingsKeyboard(s, 0);
-        CHECK(kb.size() == 6 && settingsPageCount() == 3,
+        CHECK(kb.size() == 6 && settingsPageCount() == 4,
               "settingsKeyboard: page 1 has 5 settings + nav");
-        CHECK(kb[0][1].callback_data == "pl:set:adminmode:pg0" &&
+        CHECK(kb.size() == 6 && kb[0].size() == 2 &&
+                  kb[0][1].callback_data == "pl:set:adminmode:pg0" &&
                   kb[0][1].text == "Auth Users",
               "settingsKeyboard: admin mode value carries its page");
-        CHECK(kb[5].size() == 3 &&
-                  kb[5][1].callback_data == "pl:set:pg:1" &&
-                  kb[5][2].callback_data == "pl:close",
+        CHECK(kb.size() == 6 && kb.back().size() == 3 &&
+                  kb.back()[1].callback_data == "pl:set:pg:1" &&
+                  kb.back()[2].callback_data == "pl:close",
               "settingsKeyboard: page 1 nav is indicator/Next/Close");
         InlineKeyboard kb2 = settingsKeyboard(s, 1);
-        CHECK(kb2.size() == 6 && kb2[5].size() == 4 &&
-                  kb2[5][0].callback_data == "pl:set:pg:0" &&
-                  kb2[5][2].callback_data == "pl:set:pg:2",
+        CHECK(kb2.size() == 6 && kb2.back().size() == 4 &&
+                  kb2.back()[0].callback_data == "pl:set:pg:0" &&
+                  kb2.back()[2].callback_data == "pl:set:pg:2",
               "settingsKeyboard: page 2 nav is Back/indicator/Next/Close");
-        CHECK(kb2[4][1].callback_data == "pl:set:timer:6:pg1",
+        CHECK(kb2.size() >= 5 && kb2[4].size() == 2 &&
+                  kb2[4][1].callback_data == "pl:set:timer:6:pg1",
               "settingsKeyboard: delete-after value cycles 5 to 6");
         InlineKeyboard kb3 = settingsKeyboard(s, 2);
-        CHECK(kb3.size() == 5 &&
-                  kb3[3][1].callback_data == "pl:set:quality:pg2" &&
-                  kb3[4].size() == 3,
-              "settingsKeyboard: page 3 has 4 settings incl. quality");
+        CHECK(kb3.size() == 6 && kb3.back().size() == 4 &&
+                  kb3.back()[2].callback_data == "pl:set:pg:3",
+              "settingsKeyboard: page 3 can open the final settings page");
+        InlineKeyboard kb4 = settingsKeyboard(s, 3);
+        CHECK(kb4.size() == 3 && kb4[1].size() == 2 &&
+                  kb4[1][1].callback_data == "pl:set:quality:pg3" &&
+                  kb4.back().size() == 3,
+              "settingsKeyboard: final page has Audio Quality and Back/Close");
         CHECK(contains(settingsPageText("G", -1, s, 0), "Admin Mode") &&
-                  contains(settingsPageText("G", -1, s, 0), "Page:</b> 1/3"),
+                  contains(settingsPageText("G", -1, s, 0), "Page:</b> 1/4"),
               "settingsPageText: explanations + page line");
     }
 
@@ -371,7 +378,9 @@ int main() {
         bool short_labels = true;
         for (auto& row : qkb)
             for (auto& b : row)
-                if (b.text.size() > 22) short_labels = false;
+                if (std::count_if(b.text.begin(), b.text.end(), [](unsigned char ch) {
+                        return (ch & 0xc0) != 0x80;
+                    }) > 22) short_labels = false;
         CHECK(short_labels, "quality keyboard: labels fit phone width");
         CHECK(contains(kBotAdded, "Thanks for adding me") &&
                   contains(kBotAdded, "<li>"),
@@ -522,27 +531,31 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        // Label + cycle-value rows: bitrate/frame/complexity +
-        // DSP/VBR/FEC/DTX toggles + reset/back/close = 8 rows.
-        CHECK(kb.size() == 8 && kb[0].size() == 2 && kb[7].size() == 3,
-              "settingsQualityKeyboard: label+value rows, no value rows");
-        CHECK(kb[0][0].text == "Bitrate" &&
-                  contains(kb[0][1].text, "256k") &&
-                  kb[0][1].callback_data == "pl:set:quality:br:320:pg2",
+        // One compact action per setting; navigation has a separate row.
+        CHECK(kb.size() == 8 && kb.back().size() == 3 &&
+                  std::all_of(kb.begin(), kb.end() - 1,
+                              [](const auto& row) { return row.size() == 1; }),
+              "settingsQualityKeyboard: one cycling action per setting");
+        auto has = [&](std::string_view callback, std::string_view label = "") {
+            for (const auto& row : kb) {
+                for (const auto& button : row) {
+                    if (button.callback_data == callback &&
+                        button.text.find(label) != std::string::npos) return true;
+                }
+            }
+            return false;
+        };
+        CHECK(has("pl:set:quality:br:320:pg2", "256k"),
               "settingsQualityKeyboard: bitrate value cycles 256 to 320");
-        CHECK(contains(kb[1][1].text, "40ms") &&
-                  kb[1][1].callback_data == "pl:set:quality:fr:60:pg2",
+        CHECK(has("pl:set:quality:fr:60:pg2", "40ms"),
               "settingsQualityKeyboard: frame value cycles 40 to 60");
-        CHECK(kb[3][1].callback_data == "pl:set:quality:dsp:0:pg2" &&
-                  contains(kb[3][1].text, "On"),
+        CHECK(has("pl:set:quality:dsp:0:pg2", "On"),
               "settingsQualityKeyboard: dsp toggle offers off while on");
-        CHECK(kb[4][1].callback_data.rfind("pl:set:quality:vbr:", 0) == 0 &&
-                  kb[5][1].callback_data.rfind("pl:set:quality:fec:", 0) == 0 &&
-                  kb[6][1].callback_data.rfind("pl:set:quality:dtx:", 0) == 0,
-              "settingsQualityKeyboard: vbr/fec/dtx toggles exist");
-        CHECK(kb[7][0].callback_data == "pl:set:quality:reset:pg2" &&
-                  kb[7][1].callback_data == "pl:set:pg:2" &&
-                  kb[7][2].callback_data == "pl:close",
+        CHECK(has("pl:set:quality:vbr:1:pg2") &&
+                  has("pl:set:quality:fec:0:pg2") &&
+                  has("pl:set:quality:dtx:1:pg2"),
+              "settingsQualityKeyboard: vbr/fec/dtx toggle from current values");
+        CHECK(has("pl:set:quality:reset:pg2") && has("pl:set:pg:2") && has("pl:close"),
               "settingsQualityKeyboard: reset + back to page + close");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",
@@ -594,8 +607,9 @@ int main() {
     CHECK(std::string(kInlineHelpTitle2) ==
               "2. Enter search + keyword to search songs",
           "kInlineHelpTitle2: second help article");
-    CHECK(std::string(kInlineHelpMessage) == "Parlay v0.3.1",
-          "kInlineHelpMessage: help articles send the version line");
+    CHECK(contains(kInlineHelpMessage, "np now playing") &&
+              contains(kInlineHelpMessage, "search <q>"),
+          "kInlineHelpMessage: help articles explain inline actions");
     CHECK(std::string(kInlineNeedKeyword) == "Please enter a keyword",
           "kInlineNeedKeyword: bare search article");
     CHECK(std::string(kInlineNoResults) == "No results found",

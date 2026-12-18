@@ -56,44 +56,49 @@ void onSignal(int) { g_stop = 1; }
 // state. In HTTP-only mode (no BOT_TOKEN) the dispatcher is still built,
 // so the API can proxy real engine state.
 struct DispatcherProvider : parlay::VcStateProvider {
-    parlay::Dispatcher* dispatcher = nullptr;
+    std::atomic<parlay::Dispatcher*> dispatcher{nullptr};
     bool nowPlaying(int64_t chat_id, parlay::Json& out,
                     std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->apiNowPlaying(chat_id, out, err);
+        return active->apiNowPlaying(chat_id, out, err);
     }
     bool queueList(int64_t chat_id, parlay::Json& out,
                    std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->apiQueueList(chat_id, out, err);
+        return active->apiQueueList(chat_id, out, err);
     }
     bool joinVoice(int64_t chat_id, std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->joinVoice(chat_id, err);
+        return active->joinVoice(chat_id, err);
     }
     bool muteVoice(int64_t chat_id, bool muted, std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->muteVoice(chat_id, muted, err);
+        return active->muteVoice(chat_id, muted, err);
     }
     bool chatOp(const std::string& op, const parlay::Json& args,
                 parlay::Json& out, std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->apiChat(op, args, out, err);
+        return active->apiChat(op, args, out, err);
     }
 };
 
@@ -765,7 +770,7 @@ int main() {
         if (cfg.parlay_token.empty())
             std::cerr << "parlay-core: WARNING: engine calls go out "
                          "unauthenticated; engines with a token set will "
-                         "refuse them.\n";
+                         "refuse them. Private HTTP routes are disabled.\n";
     }
     std::cout << "parlay-core starting: " << cfg.summary() << "\n";
 
@@ -870,13 +875,18 @@ int main() {
         throw std::runtime_error(msg);
     });
     dispatcher.startBackground();
+    auto stop_workers = [&] {
+        provider.dispatcher.store(nullptr);
+        ipc.stop();  // Drop IPC calls and join handlers before their owner.
+        http.stop(); // Drain accepted calls before destroying Dispatcher.
+        dispatcher.stopBackground();
+    };
 
     if (!telegram_up) {
         // No BOT_TOKEN: the HTTP API above is live and can proxy real
         // engine state, but no TDLib session starts.
         waitForSignal();
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         std::cout << "parlay-core: shutting down.\n";
         return 0;
     }
@@ -890,8 +900,7 @@ int main() {
     if (!sessions.authorizeBot(60.0)) {
         std::cerr << "parlay-core: could not authorize the bot session: "
                   << sessions.botError() << "\n";
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         return 1;
     }
     int64_t bot_id = 0;
@@ -900,8 +909,7 @@ int main() {
         std::cerr << "parlay-core: could not reach Telegram (getMe failed: "
                   << sessions.botError() << "). Check BOT_TOKEN and "
                      "network, then restart.\n";
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         return 1;
     }
     std::cout << "parlay-core: logged in as @"
@@ -1035,9 +1043,8 @@ int main() {
         // until this drain answers it.
         dispatcher.processPendingWork();
     }
+    stop_workers();
     sessions.close();
-    dispatcher.stopBackground();
-    http.stop();
     std::cout << "parlay-core: shutting down.\n";
     return 0;
 }

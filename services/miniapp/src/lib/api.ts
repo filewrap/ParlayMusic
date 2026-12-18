@@ -11,7 +11,7 @@ export class ApiError extends Error {
     super(
       typeof detail === "string"
         ? detail
-        : detail.message || detail.code || `Request failed (${status})`,
+        : detail?.message || detail?.code || `Request failed (${status})`,
     );
   }
   get snapshot(): Snapshot | undefined {
@@ -22,17 +22,30 @@ export class ApiError extends Error {
   }
 }
 
+export function devApiOrigin(search: string, dev: boolean) {
+  if (!dev) return "";
+  try {
+    const url = new URL(new URLSearchParams(search).get("api") || "");
+    if (!["http:", "https:"].includes(url.protocol) ||
+        !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+        url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      return "";
+    return url.origin;
+  } catch { return ""; }
+}
+
+// A launch URL must never redirect signed Telegram initData or a bearer
+// token off-origin. The override is strictly loopback and development only.
 export const backendUrl =
-  (typeof window !== "undefined"
-    ? new URLSearchParams(window.location.search).get("api")?.replace(/\/$/, "")
-    : "") || "";
+  typeof window === "undefined" ? "" : devApiOrigin(window.location.search, import.meta.env.DEV);
 
 export async function parseResponse(response: Response) {
-  const body = await response.json().catch(() => ({}));
+  const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body.error ?? body.detail ?? body;
+    const detail = body?.error ?? body?.detail ?? body ?? {};
     throw new ApiError(response.status, detail);
   }
+  if (body === null) throw new ApiError(response.status, "Server returned an invalid response.");
   return body;
 }
 
@@ -40,6 +53,7 @@ export async function authenticate(initData: string): Promise<Auth> {
   return parseResponse(
     await fetch(`${backendUrl}/api/auth`, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ init_data: initData }),
     }),
@@ -51,6 +65,7 @@ export function client(token: string) {
     parseResponse(
       await fetch(`${backendUrl}${path}`, {
         ...init,
+        redirect: "error",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,

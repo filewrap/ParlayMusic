@@ -116,7 +116,7 @@ public:
 
 private:
     // File backend: one JSON document {kv:{}, sets:{}, hashes:{}}.
-    void fileLoad();
+    bool fileLoad();
     void fileSave();
 
     const Config& cfg_;

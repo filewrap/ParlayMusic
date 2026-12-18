@@ -158,9 +158,8 @@ def listen_to(title: str, artist: str = "") -> dict:
     ledger) and the receipt carries the ledger id. Any claimed hearing
     without a ledger row is confabulation — check with dossier().
     """
-    import re
     import time
-    from audio.fetch import cleanup_wav, fetch_any, search_video_id
+    from audio.fetch import cleanup_wav, fetch_any
     from audio.decode import read_wav_mono
     from audio.features import analyze, summarize
     from audio.store import save
@@ -168,17 +167,9 @@ def listen_to(title: str, artist: str = "") -> dict:
     from core.database import get_conn
     from config import DB_CATALOG
 
-    # Prefer a real video (full track) over a preview.
-    video_id, duration = "", 0
-    try:
-        hits = search_video_id(title, artist)
-        if hits:
-            video_id, duration = hits[0]["video_id"], int(hits[0].get("duration") or 0)
-    except Exception:
-        pass
-    wav, prov = fetch_any(video_id or None, title=title, artist=artist)
+    wav, prov = fetch_any(title=title, artist=artist)
     if not wav:
-        return {"status": "deaf", "reason": "all doors closed for %r" % title}
+        return {"status":"deaf","reason":"No uniquely matching authorized local WAV is available."}
     try:
         y, sr = read_wav_mono(wav)
         s = summarize(analyze(y, sr))
@@ -188,16 +179,10 @@ def listen_to(title: str, artist: str = "") -> dict:
     s["clip_secs"] = prov.get("clip_secs", 0)
     real_title = prov.get("resolved_title") or title
     real_artist = prov.get("resolved_artist") or artist
-    if video_id:
-        song_id = f"youtube:{video_id}"
-        yt_url = f"https://www.youtube.com/watch?v={video_id}"
-    else:
-        slug = re.sub(r"[^a-z0-9]+", "-", f"{real_artist}-{real_title}".lower()).strip("-")[:60]
-        song_id = f"preview:{slug}"
-        yt_url = prov.get("url", "")
+    song_id = "local:" + prov["audio_sha256"]
+    duration, yt_url = int(prov["clip_secs"]), ""
     now = time.time()
     with get_conn(DB_CATALOG) as conn:
-        _seed = 1 if song_id.startswith("preview:") else 0
         conn.execute("""INSERT INTO songs (song_id,title,channel,duration,view_count,
             genre_code,language_code,energy_score,yt_url,first_seen,last_seen,times_fetched,
             source,native_id,origin,seed_only)
@@ -206,8 +191,8 @@ def listen_to(title: str, artist: str = "") -> dict:
             times_fetched=times_fetched+1""",
             (song_id, real_title, real_artist, duration or 0, 0, 20, 0,
              s["energy"], yt_url, now, now,
-             "youtube" if video_id else "preview", video_id or "",
-             "seed" if _seed else "discovery", _seed))
+             "authorized-local-wav", str(prov.get("catalog_id") or ""),
+             "authorized-library", 0))
     save(song_id, s)  # appends audio_features + arc + listen ledger
     try:
         from audio.voice import fetch_and_store_lyrics

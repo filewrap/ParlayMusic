@@ -256,6 +256,9 @@ class TFIDFContentScorer:
                 LIMIT 200
             """, (user_id,)).fetchall()
 
+        return self.profile_from_rows(rows)
+
+    def profile_from_rows(self, rows):
         if not rows:
             return None
 
@@ -293,6 +296,9 @@ class TFIDFContentScorer:
             return {s: 0.0 for s in song_ids}
 
         profile = self.user_profile_vector(user_id)
+        return self.score_profile(profile, song_ids)
+
+    def score_profile(self, profile, song_ids):
         if profile is None:
             # Cold-start: use song popularity signals only (genre diversity bonus)
             return {s: 0.0 for s in song_ids}

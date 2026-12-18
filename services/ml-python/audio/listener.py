@@ -10,7 +10,7 @@ Only ~24 numbers per track survive. Audio is deleted the same night.
 import logging
 import time
 
-from config import DB_CATALOG, DB_FEED, PRECOMPUTE_DIR, TRAIN_LOCK_FILE
+from config import DB_CATALOG, DB_FEED, PRECOMPUTE_DIR
 from core.database import get_conn
 
 from .decode import read_wav_mono
@@ -23,13 +23,7 @@ logger = logging.getLogger("parlay.audio.listener")
 TRACKS_PER_NIGHT = int(__import__("os").environ.get("AUDIO_TRACKS_PER_NIGHT", "150"))
 
 
-def _locked() -> bool:
-    try:
-        if TRAIN_LOCK_FILE.exists():
-            return (time.time() - TRAIN_LOCK_FILE.stat().st_mtime) < 4 * 3600
-    except OSError:
-        pass
-    return False
+from trainer.locking import is_locked as _locked
 
 
 def priority_queue(limit: int = TRACKS_PER_NIGHT) -> list[tuple[str, str]]:
@@ -112,10 +106,9 @@ def listen_one(song_id: str) -> dict | None:
                 title, artist = row["title"] or "", row["channel"] or ""
         except Exception:
             pass
-        _vid = str(song_id).split(":", 1)[1] if str(song_id).startswith("youtube:") else None
-        wav, prov = fetch_any(_vid, title=title, artist=artist)
+        wav, prov = fetch_any(title=title, artist=artist, track_id=str(song_id))
         if not wav:
-            note_failure(str(song_id), "all doors closed")
+            # Missing permission/input is a skip, not permanent model failure.
             return None
         y, sr = read_wav_mono(wav)
         feat = analyze(y, sr)

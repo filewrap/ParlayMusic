@@ -30,9 +30,13 @@ static int failures = 0;
 
 int main() {
     namespace fs = std::filesystem;
-    const std::string dir = "/tmp/parlay-store-test-file";
+    char pattern[] = "/tmp/parlay-store-test-XXXXXX";
+    const char* created = ::mkdtemp(pattern);
+    if (!created) return 1;
+    const std::string scratch = created;
+    const std::string dir = scratch + "/state";
+    const auto original_cwd = fs::current_path();
     std::error_code ec;
-    fs::remove_all(dir, ec);
 
     // --- Store over the JSON file: the only durable backend ---
     {
@@ -119,25 +123,27 @@ int main() {
               "store cache does not persist across instances");
     }
 
-    // --- Corrupt state.json: starts empty, never crashes ---
+    // --- Corrupt state.json: leave the original file unchanged ---
     {
         parlay::Config cfg;
-        cfg.data_dir = dir;
+        const auto corrupt_dir = scratch + "/corrupt";
+        fs::create_directory(corrupt_dir);
+        cfg.data_dir = corrupt_dir;
         {
-            std::ofstream f(dir + "/state.json", std::ios::trunc);
+            std::ofstream f(corrupt_dir + "/state.json", std::ios::trunc);
             f << "{ this is not json";
         }
         parlay::Store s(cfg);
-        CHECK(s.ok() && s.backend() == "file",
-              "store corrupt state.json starts empty");
+        CHECK(!s.ok() && s.backend() == "unavailable",
+              "store rejects corrupt state.json");
         CHECK(!s.get("engine:-1003"),
               "store corrupt state.json has no keys");
-        // ... and recovers: a write after the corrupt load persists.
-        s.set("engine:-1003", "recovered");
-        parlay::Store s2(cfg);
-        CHECK(s2.get("engine:-1003") ==
-                  std::optional<std::string>("recovered"),
-              "store recovers after corrupt state.json");
+        s.set("engine:-1003", "replacement");
+        std::ifstream f(corrupt_dir + "/state.json");
+        std::string retained((std::istreambuf_iterator<char>(f)),
+                             std::istreambuf_iterator<char>());
+        CHECK(retained == "{ this is not json",
+              "writes do not replace unreadable persisted state");
     }
 
     // --- Empty data_dir falls back to "data" (never "/state.json") ---
@@ -146,8 +152,7 @@ int main() {
         cfg.data_dir = "";
         // Run in a scratch CWD so the fallback "data/" dir it creates
         // does not pollute the build tree.
-        const std::string cwd_dir = "/tmp/parlay-store-test-cwd";
-        fs::remove_all(cwd_dir, ec);
+        const std::string cwd_dir = scratch + "/cwd";
         fs::create_directories(cwd_dir, ec);
         fs::current_path(cwd_dir, ec);
         parlay::Store s(cfg);
@@ -155,7 +160,7 @@ int main() {
         s.set("probe", "1");
         CHECK(fs::exists(cwd_dir + "/data/state.json"),
               "store empty data_dir falls back to ./data/state.json");
-        fs::current_path("/tmp", ec);
+        fs::current_path(original_cwd, ec);
         fs::remove_all(cwd_dir, ec);
     }
 
@@ -178,7 +183,7 @@ int main() {
         CHECK(!s.get("sharetarget:3"), "legacy pending entry deleted");
     }
 
-    fs::remove_all(dir, ec);
+    fs::remove_all(scratch, ec);
     std::cout << (failures == 0 ? "ALL PASS"
                                 : "FAILURES: " + std::to_string(failures))
               << "\n";

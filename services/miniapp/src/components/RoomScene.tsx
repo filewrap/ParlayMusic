@@ -40,23 +40,23 @@ export default function RoomScene(props: Props) {
   const [webgl, setWebgl] = useState(true);
 
   useEffect(() => {
+    if (!hostRef.current) return;
+    const host = hostRef.current;
+    const { reduced, theme } = propsRef.current;
+    const palette = palettes[theme] || palettes.midnight!;
+    let renderer: THREE.WebGLRenderer;
     try {
-      const canvas = document.createElement("canvas");
-      setWebgl(Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl")));
+      renderer = new THREE.WebGLRenderer({
+        antialias: !reduced,
+        powerPreference: reduced ? "low-power" : "high-performance",
+      });
     } catch {
       setWebgl(false);
+      return;
     }
-  }, []);
-
-  useEffect(() => {
-    if (!webgl || !hostRef.current) return;
-    const host = hostRef.current;
-    const { reduced } = propsRef.current;
-    const palette = palettes[propsRef.current.theme] || palettes.midnight!;
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !reduced,
-      powerPreference: "high-performance",
-    });
+    setWebgl(true);
+    renderer.domElement.tabIndex = 0;
+    renderer.domElement.setAttribute("aria-label", "3D room. Focus to move with arrow keys.");
     renderer.setPixelRatio(reduced ? 1 : Math.min(window.devicePixelRatio, 1.5));
     renderer.shadowMap.enabled = !reduced;
     host.appendChild(renderer.domElement);
@@ -146,10 +146,25 @@ export default function RoomScene(props: Props) {
     };
 
     const keys = new Set<string>();
-    const down = (e: KeyboardEvent) => keys.add(e.key.toLowerCase());
+    const clearKeys = () => keys.clear();
+    const down = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (e.ctrlKey || e.altKey || e.metaKey || !["a", "w", "s", "d", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(key)) return;
+      e.preventDefault();
+      keys.add(key);
+    };
     const up = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
-    window.addEventListener("keydown", down);
-    window.addEventListener("keyup", up);
+    const canvas = renderer.domElement;
+    canvas.addEventListener("keydown", down);
+    canvas.addEventListener("keyup", up);
+    canvas.addEventListener("blur", clearKeys);
+
+    const disposeMeshes = (group: THREE.Object3D) => group.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      object.geometry.dispose();
+      const materials: THREE.Material[] = Array.isArray(object.material) ? object.material : [object.material];
+      materials.forEach((material) => material.dispose());
+    });
 
     const raycaster = new THREE.Raycaster();
     const onPointer = (e: PointerEvent) => {
@@ -161,9 +176,11 @@ export default function RoomScene(props: Props) {
       raycaster.setFromCamera(ndc, camera);
       const hit = raycaster.intersectObject(floor)[0];
       if (!hit) return;
-      own.x = THREE.MathUtils.clamp(hit.point.x, -4.8, 4.8);
-      own.z = THREE.MathUtils.clamp(hit.point.z, -2.8, 3.8);
-      own.rotation = Math.atan2(hit.point.x - own.x, hit.point.z - own.z);
+      const x = THREE.MathUtils.clamp(hit.point.x, -4.8, 4.8);
+      const z = THREE.MathUtils.clamp(hit.point.z, -2.8, 3.8);
+      own.rotation = Math.atan2(x - own.x, z - own.z);
+      own.x = x;
+      own.z = z;
       propsRef.current.onMove({ ...own });
     };
     renderer.domElement.addEventListener("pointerdown", onPointer);
@@ -228,6 +245,7 @@ export default function RoomScene(props: Props) {
       for (const [id, group] of avatars) {
         if (!seen.has(id)) {
           scene.remove(group);
+          disposeMeshes(group);
           avatars.delete(id);
         }
       }
@@ -238,24 +256,21 @@ export default function RoomScene(props: Props) {
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
-      window.removeEventListener("keydown", down);
-      window.removeEventListener("keyup", up);
-      renderer.domElement.removeEventListener("pointerdown", onPointer);
+      canvas.removeEventListener("keydown", down);
+      canvas.removeEventListener("keyup", up);
+      canvas.removeEventListener("blur", clearKeys);
+      canvas.removeEventListener("pointerdown", onPointer);
+      disposeMeshes(scene);
+      sun.shadow.dispose();
       renderer.dispose();
-      host.removeChild(renderer.domElement);
+      renderer.forceContextLoss();
+      canvas.remove();
     };
-  }, [webgl]);
+  }, [props.reduced, props.theme]);
 
-  if (!webgl)
-    return (
-      <div className="yt-empty">
-        <div>
-          <p className="yt-empty-title">Lightweight room view</p>
-          <p className="muted small">
-            3D is unavailable on this device. Room and playback controls still work.
-          </p>
-        </div>
-      </div>
-    );
-  return <div ref={hostRef} className="scene-host" />;
+  return <div ref={hostRef} className="scene-host">
+    {!webgl && <div className="yt-empty" role="status">
+      <p>3D is unavailable on this device. Room and playback controls still work.</p>
+    </div>}
+  </div>;
 }

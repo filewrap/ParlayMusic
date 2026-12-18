@@ -321,11 +321,8 @@ func (m *Manager) persistLocked(rs *roomState) error {
 	st.PositionSec = positionLocked(rs)
 	st.UpdatedAt = time.Now().Unix()
 	st.Current = nil
-	if err := m.store.PutRoom(st); err != nil {
+	if err := m.store.PutRoomAndQueue(st); err != nil {
 		return fmt.Errorf("room: persist chat %d: %w", st.ChatID, err)
-	}
-	if err := m.store.PutQueue(st.ChatID, st.Queue); err != nil {
-		return fmt.Errorf("room: persist chat %d queue: %w", st.ChatID, err)
 	}
 	return nil
 }
@@ -1747,6 +1744,7 @@ func (m *Manager) SetFX(chatID int64, effect string, params map[string]float64) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rs := m.getOrCreateLocked(chatID)
+	priorEffect, priorParams := rs.st.FXPreset, rs.st.FXParams
 	rs.st.FXPreset = effect
 	cp := make(map[string]float64, len(params))
 	for k, v := range params {
@@ -1754,6 +1752,7 @@ func (m *Manager) SetFX(chatID int64, effect string, params map[string]float64) 
 	}
 	rs.st.FXParams = cp
 	if err := m.persistLocked(rs); err != nil {
+		rs.st.FXPreset, rs.st.FXParams = priorEffect, priorParams
 		return model.NowPlaying{}, err
 	}
 	return snapshotLocked(rs), nil

@@ -3,9 +3,8 @@ package ml
 import (
 	"context"
 	"encoding/json"
-	"net"
-	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,24 +15,22 @@ import (
 
 // fakeMl is a minimal ml-python: answers requests, records actions.
 type fakeMl struct {
+	mu       sync.Mutex
 	actions  []string
 	payloads []map[string]any
 }
 
-func startFakeMl(t *testing.T, sock string) *fakeMl {
+func (f *fakeMl) snapshot() ([]string, []map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.actions...), append([]map[string]any(nil), f.payloads...)
+}
+
+func startFakeMl(t *testing.T, b *Broker) *fakeMl {
 	t.Helper()
-	_ = os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
+	conn := pipePeer(t, b)
 	f := &fakeMl{}
 	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
 		defer conn.Close()
 		for {
 			raw, err := uds.ReadFrame(conn)
@@ -46,8 +43,10 @@ func startFakeMl(t *testing.T, sock string) *fakeMl {
 				Payload   map[string]any `json:"payload"`
 			}
 			_ = json.Unmarshal(raw, &frame)
+			f.mu.Lock()
 			f.actions = append(f.actions, frame.Action)
 			f.payloads = append(f.payloads, frame.Payload)
+			f.mu.Unlock()
 			data := map[string]any{"ok": true}
 			if frame.Action == "ml.recommend" {
 				data = map[string]any{"session_id": "s1", "items": []any{
@@ -76,11 +75,13 @@ func testBroker(t *testing.T) (*Broker, *store.Store, string) {
 	t.Cleanup(func() { st.Close() })
 	sock := filepath.Join(dir, "parlay-ml.sock")
 	server := uds.NewServer(filepath.Join(dir, "backend.sock"))
-	return New(sock, st, server), st, sock
+	b := New(sock, st, server)
+	t.Cleanup(b.Close)
+	return b, st, sock
 }
 
 func TestOutboxDrainsInOrderAndAcks(t *testing.T) {
-	b, st, sock := testBroker(t)
+	b, st, _ := testBroker(t)
 	track := model.Track{ID: "abc123", Source: "youtube", Title: "Song", DurationSec: 200}
 	// ML down: recording queues, nothing lost.
 	b.RecordStarted(-100, track, 7, "play")
@@ -88,21 +89,22 @@ func TestOutboxDrainsInOrderAndAcks(t *testing.T) {
 	if st.MlOutboxDepth() != 3 { // catalog + started + ended
 		t.Fatalf("depth = %d, want 3", st.MlOutboxDepth())
 	}
-	fake := startFakeMl(t, sock)
+	fake := startFakeMl(t, b)
 	b.Flush(context.Background())
 	if st.MlOutboxDepth() != 0 {
 		t.Fatalf("depth after flush = %d", st.MlOutboxDepth())
 	}
+	actions, payloads := fake.snapshot()
 	want := []string{"catalog.upsert", "interaction.record", "interaction.record"}
-	if len(fake.actions) != len(want) {
-		t.Fatalf("actions %v", fake.actions)
+	if len(actions) != len(want) {
+		t.Fatalf("actions %v", actions)
 	}
 	for i := range want {
-		if fake.actions[i] != want[i] {
-			t.Fatalf("action %d = %s want %s", i, fake.actions[i], want[i])
+		if actions[i] != want[i] {
+			t.Fatalf("action %d = %s want %s", i, actions[i], want[i])
 		}
 	}
-	ended := fake.payloads[2]["events"].([]any)[0].(map[string]any)
+	ended := payloads[2]["events"].([]any)[0].(map[string]any)
 	if ended["kind"] != "TrackEnded" || ended["requested_by"].(float64) != 7 ||
 		ended["position_sec"].(float64) != 190 || ended["end_reason"] != "natural" {
 		t.Fatalf("ended payload %v", ended)
@@ -113,8 +115,8 @@ func TestOutboxDrainsInOrderAndAcks(t *testing.T) {
 }
 
 func TestRecommendDropsSeedAndMintsToken(t *testing.T) {
-	b, _, sock := testBroker(t)
-	startFakeMl(t, sock)
+	b, _, _ := testBroker(t)
+	startFakeMl(t, b)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := b.proxyEnriched(ctx, uds.Request{Action: "ml.recommend",
@@ -136,7 +138,7 @@ func TestRecommendDropsSeedAndMintsToken(t *testing.T) {
 		t.Fatalf("discovery hydration missing url: %v", item["track"])
 	}
 	resolved, err := b.resolve(ctx, uds.Request{
-		Payload: json.RawMessage(`{"token":"` + token + `"}`)})
+		UserID: 7, HasUserID: true, ChatID: -100, HasChatID: true, Payload: json.RawMessage(`{"token":"` + token + `"}`)})
 	if err != nil || resolved.(map[string]any)["session_id"] != "s1" {
 		t.Fatalf("resolve %v %v", resolved, err)
 	}
@@ -168,7 +170,7 @@ func TestCanonicalAndSeed(t *testing.T) {
 // Parlay-ML once (same event_id); play/click rows are skipped
 // (playback arrives via interaction.record — no double-count).
 func TestSharedFeedbackForwardsOnlySignals(t *testing.T) {
-	b, st, sock := testBroker(t)
+	b, st, _ := testBroker(t)
 	for _, ev := range []store.FeedbackEvent{
 		{EventID: "e-play", UserID: 7, TrackID: "youtube:a", EventType: "play"},
 		{EventID: "e-plus", UserID: 7, TrackID: "youtube:a", EventType: "positive"},
@@ -179,25 +181,27 @@ func TestSharedFeedbackForwardsOnlySignals(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fake := startFakeMl(t, sock)
+	fake := startFakeMl(t, b)
 	b.FlushSharedFeedback(context.Background())
-	if len(fake.actions) != 2 || fake.actions[0] != "ml.feedback" ||
-		fake.actions[1] != "ml.feedback" {
-		t.Fatalf("actions %v, want 2x ml.feedback", fake.actions)
+	actions, payloads := fake.snapshot()
+	if len(actions) != 2 || actions[0] != "ml.feedback" ||
+		actions[1] != "ml.feedback" {
+		t.Fatalf("actions %v, want 2x ml.feedback", actions)
 	}
-	if fake.payloads[0]["event_id"] != "e-plus" ||
-		fake.payloads[0]["signal"].(float64) != 1 ||
-		fake.payloads[1]["event_id"] != "e-minus" ||
-		fake.payloads[1]["signal"].(float64) != -1 {
-		t.Fatalf("payloads %v", fake.payloads)
+	if payloads[0]["event_id"] != "e-plus" ||
+		payloads[0]["signal"].(float64) != 1 ||
+		payloads[1]["event_id"] != "e-minus" ||
+		payloads[1]["signal"].(float64) != -1 {
+		t.Fatalf("payloads %v", payloads)
 	}
 	if got := st.MlFeedbackCursor(); got != 4 {
 		t.Fatalf("cursor = %d, want 4", got)
 	}
 	// Replay from persisted cursor forwards nothing again.
 	b.FlushSharedFeedback(context.Background())
-	if len(fake.actions) != 2 {
-		t.Fatalf("replay forwarded again: %v", fake.actions)
+	actions, _ = fake.snapshot()
+	if len(actions) != 2 {
+		t.Fatalf("replay forwarded again: %v", actions)
 	}
 }
 

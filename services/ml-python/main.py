@@ -83,15 +83,16 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 0
     if args.rollback:
         from trainer.engine import rollback_prod
-        print(json.dumps(rollback_prod(), indent=2, default=str))
-        return 0
+        result = rollback_prod()
+        print(json.dumps(result, indent=2, default=str))
+        return 1 if result["status"] == "blocked" else 0
     if args.clean_dry_run:
         n = await jobs.catalog_clean_job(dry_run=True)
         print(f"DRY RUN: would remove ~{n} catalog rows + old snapshots.")
         return 0
 
     trainer = TrainingEngine()
-    if args.bootstrap or args.train or args.light_train or args.deep_train or args.smoke:
+    if args.bootstrap or args.train or args.light_train or args.deep_train or args.weekly_ncf or args.smoke:
         light = bool(args.light_train) and not bool(args.deep_train)
         svd, ncf, metrics = await loop.run_in_executor(None, lambda: trainer.run(
             use_synthetic=args.bootstrap,
@@ -102,9 +103,10 @@ async def _async_main(args: argparse.Namespace) -> int:
         logger.info("Training complete -> %s", metrics)
         if args.smoke:
             print("SMOKE:", json.dumps(metrics, indent=2, default=str))
-            return 0
-        # Serve only what the registry promoted.
-        svd, ncf = trainer.load_promoted()
+            return 1 if metrics.get("error") else 0
+        # Explicit CLI jobs terminate; they must not replace the running daemon socket.
+        print(json.dumps(metrics, default=str))
+        return 1 if metrics.get("error") else 0
     else:
         svd, ncf = trainer.load_promoted()
         if svd is None and ncf is None and not any(_bundle(trainer).values()):

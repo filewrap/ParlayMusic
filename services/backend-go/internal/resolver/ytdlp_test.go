@@ -103,55 +103,6 @@ func TestYtDlpDaemonBadURLFailsHonestly(t *testing.T) {
 
 // --- live tests (PARLAY_LIVE_TEST=1) -----------------------------------
 
-func TestLiveYouTubePlayer(t *testing.T) {
-	requireLive(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	res := NewYouTubeResolver(NewYtDlpClient())
-	defer res.ytdlp.Close()
-	start := time.Now()
-	track, err := res.Resolve(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("YouTube player resolve failed: %v", err)
-	}
-	t.Logf("YouTube player resolve: %s in %s", track.Title, elapsed)
-	if track.ID != "dQw4w9WgXcQ" {
-		t.Errorf("track id = %q, want dQw4w9WgXcQ", track.ID)
-	}
-	if track.DurationSec != 213 {
-		t.Errorf("duration = %d, want 213", track.DurationSec)
-	}
-	if !strings.Contains(track.Title, "Rick Astley") {
-		t.Errorf("title = %q, want Rick Astley", track.Title)
-	}
-	if track.StreamURL == "" {
-		t.Errorf("no stream URL resolved")
-	} else if !strings.Contains(track.StreamURL, "googlevideo.com") {
-		t.Errorf("stream URL = %q, want a googlevideo.com URL", track.StreamURL)
-	}
-}
-
-func TestLiveYouTubeSearch(t *testing.T) {
-	requireLive(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	res := NewYouTubeResolver(nil)
-	start := time.Now()
-	tracks, err := res.Search(ctx, "never gonna give you up rick astley", 3)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("YouTube search failed: %v", err)
-	}
-	t.Logf("YouTube search: %d results in %s", len(tracks), elapsed)
-	if len(tracks) == 0 {
-		t.Fatalf("no search results")
-	}
-	if tracks[0].ID != "dQw4w9WgXcQ" {
-		t.Errorf("top hit id = %q, want dQw4w9WgXcQ", tracks[0].ID)
-	}
-}
-
 func TestLiveJioSaavnSong(t *testing.T) {
 	requireLive(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -247,47 +198,6 @@ func TestLiveRadioProbe(t *testing.T) {
 	t.Logf("radio probe groovesalad: %+v", probe)
 	if !probe.Reachable {
 		t.Errorf("SomaFM Groove Salad probe says unreachable: %s", probe.Probe)
-	}
-}
-
-func TestLiveDaemonExtractYouTube(t *testing.T) {
-	requireLive(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	client := NewYtDlpClient()
-	defer client.Close()
-	start := time.Now()
-	info, err := client.Extract(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("daemon extract failed: %v", err)
-	}
-	t.Logf("daemon extract: id=%v title=%v in %s", info["id"], info["title"], elapsed)
-	if info["id"] != "dQw4w9WgXcQ" {
-		t.Errorf("extract id = %v", info["id"])
-	}
-}
-
-func TestLiveDaemonDownloadYouTube(t *testing.T) {
-	requireLive(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	client := NewYtDlpClient()
-	defer client.Close()
-	start := time.Now()
-	path, err := client.Download(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", dir)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("daemon download failed: %v", err)
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("downloaded file not stat-able: %v", err)
-	}
-	t.Logf("daemon download: %s (%d bytes) in %s", path, st.Size(), elapsed)
-	if st.Size() < 1024 {
-		t.Errorf("downloaded file is suspiciously small: %d bytes", st.Size())
 	}
 }
 

@@ -186,6 +186,9 @@ type cgoStream struct {
 // (refusing to play slow-reverb at the slowest room speed) is
 // worse.
 func (s *cgoStream) applyOptions(opts Options) error {
+	if err := opts.ValidateEngine(); err != nil {
+		return err
+	}
 	opts = opts.Normalized()
 	preset := opts.Effect
 	if preset == "" {
@@ -199,10 +202,6 @@ func (s *cgoStream) applyOptions(opts Options) error {
 	}
 
 	speed := opts.Speed * PresetRate(preset, opts.EffectParams)
-	if speed > EngineMaxSpeed {
-		return fmt.Errorf("dsp: combined speed %.2f exceeds the engine limit %.1f (room speed %.2f × preset rate %.2f for %q)",
-			speed, EngineMaxSpeed, opts.Speed, PresetRate(preset, opts.EffectParams), preset)
-	}
 	if speed < EngineMinSpeed {
 		speed = EngineMinSpeed
 	}

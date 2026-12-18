@@ -1,3 +1,5 @@
+> Current behavior supersedes older entries: [YouTube playback and metadata](docs/YOUTUBE.md). No YouTube audio download, relay, or token sidecar.
+
 # Parlay — v0.3.1 Release (Phase 10 UI completion + NubCoders primary resolver)
 
 > **Historical document.** Describes an earlier phase/topology.

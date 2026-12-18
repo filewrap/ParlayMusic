@@ -1,138 +1,188 @@
-// Ported from Parlay web/components/youtube-player.tsx:
-// personal-room local playback following the authoritative
-// timeline (consent-gated unmute, local volume, 2.5 s seek sync).
 import { useEffect, useRef, useState } from "react";
-import { Volume2, VolumeX } from "lucide-react";
+import { ExternalLink, RefreshCw } from "lucide-react";
 import type { Snapshot, YouTubePlayer } from "../lib/types";
-import { authoritativePosition, shouldSeek } from "../lib/timeline";
+import { authoritativePosition } from "../lib/timeline";
+
+let playerAPI: Promise<NonNullable<typeof window.YT>> | undefined;
+function loadPlayerAPI() {
+  if (window.YT?.Player) return Promise.resolve(window.YT);
+  if (playerAPI) return playerAPI;
+  playerAPI = new Promise((resolve, reject) => {
+    const prior = window.onYouTubeIframeAPIReady;
+    const script = document.createElement("script");
+    script.src = "https://www.youtube.com/iframe_api";
+    script.async = true;
+    const clean = () => {
+      window.clearTimeout(timeout);
+      if (window.onYouTubeIframeAPIReady === ready) window.onYouTubeIframeAPIReady = prior;
+    };
+    const failed = () => {
+      clean();
+      script.remove();
+      reject(new Error("The YouTube player could not load here."));
+    };
+    const timeout = window.setTimeout(failed, 12000);
+    const ready = () => {
+      clean();
+      if (window.YT?.Player) resolve(window.YT);
+      else reject(new Error("The YouTube player is unavailable here."));
+      prior?.();
+    };
+    window.onYouTubeIframeAPIReady = ready;
+    script.onerror = failed;
+    document.head.appendChild(script);
+  });
+  return playerAPI;
+}
 
 export default function YouTubePlayerView({
   playback,
+  connected,
 }: {
   playback: Snapshot["playback"];
+  connected: boolean;
+}) {
+  const track = playback.track;
+  const videoId = /^[a-zA-Z0-9_-]{11}$/.test(track?.youtube_id || "") ? track?.youtube_id : undefined;
+  if (videoId) {
+    return <DevicePlayer videoId={videoId} playback={playback} connected={connected} />;
+  }
+  let source = "";
+  try {
+    const url = new URL(track?.source_url || "");
+    if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) source = url.href;
+  } catch { /* no valid public link */ }
+  return <div className="local-player">
+    <p>This track has no supported device preview.</p>
+    {source && <a className="source-link" href={source} target="_blank" rel="noreferrer">Open the source <ExternalLink size={15} /></a>}
+  </div>;
+}
+
+function DevicePlayer(props: { videoId: string; playback: Snapshot["playback"]; connected: boolean }) {
+  const region = useRef<HTMLDivElement>(null);
+  const [fits, setFits] = useState(false);
+  useEffect(() => {
+    const el = region.current;
+    if (!el) return;
+    const measure = () => setFits(el.clientWidth >= 200);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={region}>
+    {fits ? <EmbeddedPlayer key={props.videoId} {...props} /> : <div className="local-player">
+      <a className="source-link" href={`https://www.youtube.com/watch?v=${props.videoId}`} target="_blank" rel="noreferrer">
+        Open in YouTube <ExternalLink size={15} />
+      </a>
+    </div>}
+  </div>;
+}
+
+function EmbeddedPlayer({ videoId, playback, connected }: {
+  videoId: string;
+  playback: Snapshot["playback"];
+  connected: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const player = useRef<YouTubePlayer | null>(null);
-  const [consented, setConsented] = useState(false);
-  const [muted, setMuted] = useState(true);
-  const [volume, setVolume] = useState(55);
-  const videoId = playback.track?.youtube_id;
-  const playbackRef = useRef(playback);
-  playbackRef.current = playback;
+  const started = useRef(false);
+  const visible = useRef(true);
+  const available = useRef(true);
+  const [status, setStatus] = useState<"loading" | "ready" | "blocked">("loading");
+  const [error, setError] = useState("");
+  const [canSync, setCanSync] = useState(false);
 
   useEffect(() => {
-    if (!videoId || !host.current) return;
+    const container = host.current;
+    if (!container) return;
     let disposed = false;
-    const create = () => {
-      if (disposed || !host.current || !window.YT) return;
-      player.current?.destroy();
-      player.current = new window.YT.Player(host.current, {
+    let readyTimer: number | undefined;
+    let observer: IntersectionObserver | undefined;
+    const suspend = () => {
+      if (started.current && (!visible.current || document.hidden)) player.current?.pauseVideo();
+    };
+    document.addEventListener("visibilitychange", suspend);
+    if ("IntersectionObserver" in window) {
+      observer = new IntersectionObserver(([entry]) => {
+        visible.current = Boolean(entry?.isIntersecting && entry.intersectionRatio >= .5);
+        suspend();
+      }, { threshold: [0, .5] });
+      observer.observe(container);
+    }
+    const blocked = (message: string) => {
+      if (disposed || !available.current) return;
+      available.current = false;
+      if (started.current) player.current?.pauseVideo();
+      window.clearTimeout(readyTimer);
+      setError(message);
+      setStatus("blocked");
+      setCanSync(false);
+    };
+    void loadPlayerAPI().then(({ Player, PlayerState }) => {
+      if (disposed) return;
+      // The IFrame API replaces this child, not the React-managed host.
+      const target = document.createElement("div");
+      container.replaceChildren(target);
+      readyTimer = window.setTimeout(() => blocked("The YouTube player did not respond here."), 12000);
+      player.current = new Player(target, {
         width: "100%",
         height: "100%",
         videoId,
-        playerVars: { playsinline: 1, controls: 1, rel: 0 },
+        playerVars: { playsinline: 1, controls: 1, autoplay: 0, origin: window.location.origin },
         events: {
           onReady: () => {
-            player.current?.mute();
-            player.current?.seekTo(authoritativePosition(playbackRef.current), true);
+            if (disposed || !available.current) return;
+            window.clearTimeout(readyTimer);
+            setStatus("ready");
+          },
+          onStateChange: ({ data }: { data: number }) => {
+            if (disposed || !available.current || data !== PlayerState.PLAYING) return;
+            started.current = true;
+            setCanSync(true);
+            suspend();
+          },
+          onError: ({ data }: { data: number }) => blocked(
+            data === 101 || data === 150 ? "The owner turned off embedded playback for this video." :
+            data === 100 ? "This video is unavailable or private." :
+            data === 153 ? "YouTube could not verify this embedded browser." :
+            "YouTube could not play this video here.",
+          ),
+          onAutoplayBlocked: () => {
+            if (!disposed && available.current) setError("Use the Play control in the YouTube player.");
           },
         },
       });
-    };
-    if (window.YT) create();
-    else {
-      const existing = document.querySelector("script[data-youtube-api]");
-      if (!existing) {
-        const script = document.createElement("script");
-        script.src = "https://www.youtube.com/iframe_api";
-        script.dataset.youtubeApi = "true";
-        document.head.appendChild(script);
-      }
-      const prior = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        prior?.();
-        create();
-      };
-    }
+    }).catch(() => blocked("The YouTube player could not load here."));
     return () => {
       disposed = true;
+      window.clearTimeout(readyTimer);
+      document.removeEventListener("visibilitychange", suspend);
+      observer?.disconnect();
       player.current?.destroy();
       player.current = null;
+      container.replaceChildren();
     };
   }, [videoId]);
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
-      if (!player.current || !consented) return;
-      const target = authoritativePosition(playbackRef.current);
-      if (shouldSeek(player.current.getCurrentTime(), target))
-        player.current.seekTo(target, true);
-      if (playbackRef.current.status === "playing") player.current.playVideo();
-      else player.current.pauseVideo();
-    }, 3000);
-    return () => window.clearInterval(interval);
-  }, [consented]);
+    if ((!connected || playback.status !== "playing") && started.current)
+      player.current?.pauseVideo();
+  }, [connected, playback.status]);
 
-  if (!playback.track)
-    return <div className="yt-empty">The player will show the authoritative room track.</div>;
-  if (!videoId)
-    return (
-      <div className="yt-empty">
-        <div>
-          <p className="yt-empty-title">Preview unavailable</p>
-          <a href={playback.track.source_url} target="_blank" rel="noreferrer">
-            Open the supported source
-          </a>
-          <p className="muted small">
-            Parlay does not simulate playback for unsupported sources.
-          </p>
-        </div>
-      </div>
-    );
-  return (
-    <div className="yt-shell">
-      <div ref={host} className="yt-host" />
-      {!consented && (
-        <button
-          className="yt-consent"
-          onClick={() => {
-            setConsented(true);
-            player.current?.playVideo();
-          }}
-        >
-          <span>
-            <strong>Tap to play on this device</strong>
-            <span className="muted">
-              The visible YouTube player follows the room timeline.
-            </span>
-          </span>
-        </button>
-      )}
-      <div className="yt-volume">
-        <button
-          aria-label={muted ? "Unmute local player" : "Mute local player"}
-          onClick={() => {
-            const next = !muted;
-            setMuted(next);
-            if (next) player.current?.mute();
-            else player.current?.unMute();
-          }}
-        >
-          {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
-        </button>
-        <input
-          aria-label="Local volume"
-          type="range"
-          min="0"
-          max="100"
-          value={volume}
-          onChange={(e) => {
-            const next = Number(e.target.value);
-            setVolume(next);
-            player.current?.setVolume(next);
-          }}
-        />
-      </div>
+  return <section className="local-player" aria-label="YouTube device player">
+    <p className="muted small">Use YouTube’s Play control to start on this device. It does not start a Telegram voice chat.</p>
+    <div ref={host} className="yt-embed" hidden={status === "blocked"} />
+    {status === "loading" && <p className="muted small" role="status">Loading YouTube player…</p>}
+    {error && <p role="status">{error}</p>}
+    <div className="row local-actions">
+      {status === "ready" && <button className="ghost" disabled={!connected || !canSync || playback.status !== "playing"}
+        onClick={() => {
+          if (visible.current && !document.hidden) player.current?.seekTo(authoritativePosition(playback), true);
+        }}><RefreshCw size={15} /> Sync to live position</button>}
+      <a className="source-link" href={`https://www.youtube.com/watch?v=${videoId}`} target="_blank" rel="noreferrer">
+        Open in YouTube <ExternalLink size={15} />
+      </a>
     </div>
-  );
+  </section>;
 }

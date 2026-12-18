@@ -13,9 +13,7 @@ import (
 	"parlay/backend-go/internal/uds"
 )
 
-// handleYouTube implements download.youtube (§2.1): bare query ->
-// YouTube search first (the registry resolves it), URL -> direct.
-// Returns an MP3 file via the warm yt-dlp daemon (no per-call fork).
+// Reject before creating a job, touching the cache, or contacting any provider.
 func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, error) {
 	body, err := decodeDownloadRequest(req)
 	if err != nil {
@@ -24,25 +22,7 @@ func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, erro
 	if strings.TrimSpace(body.Query) == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required")
 	}
-	prefs := s.prefs.Get(body.RequestedBy)
-	if err := checkDaemonFormat(prefs); err != nil {
-		return nil, err
-	}
-	return s.runJob(ctx, req, "download.youtube", body.Query, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
-		track, err := s.resolveTrack(ctx, body.Query)
-		if err != nil {
-			return nil, err
-		}
-		res, err := s.downloadTrack(ctx, run, track, dest)
-		if err != nil {
-			return nil, err
-		}
-		path, size, oversize, err := s.finishFile(body.RequestedBy, res, true)
-		if err != nil {
-			return nil, err
-		}
-		return fileResult(path, res.Track, size, oversize), nil
-	})
+	return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, resolver.YouTubePlaybackError(body.Query).Error())
 }
 
 // handleDeezer implements download.deezer (§2.2). Without DEEZER_ARL

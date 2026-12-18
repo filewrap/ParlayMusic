@@ -335,6 +335,13 @@ _FEEDBACK_COLUMNS = [
 ]
 
 
+def claim_event(conn, event_id):
+    """Call inside the same transaction as the durable event effect."""
+    return (not event_id or conn.execute(
+        "INSERT OR IGNORE INTO event_receipts(event_id) VALUES (?)", (event_id,)
+    ).rowcount == 1)
+
+
 def _unify_schema():
     for col, ddl in [(c, d) for _, c, d in _UNIFY_COLUMNS if _ == "songs"]:
         _ensure_column(DB_CATALOG, "songs", col, ddl)
@@ -345,6 +352,11 @@ def _unify_schema():
         _ensure_column(DB_HISTORY, table, col, ddl)
     for table, col, ddl in _FEEDBACK_COLUMNS:
         _ensure_column(DB_FEEDBACK, table, col, ddl)
+    # The receipt and target row commit in the same SQLite file. Separate
+    # tables avoid rejecting historical duplicate rows during upgrades.
+    for db in (DB_HISTORY, DB_FEEDBACK):
+        with get_conn(db) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS event_receipts (event_id TEXT PRIMARY KEY)")
     with get_conn(DB_CATALOG) as conn:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS ml_events_seen (

@@ -106,9 +106,7 @@ func (s *SoundCloudResolver) Download(ctx context.Context, track Track, destDir 
 }
 
 // AppleResolver: metadata only (DRM audio); ladder plays it.
-// Native shape first (iTunes Lookup, NoxBeats links.cpp), yt-dlp
-// extract only when the lookup yields nothing (playlist links,
-// regional catalogue gaps).
+// Use the official iTunes Lookup endpoint. The pinned worker has no Apple Music extractor.
 type AppleResolver struct {
 	ytdlp *YtDlpClient
 	links *linkResolver
@@ -124,16 +122,7 @@ func (a *AppleResolver) Resolve(ctx context.Context, query string) (Track, error
 	if t, ok := a.resolveITunes(ctx, q); ok {
 		return t, nil
 	}
-	info, err := a.ytdlp.Extract(ctx, q)
-	if err != nil {
-		return Track{}, engineUnavailable(SourceApple, "iTunes lookup empty and yt-dlp extract failed: %v", err)
-	}
-	t := trackFromYtInfo(info, string(SourceApple), query)
-	t.StreamURL = "" // DRM: never a playable URL
-	if t.Title == "" {
-		return Track{}, engineUnavailable(SourceApple, "no metadata for %q", query)
-	}
-	return t, nil
+	return Track{}, engineUnavailable(SourceApple, "iTunes metadata unavailable for this link")
 }
 
 // resolveITunes is the NoxBeats Apple path: parse the link, look

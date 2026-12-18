@@ -252,12 +252,13 @@ func run() error {
 	// never blocks startup. Constructed before ListenRoom so room
 	// OnAction hooks see deps.ML from the first action.
 	deps.ML = ml.New(cfg.MlSocketPath(), st, server)
-	deps.ML.Start(context.Background())
+	defer deps.ML.Close()
 	deps.ListenRoom = makeListenRoom(server, deps)
 	deps.ListenRoom.Start()
 	defer deps.ListenRoom.Stop()
 
 	registerAll(server, deps)
+	deps.ML.Start(context.Background())
 
 	// Phase 6: the HTTP server — Mini App bundle, /api/v1 state
 	// + control (a transport into the same gui.* / vc.* actions

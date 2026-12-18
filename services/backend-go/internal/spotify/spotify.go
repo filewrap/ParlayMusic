@@ -81,6 +81,9 @@ type Service struct {
 	appTok     string
 	appTokenEx int64
 
+	// Serialize refreshes and updates for the same stored credential.
+	tokenLocks [64]sync.Mutex
+
 	// Login states: single-use, 10-minute TTL (inventory §8.2).
 	stateMu sync.Mutex
 	states  map[string]authState

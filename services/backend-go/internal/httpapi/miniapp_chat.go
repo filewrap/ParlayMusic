@@ -55,18 +55,35 @@ func (g *gatewayState) handleMiniAppChat(w http.ResponseWriter,
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := os.Getenv("PARLAY_TOKEN"); tok != "" {
-		req.Header.Set("X-Parlay-Token", tok)
+	tok := os.Getenv("PARLAY_TOKEN")
+	if tok == "" {
+		gatewayError(w, http.StatusServiceUnavailable, "chat_disabled",
+			"chat bridge is not configured", nil)
+		return
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	req.Header.Set("X-Parlay-Token", tok)
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // never forward the internal token
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		gatewayError(w, http.StatusBadGateway, "core_unreachable",
-			"core chat API unreachable: "+err.Error(), nil)
+			"core chat API unreachable", nil)
 		return
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || (resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		gatewayError(w, http.StatusBadGateway, "chat_proxy", "invalid response from core chat API", nil)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(data) > 1<<20 || !json.Valid(data) {
+		gatewayError(w, http.StatusBadGateway, "chat_proxy", "invalid response from core chat API", nil)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(data)

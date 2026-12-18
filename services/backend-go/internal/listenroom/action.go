@@ -130,6 +130,14 @@ func (s *Service) Action(ctx context.Context, roomID string, userID int64, actio
 		return nil, roomErr("access_revoked", "Room access is not active", 403)
 	}
 
+	// The Mini App's search resolves official browser-player links, not
+	// sources authorized for redistribution into Telegram voice. No
+	// group upload/library selector has been verified for this surface.
+	if rec.Kind == "group" && (action == "queue_add" || action == "force_play") {
+		s.mu.Unlock()
+		return nil, roomErr("unsupported_source", "Add audio you have permission to play directly in the Telegram group. YouTube plays only in the browser player.", 422)
+	}
+
 	// Idempotent replay.
 	actionKey := fmt.Sprintf("%s:%d:%s", roomID, userID, actionID)
 	if raw, found, err := s.st.KVGet(store.BucketListenRoomActions, actionKey); err == nil && found {
@@ -141,6 +149,10 @@ func (s *Service) Action(ctx context.Context, roomID string, userID int64, actio
 			}
 			var snap Snapshot
 			if json.Unmarshal(prev.Snapshot, &snap) == nil && snap.ID != "" {
+				if snap.Kind == "group" {
+					snap.Playback = groupPlaybackSnapshot(snap.Playback, snap.Playback.ServerTime)
+					snap.Permissions.Queue = false
+				}
 				return &ActionResult{Snapshot: &snap}, nil
 			}
 			return &ActionResult{Pending: true}, nil
@@ -205,11 +217,7 @@ func (s *Service) Action(ctx context.Context, roomID string, userID int64, actio
 			s.mu.Unlock()
 			return nil, roomErr("playback_unavailable", "Group playback did not confirm the action", 503)
 		}
-		clean, cerr := CleanPlayback(*actual, s.nowF())
-		if cerr != nil {
-			s.mu.Unlock()
-			return nil, cerr
-		}
+		clean := groupPlaybackSnapshot(*actual, s.nowF())
 		// Reload: the VC bridge may have published playback meanwhile.
 		fresh, lerr := s.load(roomID)
 		if lerr != nil {
@@ -369,9 +377,6 @@ func (s *Service) apply(ctx context.Context, rec *roomRecord, actor *Member, act
 		}
 		if settings.OwnerLock && !personalOwner && rec.Kind == "personal" {
 			return false, nil, "", roomErr("owner_lock", "Owner Lock is enabled", 403)
-		}
-		if rec.Kind == "group" {
-			return false, &playbackCall{action: action, track: resolved}, "", nil
 		}
 		if action == "queue_add" && rec.Data.Playback.Track != nil {
 			rec.Data.Playback.Queue = append(rec.Data.Playback.Queue, *resolved)

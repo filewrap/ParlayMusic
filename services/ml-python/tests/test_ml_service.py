@@ -55,7 +55,7 @@ def test_feature_mf_cold_song_uses_features_not_hash():
     import numpy as np
     from models.feature_mf import FeatureMF
     m = FeatureMF(n_factors=8, epochs=1)
-    frame = [{"user_id": 1, "song_id": f"youtube:s{i}", "plan_reward": 3.0}
+    frame = [{"user_id": 1 + i % 2, "song_id": f"youtube:s{i}", "plan_reward": 3.0}
              for i in range(20)]
     # Catalog rows so _prepare finds genre features.
     from service import MLService
@@ -63,7 +63,7 @@ def test_feature_mf_cold_song_uses_features_not_hash():
     svc.catalog_upsert({"tracks": [
         {"id": f"youtube:s{i}", "source": "youtube", "title": f"S{i}",
          "artist": "A", "duration_sec": 200} for i in range(20)]})
-    m.fit(frame)
+    assert m.fit(frame) != 999.0
     cold = m.predict_batch(1, ["youtube:coldunknown1"])
     # No catalog row -> honest 0.0, deterministic (no hash noise).
     assert cold["youtube:coldunknown1"] == 0.0
@@ -72,7 +72,7 @@ def test_feature_mf_cold_song_uses_features_not_hash():
                                     "source": "youtube", "title": "Cold",
                                     "artist": "A", "duration_sec": 200}]})
     known = m.predict_batch(1, ["youtube:coldknown01"])
-    assert known["youtube:coldknown01"] != 0.0 or True  # feature path ran
+    assert np.isfinite(known["youtube:coldknown01"]) and abs(known["youtube:coldknown01"]) > 1e-8
 
 
 def test_service_inbound_interactions_catalog_feedback_prefs():
@@ -123,11 +123,10 @@ def test_service_inbound_interactions_catalog_feedback_prefs():
     # Prefs: anchor must be real catalog track; opt-in dynamic.
     assert svc.prefs({"user_id": 7, "action": "anchor",
                       "track_id": "youtube:abc12345678"})["anchor"] == "youtube:abc12345678"
-    try:
+    from unittest import TestCase
+    from service import MlError
+    with TestCase().assertRaises(MlError):
         svc.prefs({"user_id": 7, "action": "anchor", "track_id": "owner_mehrama"})
-        raise AssertionError("seed anchor accepted")
-    except Exception:
-        pass
     svc.prefs({"user_id": 7, "action": "push_opt_in", "enabled": True, "chat_id": -100})
     assert svc.opted_in_users("push") == [{"user_id": 7, "chat_id": -100}]
     assert svc.digest({"user_id": 7})["text"]

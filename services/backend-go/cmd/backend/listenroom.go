@@ -2,9 +2,9 @@ package main
 
 // Step 4 wiring: the listen-room authority + gateway bridges.
 // Search resolves through the same search.query action the core
-// uses (YouTube lane — room tracks are YouTube page URLs);
-// group-room playback confirms through vc.* + gui.now_playing, so
-// a Mini App tap and a Telegram command run the same handler.
+// uses for official YouTube browser playback in personal rooms.
+// The group-room bridge controls authorized Telegram playback only;
+// the Mini App never requests YouTube redistribution into voice.
 // Re-entry requests emit a backend event the core turns into an
 // owner DM with an approve callback (bot.py notify_reentry).
 
@@ -80,7 +80,7 @@ func makeListenRoom(server *uds.Server, deps *app.Deps) *listenroom.Service {
 					},
 					"track": map[string]any{
 						"title": track.Title, "artist": track.Artist,
-						"source_url": track.SourceURL,
+						"source_url": model.PublicTrackURL(track.SourceURL),
 						"tags":       []string{}, "source": "youtube",
 					},
 				}); err != nil {
@@ -168,16 +168,6 @@ func modelToRoomTrack(t model.Track) listenroom.Track {
 func roomPlayback(server *uds.Server) func(ctx context.Context, chatID int64, action string, track *listenroom.Track, userID int64) (*listenroom.Playback, error) {
 	return func(ctx context.Context, chatID int64, action string, track *listenroom.Track, userID int64) (*listenroom.Playback, error) {
 		switch action {
-		case "queue_add", "force_play":
-			if track == nil {
-				return nil, fmt.Errorf("no track resolved")
-			}
-			_, err := dispatchJSON(ctx, server, "vc.play", chatID, userID, map[string]any{
-				"chat_id": chatID, "query": track.SourceURL, "requested_by": userID, "force": action == "force_play",
-			})
-			if err != nil {
-				return nil, err
-			}
 		case "pause":
 			if _, err := dispatchJSON(ctx, server, "vc.pause", chatID, userID, map[string]any{"chat_id": chatID}); err != nil {
 				return nil, err
@@ -200,9 +190,11 @@ func roomPlayback(server *uds.Server) func(ctx context.Context, chatID int64, ac
 func currentPlayback(ctx context.Context, server *uds.Server, chatID int64) (*listenroom.Playback, error) {
 	raw, err := dispatchJSON(ctx, server, "gui.now_playing", chatID, 0, map[string]any{"chat_id": chatID})
 	if err != nil {
-		// Nothing playing is a confirmed idle snapshot, not a failure
-		// (e.g. skip drained the queue).
-		return &listenroom.Playback{Status: "idle", Queue: []listenroom.Track{}}, nil
+		var handlerErr *uds.HandlerError
+		if errors.As(err, &handlerErr) && handlerErr.Code == uds.ErrNotFound {
+			return &listenroom.Playback{Status: "idle", Queue: []listenroom.Track{}}, nil
+		}
+		return nil, err
 	}
 	var resp struct {
 		NowPlaying model.NowPlaying `json:"now_playing"`
