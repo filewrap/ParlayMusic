@@ -32,10 +32,11 @@ import (
 // Manager, UDS server (gui.* + vc.* registered) and library
 // index — the same wiring main() builds, minus the socket listen.
 type testEnv struct {
-	srv    *Server
-	rooms  *room.Manager
-	index  *library.Index
-	voiceM *voice.Manager
+	srv     *Server
+	rooms   *room.Manager
+	index   *library.Index
+	voiceM  *voice.Manager
+	dataDir string
 }
 
 const testOperatorKey = "unit-test-only-operator-key"
@@ -81,7 +82,7 @@ func newTestEnvWithJoin(t *testing.T, staticDir string, join voice.JoinFunc) *te
 	index := library.NewIndex()
 	t.Setenv("PARLAY_LEGACY_API_TOKEN", testOperatorKey)
 	srv := New(server, rooms, index, staticDir)
-	return &testEnv{srv: srv, rooms: rooms, index: index, voiceM: voiceMgr}
+	return &testEnv{srv: srv, rooms: rooms, index: index, voiceM: voiceMgr, dataDir: dir}
 }
 
 // renderAudio renders a real audio file with ffmpeg (sine tone)

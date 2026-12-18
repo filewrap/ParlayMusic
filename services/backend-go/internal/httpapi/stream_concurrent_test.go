@@ -8,12 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"parlay/backend-go/internal/dsp"
 	"parlay/backend-go/internal/dsp/fake"
+	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
 )
 
@@ -104,37 +107,45 @@ func TestStreamWhilePlaying(t *testing.T) {
 	chatID := int64(-1001)
 
 	flacPath, flacData := renderAudio(t, "flac", 5)
-	playTrack(t, e, chatID, flacTrack)
-	e.index.Record(flacTrack, flacPath, int64(len(flacData)))
-
-	// A 30 s tone: the feed is still decoding long after the
-	// HTTP window closes, so "still playing" is unambiguous.
+	// Start through the real handler so resume knows which feed is attached
+	// to the room. Both playback and FLAC serving use local test media only.
 	_, toneData := renderAudio(t, "wav", 30)
-
+	tonePath := filepath.Join(e.dataDir, "concurrent-tone.wav")
+	if err := os.WriteFile(tonePath, toneData, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if dsp.Linked() {
 		e.voiceM.SetDSP(dsp.New())
 	} else {
 		e.voiceM.SetDSP(fake.Engine{})
 	}
-	if _, err := e.voiceM.Join(context.Background(), chatID); err != nil {
-		t.Fatalf("synth Join: %v", err)
-	}
-	call, ok := e.voiceM.Get(chatID)
-	if !ok || call.State != voice.StateConnected {
-		t.Fatalf("call after synth Join: %+v ok=%v, want connected", call, ok)
-	}
-
 	feedEnded := make(chan error, 1)
 	e.voiceM.OnFeedEnd(func(id int64, err error) {
 		if id == chatID {
-			feedEnded <- err
+			select {
+			case feedEnded <- err:
+			default:
+			}
 		}
 	})
-
-	if err := e.voiceM.PlayStream(context.Background(), chatID, io.NopCloser(bytes.NewReader(toneData)), dsp.DefaultOptions()); err != nil {
-		t.Fatalf("PlayStream: %v", err)
+	payload, err := json.Marshal(map[string]any{
+		"chat_id": chatID, "file_path": tonePath, "kind": "audio", "duration_sec": 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	_, err = e.srv.dispatch.Dispatch(startCtx, uds.Request{Action: "vc.play_file", ChatID: chatID, HasChatID: true, Payload: payload})
+	cancel()
+	if err != nil {
+		t.Fatalf("vc.play_file: %v", err)
 	}
 	t.Cleanup(func() { _ = e.voiceM.Stop(chatID) })
+	track, ok := e.rooms.Current(chatID)
+	if !ok || track.Source != "file" {
+		t.Fatalf("expected a local file track, got %+v (found=%v)", track, ok)
+	}
+	e.index.Record(track, flacPath, int64(len(flacData)))
 
 	frames := func() int64 {
 		n, _, _, _, _, _ := e.voiceM.StreamStats(chatID)
@@ -256,7 +267,7 @@ func TestStreamWhilePlaying(t *testing.T) {
 		t.Errorf("feed ended during the HTTP window: err=%v", err)
 	default:
 	}
-	call, ok = e.voiceM.Get(chatID)
+	call, ok := e.voiceM.Get(chatID)
 	if !ok || call.FeedEnded {
 		t.Errorf("call after HTTP window: %+v ok=%v, want live feed", call, ok)
 	}
@@ -282,6 +293,9 @@ func TestStreamWhilePlaying(t *testing.T) {
 	rec = e.post(t, "/api/v1/resume", `{"chat_id":-1001}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("resume status=%d: %s", rec.Code, rec.Body.String())
+	}
+	if got := frames(); got < pausedFrames {
+		t.Fatalf("resume reset the live feed from %d to %d frames", pausedFrames, got)
 	}
 	waitForProgress(pausedFrames)
 	t.Logf("stream-while-playing: 60 byte-identical responses; %d additional PCM frames sent with all six clients writing; pause stopped and resume restarted PCM", duringFrames-startFrames)
