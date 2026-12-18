@@ -1,5 +1,6 @@
 // dispatcher.cpp — part 1: routing, permissions, helpers, background loops.
 #include "dispatcher.hpp"
+#include "stream_stats_card.hpp"
 
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -550,7 +551,7 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onPing(c); });
     add({"stats"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStats(c); });
-    add({"streamstats", "stream"}, Scope::Any, Perm::Everyone,
+    add({"streamstats"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStreamStats(c); });
     add({"eval", "ev", "sh", "exec"}, Scope::Any, Perm::Owner,
         [this](const CommandContext& c) { onEval(c); });
@@ -1263,39 +1264,34 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         ctx.silent_success = silent_aliases_.count(cmd) > 0;
     }
 
-    // Served chats/users (port group A item 7 — Yukki stats.go
-    // ServedChats/ServedUsers, recorded on served interactions in
-    // start.go/ping.go/helpers.go): every dispatched command marks
-    // its chat and user as served, not only /start. Private chats
-    // count as users, group/supergroup/channel as chats.
-    if (msg.chat.type == "private") {
-        if (msg.from.id != 0)
-            store_.sadd("users", std::to_string(msg.from.id));
-    } else {
-        store_.sadd("chats", std::to_string(msg.chat.id));
-        if (msg.from.id != 0)
-            store_.sadd("users", std::to_string(msg.from.id));
-    }
-    if (!chatAllowed(msg.chat.id)) {
-        reply(ctx, "This chat is not allowed to use Parlay.");
-        return;
-    }
-    if (!checkRateLimit(ctx)) return;
-
-    bool known_wrong_scope = false;
-    Scope known_scope = Scope::Any;
     for (const auto& r : routes_) {
         if (std::find(r.cmds.begin(), r.cmds.end(), ctx.command) ==
             r.cmds.end())
             continue;
+        // Served chats/users (port group A item 7 — Yukki stats.go
+        // ServedChats/ServedUsers, recorded on served interactions in
+        // start.go/ping.go/helpers.go): every dispatched command marks
+        // its chat and user as served, not only /start. Private chats
+        // count as users, group/supergroup/channel as chats.
+        if (msg.chat.type == "private") {
+            if (msg.from.id != 0)
+                store_.sadd("users", std::to_string(msg.from.id));
+        } else {
+            store_.sadd("chats", std::to_string(msg.chat.id));
+            if (msg.from.id != 0)
+                store_.sadd("users", std::to_string(msg.from.id));
+        }
+        if (!chatAllowed(msg.chat.id)) {
+            reply(ctx, "This chat is not allowed to use Parlay.");
+            return;
+        }
+        if (!checkRateLimit(ctx)) return;
         // All commands everywhere (user order 2026-12-11): no
         // DM-only or group-only scopes. Every registered command
         // dispatches in DM and group alike; handlers that need a
         // voice chat answer honestly at that point, never silent,
         // never a DM-pointer refusal. r.scope is kept as metadata
         // for help text only.
-        (void)known_wrong_scope;
-        (void)known_scope;
         // Perm gates fail silently (NoxBeats dispatch_message).
         if (r.perm == Perm::Sudo && !isSudo(msg.from.id)) return;
         if (r.perm == Perm::Owner && !isOwner(msg.from.id)) return;
@@ -1350,38 +1346,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         }
         return;  // first match wins
     }
-    if (known_wrong_scope) {
-        std::string cmd = "/" + ctx.command;
-        if (known_scope == Scope::Group) {
-            replyHtml(ctx,
-                      "<b>" + ui_texts::htmlEscape(cmd) +
-                          " works in a group voice chat.</b>\n"
-                          "\n"
-                          "Add me to a group, start a voice chat there, "
-                          "then run <code>" +
-                          ui_texts::htmlEscape(cmd) +
-                          "</code> in that group. The assistant joins "
-                          "the call and plays.\n"
-                          "\n"
-                          "Here in DM, try /room for a shared listening "
-                          "room, or /help for everything else.");
-        } else {
-            replyHtml(ctx,
-                      "<b>" + ui_texts::htmlEscape(cmd) +
-                          " works in DM.</b>\n"
-                          "\n"
-                          "Open a private chat with me and run it "
-                          "there.");
-        }
-        return;
-    }
-    // Unknown command: the refined §3 reply (row C92) — the command
-    // doesn't exist, use /help. Never silent, never a crash. The
-    // typed command is user input: escape it so a '<' in it cannot
-    // become a tag the Rich validator rejects.
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kUnknownCommand,
-                                 {{"command", ui_texts::htmlEscape(
-                                                 "/" + ctx.command)}}));
+    // No registered route: an unknown slash command receives no response.
 }
 
 // --- permissions -----------------------------------------------------------
@@ -9184,45 +9149,39 @@ void Dispatcher::onPing(const CommandContext& ctx) {
 }
 
 void Dispatcher::onStreamStats(const CommandContext& ctx) {
-    int64_t chat = vcTarget(ctx);
-    auto render = [this, chat]() {
-        Json body = Json::objectOf({{"chat_id", Json(chat)}});
-        CommandContext fake; fake.message.chat.id = chat;
-        IpcResult r = vcCall(fake, "stream_stats", body);
-        ui_texts::QualityInfo q; fetchQuality(chat, q);
-        int64_t frames = 0; int64_t bytes=0; double bps=0; std::string state = "idle"; bool paused=false;
-        if (r.ok) {
-            if (auto* v=r.data.find("frames")) frames=v->asInt();
-            if (auto* v=r.data.find("state")) state=v->asString();
-            if (auto* v=r.data.find("paused")) paused=v->asBool();
-            if (auto* v=r.data.find("pcm_bytes")) bytes=v->asInt();
-            if (auto* v=r.data.find("pcm_bytes_per_sec")) bps=v->asDouble();
-        }
-        // Real measured values only: frames/bytes actually pushed
-        // into ntgcalls (SendFrame success), rate measured between
-        // samples. ntgcalls C API exposes no RTP packet counters,
-        // so none are claimed. Configured Opus shown as set, no cap.
-        return std::string("<b>Live Stream Stats</b>\n") +
-          "VC: " + (callActive(chat)?"joined":"not joined") + " \u00b7 " + state + (paused?" \u00b7 paused":"") + "\n" +
-          "Frames pushed to ntgcalls: " + std::to_string(frames) + "\n" +
-          "Audio pushed: " + std::to_string(frames/100) + "s\n" +
-          "PCM pushed: " + std::to_string(bytes) + " bytes\n" +
-          "Measured PCM rate: " + std::to_string((int64_t)bps) + " B/s (" + std::to_string((int64_t)(bps*8/1000)) + " kbps)\n" +
-          "Configured Opus: " + std::to_string(q.effective.bitrate_bps/1000) + " kbps\n" +
-          "Frame: " + std::to_string(q.effective.frame_ms) + "ms \u00b7 Complexity " + std::to_string(q.effective.complexity) + "\n" +
-          "<i>Updating every 3s. Playback continues.</i>";
+    const int64_t chat = vcTarget(ctx);
+    const auto sample = [this, chat] {
+        // Use the dotted UDS action: stream_stats is not a legacy IPC alias.
+        const auto r = ipc_.post("vc.stream_stats", Json::objectOf({{"chat_id", Json(chat)}}), 2);
+        return streamStatsCard(r.ok, r.data);
     };
-    InlineKeyboard kb = {{InlineButton::callback("Cancel", "pl:stats:cancel", ButtonStyle::Danger)}};
-    int64_t id = replyKb(ctx, render(), kb);
+    const auto card = sample();
+    if (!card.poll) { replyHtml(ctx, card.text); return; }
+    const InlineKeyboard kb = {{InlineButton::callback("Stop updates", "pl:stats:cancel")}};
+    const auto id = replyKb(ctx, card.text, kb);
     if (id <= 0) return;
-    int64_t msg_chat = ctx.message.chat.id;
-    workers_.launch([this, render, kb, msg_chat, id]() {
-        for (int i=0;i<20;i++) {
-            if (waitForShutdown(std::chrono::seconds(3))) return;
-            { std::lock_guard<std::mutex> lk(stats_mu_);
-              if (stats_cancelled_.erase(id)) return; }
-            std::string err;
-            if (!tg_.editMessageText(msg_chat, id, render(), kb, &err)) break;
+    const auto key = std::make_pair(ctx.message.chat.id, id);
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    stats_views_[key] = {stop, card.text};
+    workers_.launch([this, sample, key, stop, kb, last = card.text]() mutable {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+        while (!waitForShutdown(std::chrono::seconds(3)) && !stop->load()) {
+            auto current = sample();
+            const bool done = !current.poll || std::chrono::steady_clock::now() >= until;
+            if (done && current.poll) current.text += "\n<i>Sampling finished.</i>";
+            if (done || current.text != last) {
+                last = current.text;
+                std::lock_guard<std::mutex> lk(work_mu_);
+                pending_work_.push_back([this, key, stop, kb, text=std::move(current.text), done] {
+                    auto it = stats_views_.find(key);
+                    if (it == stats_views_.end() || it->second.first != stop) return;
+                    std::string err;
+                    bool edited = tg_.editMessageText(key.first, key.second, text, done ? InlineKeyboard{} : kb, &err);
+                    if (done || !edited) { stop->store(true); stats_views_.erase(it); }
+                    else it->second.second = text;
+                });
+            }
+            if (done) return;
         }
     });
 }
@@ -10345,10 +10304,11 @@ void Dispatcher::onStreamStop(const CommandContext& ctx) {
 
 void Dispatcher::onStreamStatus(const CommandContext& ctx) {
     int64_t chat = vcTarget(ctx);
-    std::lock_guard<std::mutex> lk(rtmp_mu_);
+    std::unique_lock<std::mutex> lk(rtmp_mu_);
     auto it = rtmp_streams_.find(chat);
     if (it == rtmp_streams_.end()) {
-        reply(ctx, ui_texts::kRtmpNoneActive);
+        lk.unlock();
+        onStreamStats(ctx);
         return;
     }
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(
@@ -10958,13 +10918,15 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "up") cbUpload(cq, parts);
         else if (domain == "ne") cbNelogin(cq, parts);
         else if (domain == "stats") {
-            { std::lock_guard<std::mutex> lk(stats_mu_);
-              stats_cancelled_.insert(cq.message_id); }
-            std::string err;
-            tg_.editMessageText(cq.chat_id, cq.message_id,
-                "<b>Live Stream Stats</b>\n<i>Cancelled.</i>",
-                InlineKeyboard{}, &err);
-            answerCb(cq, "Cancelled");
+            const auto key = std::make_pair(cq.chat_id, cq.message_id);
+            auto it = stats_views_.find(key);
+            if (it != stats_views_.end()) {
+                it->second.first->store(true);
+                std::string err;
+                tg_.editMessageText(key.first, key.second, it->second.second + "\n<i>Sampling stopped.</i>", InlineKeyboard{}, &err);
+                stats_views_.erase(it);
+            }
+            answerCb(cq, "Updates stopped");
         }
         else if (domain == "noop") answerCb(cq, "");  // badge chip
         else

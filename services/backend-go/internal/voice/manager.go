@@ -913,7 +913,13 @@ func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.Rea
 		spoolCtx, spoolCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		resp, err := getMedia(spoolCtx, source, offsetBytes)
 		if err != nil { spoolCancel(); return nil, err }
-		return validateMediaStream(ctx, resp.Body, source, spoolCancel)
+		r, err := validateMediaStream(ctx, resp.Body, source, spoolCancel)
+		if err == nil && offsetBytes == 0 && resp.StatusCode == 200 && resp.ContentLength > 0 {
+			if seekable, ok := r.(readSeekCloser); ok {
+				return &sizedReader{seekable, resp.ContentLength}, nil
+			}
+		}
+		return r, err
 	}
 	f, err := os.Open(source)
 	if err != nil {
@@ -956,10 +962,7 @@ func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, ca
 			_ = r.Close()
 			return nil, fmt.Errorf("open stream: rewind: %w", err)
 		}
-		return struct {
-			io.ReadSeeker
-			io.Closer
-		}{seeker, r}, nil
+		return r, nil
 	}
 
 	// HTTP bodies are forward-only. Spool progressively to a temp
@@ -1340,6 +1343,7 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 		log.Printf("voice: play stream chat %d: set external audio source failed (%v); call marked failed", chatID, err)
 		return fmt.Errorf("voice: play stream chat %d: set external audio source: %w", chatID, err)
 	}
+	sourceRate := sourceAverage(r, ctx)
 	stream, err := engine.OpenStream(ctx, r, opts)
 	if err != nil {
 		return fmt.Errorf("voice: play stream chat %d: open DSP stream: %w", chatID, err)
@@ -1397,6 +1401,9 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	m.mu.Lock()
 	// The call may have been stopped while the feed was starting.
 	if current, ok := m.calls[chatID]; ok && current == call && current.State == StateConnected {
+		feed.mu.Lock()
+		feed.sourceAvgBPS = sourceRate
+		feed.mu.Unlock()
 		call.feed = feed
 	} else {
 		m.mu.Unlock()
@@ -1631,11 +1638,6 @@ func (m *Manager) Get(chatID int64) (Call, bool) {
 	return *call, true
 }
 
-func (m *Manager) StreamStats(chatID int64) (frames int64, bytes int64, bps float64, state string, paused bool, ok bool) {
- m.mu.Lock(); defer m.mu.Unlock(); c,ok:=m.calls[chatID]; if !ok {return 0,0,0,"idle",false,false}
- if c.feed!=nil {frames,bytes,bps=c.feed.Stats()}
- return frames, bytes, bps, fmt.Sprint(c.State), c.Paused, true
-}
 // ChatIDs returns the chat ids with a call record.
 func (m *Manager) ChatIDs() []int64 {
 	m.mu.Lock()

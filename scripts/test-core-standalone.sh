@@ -5,6 +5,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../services/core-cpp"
 out="$(mktemp -d)"
 trap 'rm -rf -- "$out"' EXIT
 cxx=("${CXX:-g++}" -std=c++20 -pthread -I src)
+"${cxx[@]}" tests/stream_stats_card_test.cpp src/json.cpp -o "$out/stream_stats"
+"$out/stream_stats"
 "${cxx[@]}" tests/config_test.cpp src/{config,toml}.cpp -o "$out/config"
 "$out/config" ../../parlay.toml.example
 "${cxx[@]}" tests/store_test.cpp src/{store,json}.cpp -o "$out/store"

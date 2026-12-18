@@ -1202,6 +1202,19 @@
       },
       "service": "backend-go:handlers"
     },
+    "vc.stream_stats": {
+      "method": "UDS vc.stream_stats",
+      "service": "backend-go:voice",
+      "request": {"chat_id": "ChatId"},
+      "response": {
+        "active": "boolean (call record exists)", "state": "idle|created|joining|connected|ended|failed|unknown",
+        "paused": "boolean", "frames": "integer (10 ms PCM frames accepted)",
+        "pcm_bytes": "integer", "pcm_bytes_per_sec": "number|null (measured pre-encode rate)",
+        "source_average_bps": "integer (optional; complete audio container size divided by track duration, in bits/s)",
+        "opus_target_bps": "integer (optional; configured encoder target, not measured output)",
+        "telegram_wire_bps": "null (no voice-library wire byte counter)"
+      }
+    },
     "vc.progress": {
       "from": "UI_INVENTORY.md §29 IPC-2 (Phase 9)",
       "method": "UDS vc.progress",

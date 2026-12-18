@@ -1768,8 +1768,8 @@ private:
     std::map<int64_t, int64_t> vc_empty_since_;
     std::mutex vc_empty_mu_;  // guards both maps (detached thread)
     std::mutex vote_mu_;      // atomic vote claim in cbVote
-    std::mutex stats_mu_;
-    std::set<int64_t> stats_cancelled_;  // message ids
+    // Owned by TDLib pump; workers only read their atomic stop flag.
+    std::map<std::pair<int64_t,int64_t>, std::pair<std::shared_ptr<std::atomic<bool>>,std::string>> stats_views_;
     // user_id -> display name cache for participant feed
     // (getUserMention is a TDLib round-trip; speaking toggles
     // must not pay it every time).

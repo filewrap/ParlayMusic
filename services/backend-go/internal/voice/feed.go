@@ -96,19 +96,22 @@ type dspFeed struct {
 	paused   bool
 	resumeCh chan struct{}
 
-	mu          sync.Mutex
-	framesSent  int64
-	bytesSent   int64
-	startedAt   time.Time
-	sampleAt    time.Time
-	sampleBytes int64
-	lastErr     error
+	mu           sync.Mutex
+	framesSent   int64
+	bytesSent    int64
+	sourceAvgBPS int64
+	lastFrameAt  time.Time
+	sampleRate   float64
+	sampleAt     time.Time
+	sampleBytes  int64
+	lastErr      error
 
 	// nextTrackID is the track id LoadNext recorded for the
 	// pending next slot, or "" when none is loaded. It is the
 	// id onTransition fires with.
-	nextMu      sync.Mutex
-	nextTrackID string
+	nextMu        sync.Mutex
+	nextTrackID   string
+	nextSourceBPS int64
 }
 
 // WaitForFrames waits until the feed has successfully pushed at least one
@@ -275,9 +278,13 @@ func (f *dspFeed) pump(onEOF func(error)) {
 		f.mu.Lock()
 		f.framesSent++
 		f.bytesSent += int64(len(frame))
-		if f.startedAt.IsZero() {
-			f.startedAt = time.Now()
-			f.sampleAt = f.startedAt
+		now := time.Now()
+		f.lastFrameAt = now
+		if f.sampleAt.IsZero() {
+			f.sampleAt, f.sampleBytes = now, f.bytesSent
+		} else if dt := now.Sub(f.sampleAt); dt >= time.Second {
+			f.sampleRate = float64(f.bytesSent-f.sampleBytes) / dt.Seconds()
+			f.sampleAt, f.sampleBytes = now, f.bytesSent
 		}
 		framesSent := f.framesSent
 		f.mu.Unlock()
@@ -287,7 +294,7 @@ func (f *dspFeed) pump(onEOF func(error)) {
 		if framesSent%1000 == 0 {
 			log.Printf("voice: dsp feed chat %d frames sent %d (%.0fs audio)", f.chatID, framesSent, float64(framesSent)/100)
 		}
-		now := time.Now()
+		now = time.Now()
 		if now.Sub(deadline) >= FrameDuration {
 			deadline = now // decoder or sink stalled; do not burst to catch up
 		}
@@ -307,6 +314,10 @@ func (f *dspFeed) fireTransition() {
 	f.nextMu.Lock()
 	trackID := f.nextTrackID
 	f.nextTrackID = ""
+	f.mu.Lock()
+	f.sourceAvgBPS = f.nextSourceBPS
+	f.nextSourceBPS = 0
+	f.mu.Unlock()
 	f.nextMu.Unlock()
 	if trackID == "" || f.onTransition == nil {
 		return
@@ -338,10 +349,12 @@ func (f *dspFeed) LoadNext(r io.ReadCloser, opts dsp.Options, trackID string) er
 	if f.nextTrackID != "" {
 		return errors.New("voice: dsp feed: next slot already loaded")
 	}
+	nextRate := sourceAverage(r, context.Background())
 	if err := f.stream.LoadNext(r, opts); err != nil {
 		return fmt.Errorf("voice: dsp feed: LoadNext: %w", err)
 	}
 	f.nextTrackID = trackID
+	f.nextSourceBPS = nextRate
 	return nil
 }
 
@@ -356,18 +369,6 @@ func (f *dspFeed) ApplyOptions(opts dsp.Options) error {
 }
 
 // FramesSent returns the number of 10 ms frames pushed to ntgcalls.
-func (f *dspFeed) Stats() (int64, int64, float64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	now := time.Now()
-	bps := 0.0
-	if !f.sampleAt.IsZero() && now.After(f.sampleAt) {
-		bps = float64(f.bytesSent-f.sampleBytes) / now.Sub(f.sampleAt).Seconds()
-	}
-	f.sampleAt = now
-	f.sampleBytes = f.bytesSent
-	return f.framesSent, f.bytesSent, bps
-}
 func (f *dspFeed) FramesSent() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()

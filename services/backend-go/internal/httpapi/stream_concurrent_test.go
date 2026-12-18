@@ -148,8 +148,7 @@ func TestStreamWhilePlaying(t *testing.T) {
 	e.index.Record(track, flacPath, int64(len(flacData)))
 
 	frames := func() int64 {
-		n, _, _, _, _, _ := e.voiceM.StreamStats(chatID)
-		return n
+		return e.voiceM.StreamStats(chatID).Frames
 	}
 	waitForProgress := func(start int64) int64 {
 		t.Helper()
@@ -171,6 +170,14 @@ func TestStreamWhilePlaying(t *testing.T) {
 		}
 	}
 	waitForProgress(0)
+	raw, err := e.srv.dispatch.Dispatch(t.Context(), uds.Request{Action: "vc.stream_stats", ChatID: chatID, HasChatID: true, Payload: json.RawMessage(fmt.Sprintf("{\"chat_id\":%d}", chatID))})
+	if err != nil {
+		t.Fatalf("music telemetry: %v", err)
+	}
+	st, ok := raw.(voice.StreamTelemetry)
+	if !ok || st.State != "connected" || st.Frames <= 0 || st.SourceAverageBPS != int64(len(toneData))*8/30 || st.OpusTargetBPS <= 0 || st.TelegramWireBPS != nil {
+		t.Fatalf("wrong source or outgoing bitrate in dispatched stats: %+v", raw)
+	}
 
 	const clients = 6
 	writing := make(chan struct{}, clients)

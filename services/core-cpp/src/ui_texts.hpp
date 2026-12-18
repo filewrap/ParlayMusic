@@ -768,14 +768,6 @@ inline const char* kHelpUnknownCmd =
 inline const char* kHelpBackToast = "Returning to main menu...";
 inline const char* kHelpUnknownCategory = "Unknown help category.";
 
-// Unknown command (routing row C92): refined short reply — the
-// command doesn't exist, use /help. No command list: the old card's
-// {list} part is dropped; the call site passes only {command}.
-inline const char* kUnknownCommand =
-    "<b>Command <code>{command}</code> doesn't exist.</b>\n"
-    "\n"
-    "Use /help to see the commands available to you.";
-
 // Unhandled text (rustify §7.1, §3). {list} is the
 // command list for the caller's access level.
 inline const char* kUnhandledText =
@@ -972,8 +964,10 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"stream", "/stream [name or url]", "admin",
      "Stream a song to the configured RTMP target."},
     {"streamstop", "/streamstop", "admin", "Stop the RTMP stream."},
-    {"streamstatus", "/streamstatus", "admin",
-     "Show the RTMP stream status."},
+    {"streamstatus", "/streamstatus", "everyone",
+     "Show the active RTMP broadcast, otherwise music stream bitrates."},
+    {"streamstats", "/streamstats", "everyone",
+     "Sample music source, configured Opus target and PCM feed every three seconds for one minute."},
     {"start", "/start [help]", "everyone", "Show the start card."},
     {"help", "/help [command]", "everyone",
      "Show the help menu, a topic, or one command's help."},

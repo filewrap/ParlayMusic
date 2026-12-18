@@ -52,7 +52,7 @@ g++ -std=c++20 -I src /tmp/json_test.cpp src/json.cpp -o /tmp/json_test && /tmp/
 
 ## What works (real)
 
-- Commands: `/start /help /play /pause /resume /skip /queue /stop /search /download /radio /share /engine` — parsing strips `/`, `@bot` suffix, trims args; unknown command → "Try /help".
+- Commands: `/start /help /play /pause /resume /skip /queue /stop /search /download /radio /share /engine` — parsing strips `/`, `@bot` suffix, trims args; unregistered slash commands are ignored.
 - IPC actions wired per `contracts/ipc.json`: `vc.play/pause/resume/skip/queue/stop` (with fail-over), `search.query` (vc-ts), `download.youtube`, `radio.start` → stream URL fed into `vc.play`, `share.create`.
 - Fail-over: if the preferred engine is unreachable / 5xx / `engine_unavailable`, the next healthy engine is tried and the reply names the winning engine.
 - Group management: `getChatMember` admin check gates playback + `/engine` in groups; private chats open; owner bypasses; `PARLAY_ALLOW_CHATS` / `PARLAY_BLOCK_CHATS` allow/block lists; per-chat rate limit (1 cmd/s).

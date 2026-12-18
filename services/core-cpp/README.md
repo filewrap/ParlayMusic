@@ -362,3 +362,5 @@ supervisor-restart signal.
 - **File delivery for `/download`** — the core reports the downloader's
   `file_path`; sending the audio file into chat (Bot API `sendAudio` /
   MTProto for oversize) is a follow-up.
+
+Music telemetry: `/streamstats` samples every three seconds for up to one minute. `/streamstatus` shows an active RTMP broadcast, otherwise the same music card. Source bitrate is an average of the bound audio container size over the track duration, when available; it is not network download speed. The configured Opus target and measured pre-encoder PCM throughput are separate. The linked voice library does not report actual Telegram wire bitrate.

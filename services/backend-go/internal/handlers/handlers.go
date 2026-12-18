@@ -71,6 +71,7 @@ import (
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/prefetch"
+	"parlay/backend-go/internal/quality"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/replymedia"
@@ -642,6 +643,9 @@ func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Tr
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
 func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, startSec int64) error {
+	if !track.Video && !track.IsLive {
+		ctx = voice.WithSourceDuration(ctx, track.DurationSec)
+	}
 	if track.Source=="file" {
 		f,err:=replymedia.Open(h.deps.Store,h.deps.Config.Backend.DataDir,chatID,track.ID)
 		if err!=nil { return errors.New("replied media file is unavailable") }
@@ -1536,9 +1540,20 @@ func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query strin
 	return h.deps.Registry.Resolve(ctx, query)
 }
 
-func (h *Handlers) vcStreamStats(ctx context.Context, req uds.Request) (any,error){
- chatID,err:=h.mustChatID(req); if err!=nil {return nil,err}
- frames,bytes,bps,state,paused,ok:=h.deps.Voice.StreamStats(chatID)
- snap,_:=h.rooms.Snapshot(chatID)
- return map[string]any{"frames":frames,"packets":frames,"pcm_bytes":bytes,"pcm_bytes_per_sec":bps,"audio_sec":float64(frames)/100,"state":state,"paused":paused,"active":ok,"position_sec":snap.PositionSec},nil
+func (h *Handlers) vcStreamStats(ctx context.Context, req uds.Request) (any, error) {
+	chatID, err := h.mustChatID(req)
+	if err != nil {
+		return nil, err
+	}
+	if h.deps.Voice == nil {
+		return nil, errEngineUnavailable("voice statistics unavailable")
+	}
+	status := h.deps.Voice.StreamStats(chatID)
+	if h.deps.Store != nil && h.deps.Config != nil {
+		if settings, _, e := h.deps.Store.GetSettings(chatID); e == nil {
+			cfg, _, _ := quality.Effective(h.deps.Config, settings)
+			status.OpusTargetBPS = cfg.BitrateBps
+		}
+	}
+	return status, nil
 }

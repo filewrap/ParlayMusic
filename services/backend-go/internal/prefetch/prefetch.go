@@ -48,13 +48,14 @@ type ResolveFunc func(ctx context.Context, track model.Track) (model.Track, erro
 type PrebufferedStream struct {
 	Track model.Track
 
-	ready  chan struct{}
-	mu     sync.Mutex
-	prefix []byte
-	body   io.ReadCloser
-	err    error
-	cancel context.CancelFunc
-	out    bool // Reader has transferred body ownership out
+	ready         chan struct{}
+	mu            sync.Mutex
+	prefix        []byte
+	contentLength int64
+	body          io.ReadCloser
+	err           error
+	cancel        context.CancelFunc
+	out           bool // Reader has transferred body ownership out
 	// closed is set by Close: run aborts when it sees it, so a
 	// stream dropped before its goroutine started leaks no body.
 	closed bool
@@ -95,7 +96,7 @@ func (s *PrebufferedStream) Reader() io.ReadCloser {
 		return io.NopCloser(bytes.NewReader(s.prefix))
 	}
 	s.out = true
-	return &prefetchReader{prefix: bytes.NewReader(s.prefix), body: s.body, cancel: s.cancel}
+	return &prefetchReader{prefix: bytes.NewReader(s.prefix), body: s.body, cancel: s.cancel, size: s.contentLength, duration: s.Track.DurationSec, audio: !s.Track.Video && !s.Track.IsLive}
 }
 
 // Close drops the stream: the in-flight open (if any) is aborted
@@ -118,9 +119,18 @@ func (s *PrebufferedStream) Close() error {
 
 // prefetchReader drains the buffered prefix, then the live body.
 type prefetchReader struct {
-	prefix *bytes.Reader
-	body   io.ReadCloser
-	cancel context.CancelFunc
+	size, duration int64
+	audio          bool
+	prefix         *bytes.Reader
+	body           io.ReadCloser
+	cancel         context.CancelFunc
+}
+
+func (r *prefetchReader) SourceAverageBPS() int64 {
+	if !r.audio || r.size <= 0 || r.size > (1<<63-1)/8 || r.duration <= 0 {
+		return 0
+	}
+	return r.size * 8 / r.duration
 }
 
 func (r *prefetchReader) Read(p []byte) (int, error) {
@@ -346,6 +356,9 @@ func (p *Prefetcher) run(chatID int64, s *PrebufferedStream) {
 	// handle's track, and the body continues behind the prefix.
 	s.mu.Lock()
 	s.Track = fresh
+	if resp.StatusCode == 200 {
+		s.contentLength = resp.ContentLength
+	}
 	s.prefix = prefix
 	s.body = resp.Body
 	s.mu.Unlock()

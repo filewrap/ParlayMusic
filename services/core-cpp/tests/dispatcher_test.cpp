@@ -500,6 +500,11 @@ public:
         last_post_body = body.dump();
         post_bodies.push_back(body.dump());
         parlay::IpcResult r;
+        if (action == "vc.stream_stats") {
+            r.ok = true;
+            r.data = parlay::Json::parse(R"({"active":false,"state":"idle","telegram_wire_bps":null})");
+            return r;
+        }
         if (action.rfind("livevoice.", 0) == 0 && !live_response.empty()) {
             r.ok = true;
             r.http_status = 200;
@@ -1122,6 +1127,31 @@ struct Rig {
           limiter(cfg.rate_limit),
           d(cfg, tg, ipc, store, assistant, limiter, "parlaybot") {}
 };
+
+// Test the Telegram command router, not a standalone string parser.
+void testUnknownCommands() {
+    Rig rig;
+    for (int i = 0; i < 32; ++i)
+        rig.d.handleMessage(makeMsg(-1001, 111, "/nosuchcommand arg"));
+    auto dm = makeMsg(111, 111, "/typo@ParlayBot");
+    dm.chat.type = "private";
+    rig.d.handleMessage(dm);
+    rig.d.handleMessage(makeMsg(-1001, 111, "/help@otherbot"));
+    CHECK(rig.tg.replies.empty() && rig.tg.edits.empty() &&
+              rig.ipc.posts.empty(),
+          "unregistered commands and other-bot mentions stay silent");
+    rig.d.handleMessage(makeMsg(-1001, 111, "/help@ParlayBot"));
+    CHECK(rig.tg.replies.size() == 1 && contains(rig.tg.replies.back(), "Help"),
+          "ignored commands do not consume the budget for real commands");
+
+    rig.cfg.block_chats.insert(-1002);
+    rig.d.handleMessage(makeMsg(-1002, 222, "/nosuchcommand"));
+    CHECK(rig.tg.replies.size() == 1,
+          "unknown command remains silent in a blocked chat");
+    rig.d.handleMessage(makeMsg(-1002, 222, "/help"));
+    CHECK(rig.tg.replies.size() == 2 && contains(rig.tg.replies.back(), "not allowed"),
+          "known commands still report genuine refusal");
+}
 
 }  // namespace
 
@@ -2350,8 +2380,8 @@ int main() {
         Rig rig3;
         rig3.d.handleMessage(makeMsg(-1001, 111, "/streamstatus"));
         CHECK(rig3.tg.replies.size() == 1 &&
-                  contains(rig3.tg.replies[0], "No active RTMP stream"),
-              "streamstatus: nothing active");
+                  contains(rig3.tg.replies[0], "No active voice call"),
+              "streamstatus: no RTMP falls back to music diagnostics");
         rig3.store.hset("chatrt:-1001", "rtmp_url", "rtmp://x/app");
         rig3.store.hset("chatrt:-1001", "rtmp_key", "k");
         Rig rig4;
@@ -4084,18 +4114,7 @@ int main() {
     }
 
     // --- Package 1 (S0–S5): silent denials + sudo gaps ---------------
-    // S0 (per user ruling 2026-11-05, superseding the silent drop):
-    // unknown commands answer the refined kUnknownCommand card — the
-    // command doesn't exist, use /help. No IPC post.
-    {
-        Rig rig;
-        rig.d.handleMessage(makeMsg(-1001, 111, "/nosuchcommand"));
-        CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "doesn't exist") &&
-                  contains(rig.tg.replies[0], "/help") &&
-                  rig.ipc.posts.empty(),
-              "pkg1 unknown command: refined reply, no post");
-    }
+    testUnknownCommands();
     // S1: /rmcache — sudo-only gate, cache.clear post, cleared
     // result, honest refusal when the backend refuses.
     {
