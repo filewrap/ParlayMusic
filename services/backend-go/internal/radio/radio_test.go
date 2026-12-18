@@ -9,6 +9,7 @@ import (
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/resolver"
+	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 )
@@ -26,8 +27,11 @@ func testService(t *testing.T) *Service {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
+	// Start/Stop mutate the room through the Manager (never a
+	// direct store write), so the test service wires one like
+	// Register does in production.
 	return &Service{
-		store: st, probe: stubProbe(true),
+		store: st, rooms: room.NewManager(st, 0), probe: stubProbe(true),
 		handoffs: map[int64]map[string]any{},
 	}
 }
@@ -104,9 +108,9 @@ func TestStartStopStatus(t *testing.T) {
 	if _, found, _ := svc.store.GetRadio(-100); found {
 		t.Fatalf("radio state survived stop")
 	}
-	room, _, _ := svc.store.GetRoom(-100)
-	if room.Current != nil {
-		t.Fatalf("room current survived radio stop: %+v", room.Current)
+	// One-list model: no playing front track after stop.
+	if track, ok := svc.rooms.Current(-100); ok {
+		t.Fatalf("room current survived radio stop: %+v", track)
 	}
 	// Stopping again is a 404.
 	if _, err := svc.Stop(t.Context(), -100); err == nil {
@@ -148,18 +152,17 @@ func TestStopDoesNotKillMusicTrack(t *testing.T) {
 	if _, err := svc.Start(t.Context(), -100, "kexp"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	// A normal music track replaces the radio track on the room.
-	room, _, _ := svc.store.GetRoom(-100)
-	room.Current = &model.Track{ID: "yt:abc", Title: "Song", Source: "youtube"}
-	if err := svc.store.PutRoom(room); err != nil {
-		t.Fatalf("PutRoom: %v", err)
+	// A normal music track replaces the radio track as the
+	// room's front track (through the Manager, like a play).
+	if _, err := svc.rooms.ReplaceFront(-100, model.Track{ID: "yt:abc", Title: "Song", Source: "youtube"}); err != nil {
+		t.Fatalf("ReplaceFront: %v", err)
 	}
 	if _, err := svc.Stop(t.Context(), -100); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	room, _, _ = svc.store.GetRoom(-100)
-	if room.Current == nil || room.Current.ID != "yt:abc" {
-		t.Fatalf("stop killed the music track that replaced the radio: %+v", room.Current)
+	track, ok := svc.rooms.Current(-100)
+	if !ok || track.ID != "yt:abc" {
+		t.Fatalf("stop killed the music track that replaced the radio: %+v ok=%v", track, ok)
 	}
 }
 

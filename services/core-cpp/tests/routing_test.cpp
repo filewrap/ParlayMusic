@@ -49,7 +49,7 @@
 // Build: g++ -std=c++20 -I src tests/routing_test.cpp
 //   src/dispatcher.cpp src/ipc.cpp src/store.cpp src/scram.cpp src/json.cpp
 //   src/config.cpp src/toml.cpp src/rate_limiter.cpp src/tdlib_client.cpp
-//   <path>/libtdjson.so.1.8.69 -Wl,-rpath,<dir>
+//   <path>/libtdjson.so.1.8.72 -Wl,-rpath,<dir>
 //   -o /tmp/routing_test && /tmp/routing_test <routing-table.md>
 //   <dispatcher.cpp>
 // (CMake target `routing_test` passes both paths; the defaults below
@@ -498,7 +498,9 @@ int main(int argc, char** argv) {
     harvestKb(dlCollectionCardKeyboard(kRun, 12), harvested);
     harvestKb(dlRetryKeyboard(kRun), harvested);
     harvestKb(dlFxKeyboard(kRun), harvested);
-    harvestKb(settingsKeyboard(ChatSettings{}), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 0), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 1), harvested);
+    harvestKb(settingsKeyboard(ChatSettings{}, 2), harvested);
     harvestKb(settingsQualityKeyboard(QualityInfo{}), harvested);
     harvestKb(autoplayCardKeyboard(true), harvested);
     harvestKb(autoplayCardKeyboard(false), harvested);
@@ -623,6 +625,8 @@ int main(int argc, char** argv) {
         {"pl:restart:bot:<chat_id>", cbRestart("bot", kChat), false},
         {"pl:restart:replay:<chat_id>", cbRestart("replay", kChat)},
         {"pl:dlset:of", "pl:dlset:of"},
+        {"pl:cleanup:dry", "pl:cleanup:dry"},
+        {"pl:cleanup:run", "pl:cleanup:run"},
         {"pl:dlset:uy", "pl:dlset:uy"},
         {"pl:dlset:pt", "pl:dlset:pt"},
         {"pl:dlset:back", "pl:dlset:back"},
@@ -966,8 +970,8 @@ int main(int argc, char** argv) {
             }
             at = close + 1;
         }
-        CHECK(commands.size() == 119,
-              "119 registered command names in source (got " +
+        CHECK(commands.size() == 135,
+              "135 registered command names in source (got " +
                   std::to_string(commands.size()) + ")");
         for (const auto& c : commands)
             CHECK(has_command(c), "table contains command: /" + c);

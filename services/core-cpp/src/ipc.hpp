@@ -72,6 +72,7 @@
 
 #include "config.hpp"
 #include "json.hpp"
+#include "worker_group.hpp"
 
 namespace parlay {
 
@@ -113,7 +114,7 @@ inline bool isKnownVcAction(const std::string& action) {
     static const char* kKnown[] = {
         "play", "pause", "resume", "skip", "stop", "seek", "queue",
         "now-playing", "loop", "shuffle", "autoplay", "autoplay-skip",
-        "radio", "join", "mute", "volume",
+        "radio", "join", "mute", "volume", "speed", "bass",
     };
     for (const char* k : kKnown)
         if (action == k) return true;
@@ -157,7 +158,8 @@ public:
     // else <cfg.data_dir>/parlay-backend.sock.
     explicit IpcClient(const Config& cfg);
     IpcClient(const Config& cfg, std::string socket_path);
-    ~IpcClient();
+    virtual ~IpcClient();
+    void stop();
     IpcClient(const IpcClient&) = delete;
     IpcClient& operator=(const IpcClient&) = delete;
     IpcClient(IpcClient&&) = delete;
@@ -256,21 +258,19 @@ private:
     // Tear the connection down and fail every pending call with
     // engine_unavailable. Caller holds mu_ unless noted.
     void dropConnectionLocked(const std::string& reason) const;
-    void readerLoop(int fd) const;
-    void dispatchFrame(const std::string& frame, int fd) const;
+    struct Connection;
+    void readerLoop(const std::shared_ptr<Connection>& connection) const;
+    void dispatchFrame(const std::string& frame,
+                       const std::shared_ptr<Connection>& connection) const;
     void failPendingLocked(uint64_t id, const std::string& message) const;
 
     const Config& cfg_;
     std::string socket_path_;
 
     mutable std::mutex mu_;
-    mutable int fd_ = -1;
-    // One reader thread per connection. Reconnects spawn a fresh one;
-    // a superseded reader exits on its own when its socket dies, and
-    // is joined only in the destructor. (A single reusable thread
-    // slot deadlocks here: joining the old reader under mu_ while it
-    // waits for mu_ to run its exit cleanup.)
-    mutable std::vector<std::thread> readers_;
+    mutable std::shared_ptr<Connection> connection_;
+    mutable WorkerGroup readers_;
+    mutable WorkerGroup handlers_;
     mutable std::atomic<bool> stop_{false};
     mutable std::mutex send_mu_;  // serializes writeFrame callers
     mutable std::atomic<uint64_t> next_request_id_{1};

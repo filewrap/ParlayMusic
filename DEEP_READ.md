@@ -1,5 +1,11 @@
 # Parlay — Deep Read (all 21 refs, actual code)
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 Date: 2026-11-02 (Phase 4). Full per-language reads live in
 `phase4/deepread-cpp.md` (387 lines), `phase4/deepread-go.md` (359),
 `phase4/deepread-tsjs.md` (451), `phase4/deepread-rustpy.md` (510).

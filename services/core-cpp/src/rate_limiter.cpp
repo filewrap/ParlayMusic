@@ -39,10 +39,7 @@ std::string RateLimiter::reasonFor(const std::string& scope, int64_t id,
                                    double retry_after_sec) {
     char rate[32];
     std::snprintf(rate, sizeof(rate), "%.2g", refill_per_sec);
-    return "rate limit exceeded for " + scope + " " + std::to_string(id) +
-           ": burst capacity " + std::to_string(static_cast<int>(capacity)) +
-           " at " + rate + "/s; retry after " +
-           formatSeconds(retry_after_sec) + "s";
+    return "Slow down a little.";
 }
 
 RateLimitDecision RateLimiter::tryAcquire(int64_t chat_id, int64_t user_id) {

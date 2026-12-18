@@ -1,5 +1,11 @@
 # Parlay — Phase 2 Report (real porting)
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 Date: 2026-11-02. Work in `~/workspace/parlay/`. Nothing pushed to GitHub. No tokens requested or stored. No secrets in the tree (secret scan: no credential values found; env var names only).
 
 ## Step 1 — LICENSE files deleted (as ordered by the user)

@@ -90,10 +90,10 @@ func TestSpeedChangesFrameCount(t *testing.T) {
 	if n := drain(t, slow); n != 400 {
 		t.Errorf("frames at speed 0.5 = %d, want 400", n)
 	}
-	// nightcore is rate 1.25 on top of speed 1.0: 200/1.25 = 160.
+	// nightcore is rate 1.2 on top of speed 1.0: 200/1.2 = 166.
 	nc := openStream(t, data, dsp.Options{Speed: 1.0, Volume: 100, Effect: "nightcore"})
-	if n := drain(t, nc); n != 160 {
-		t.Errorf("frames for nightcore = %d, want 160", n)
+	if n := drain(t, nc); n != 166 {
+		t.Errorf("frames for nightcore = %d, want 166", n)
 	}
 }
 
@@ -260,11 +260,11 @@ func TestCloseUnblocksBlockedRead(t *testing.T) {
 
 func TestCombinedSpeedAboveEngineLimitRejected(t *testing.T) {
 	data := makeTone(t, 2)
-	// Room speed 2.0 × nightcore 1.25 = 2.5 > 2.0: the real
+	// Room speed 2.0 × nightcore 1.2 = 2.4 > 2.0: the real
 	// engine would clamp silently; the fake must reject like
 	// the binding does.
 	if _, err := (Engine{}).OpenStream(context.Background(), io.NopCloser(bytes.NewReader(data)), dsp.Options{Speed: 2.0, Volume: 100, Effect: "nightcore"}); err == nil {
-		t.Error("OpenStream with combined speed 2.5 succeeded, want rejection")
+		t.Error("OpenStream with combined speed 2.4 succeeded, want rejection")
 	}
 	// Room speed 4.0 alone is already over the engine limit.
 	if _, err := (Engine{}).OpenStream(context.Background(), io.NopCloser(bytes.NewReader(data)), dsp.Options{Speed: 4.0, Volume: 100}); err == nil {

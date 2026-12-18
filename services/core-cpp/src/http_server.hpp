@@ -14,6 +14,10 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <set>
+
+#include "worker_group.hpp"
 #include <string>
 #include <thread>
 
@@ -65,19 +69,11 @@ private:
 
     std::atomic<int> port_;
     HttpHandler handler_;
-    // Atomic: the accept thread snapshots this once per iteration and
-    // uses only the snapshot for FD_SET/FD_ISSET/select/accept. stop()
-    // closes the socket and stores -1 from another thread; using the
-    // member directly after select() returns (FD_ISSET(listen_fd_))
-    // raced with that store and glibc aborted the process with
-    // "*** bit out of range 0 - FD_SETSIZE on fd_set ***" on every
-    // SIGTERM (exit 134, 8/8 runs) — the shutdown() wakes select(),
-    // the main thread closes the fd and stores -1, and the accept
-    // thread then evaluated FD_ISSET(-1). A snapshot can only ever
-    // hold a valid fd (or -1, which breaks the loop before any
-    // FD_* call); a closed fd surfaces as select/accept EBADF.
     std::atomic<int> listen_fd_{-1};
     std::thread accept_thread_;
+    std::mutex clients_mu_;
+    std::set<int> clients_;
+    WorkerGroup workers_;
     std::atomic<bool> running_{false};
 };
 

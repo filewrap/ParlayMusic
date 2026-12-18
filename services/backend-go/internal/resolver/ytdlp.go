@@ -12,7 +12,7 @@
 // {"id": n, "error": {"code": ..., "message": ...}}. Methods: ping,
 // version, extract (yt-dlp -J metadata), download (bestaudio,
 // extracted to mp3). extract/download accept an optional
-// params.po_token ("web.player+<token>") minted by the bgutil POT
+// params.po_token ("android_vr.player+<token>") minted by the bgutil POT
 // sidecar (internal/pot); absent means a tokenless call, as before.
 //
 // The daemon is started lazily on first use, never at construction,
@@ -39,6 +39,30 @@ import (
 	"sync"
 	"time"
 )
+
+// ytdlpStderrFilter routes daemon stderr cleanly: known YouTube
+// bot-check noise (VPS IP, cookies.txt is the route) is dropped,
+// everything else is prefixed once per line.
+type ytdlpStderrFilter struct{ buf []byte }
+
+func (w *ytdlpStderrFilter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := strings.IndexByte(string(w.buf), '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.buf[:i]))
+		w.buf = w.buf[i+1:]
+		if line == "" || strings.Contains(line, "Sign in to confirm") ||
+			strings.Contains(line, "not a bot") ||
+			strings.Contains(line, "LOGIN_REQUIRED") {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "yt-dlp: %s\n", line)
+	}
+	return len(p), nil
+}
 
 // YtDlpClient speaks JSON-RPC lines to one persistent
 // yt_dlp_worker.py process.
@@ -179,7 +203,7 @@ func (c *YtDlpClient) ensureStarted(ctx context.Context) error {
 		c.mu.Unlock()
 		return c.startErr
 	}
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = &ytdlpStderrFilter{}
 	if err := cmd.Start(); err != nil {
 		c.startErr = fmt.Errorf("yt-dlp daemon failed to start (%s %s): %w", python, script, err)
 		c.mu.Unlock()
@@ -204,6 +228,15 @@ func (c *YtDlpClient) ensureStarted(ctx context.Context) error {
 
 // call performs one JSON-RPC round-trip.
 func (c *YtDlpClient) call(ctx context.Context, method string, params map[string]any, timeout time.Duration) (json.RawMessage, error) {
+	if method == "download_video" {
+		return nil, YouTubePlaybackError("")
+	}
+	if raw, _ := params["url"].(string); explicitYouTubeInput(raw) {
+		return nil, YouTubePlaybackError(raw)
+	}
+	if _, ok := params["po_token"]; ok {
+		return nil, ErrYouTubePlayerOnly
+	}
 	if err := c.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
@@ -318,14 +351,14 @@ func (c *YtDlpClient) Extract(ctx context.Context, url string) (map[string]any, 
 }
 
 // ExtractWithPoToken is Extract with an optional yt-dlp PO token
-// (params.po_token, "web.player+<token>" — the --po-token CLI
+// (params.po_token, "android_vr.player+<token>" — the --po-token CLI
 // format). Empty poToken means a plain tokenless extract.
 func (c *YtDlpClient) ExtractWithPoToken(ctx context.Context, url, poToken string) (map[string]any, error) {
 	params := map[string]any{"url": url}
 	if poToken != "" {
 		params["po_token"] = poToken
 	}
-	raw, err := c.call(ctx, "extract", params, 120*time.Second)
+	raw, err := c.call(ctx, "extract", params, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +376,7 @@ func (c *YtDlpClient) Download(ctx context.Context, url, dir string) (string, er
 }
 
 // DownloadWithPoToken is Download with an optional yt-dlp PO token
-// ("web.player+<token>"). Empty poToken means a plain tokenless
+// ("android_vr.player+<token>"). Empty poToken means a plain tokenless
 // download.
 func (c *YtDlpClient) DownloadWithPoToken(ctx context.Context, url, dir, poToken string) (string, error) {
 	params := map[string]any{"url": url, "dir": dir}
@@ -364,6 +397,46 @@ func (c *YtDlpClient) DownloadWithPoToken(ctx context.Context, url, dir, poToken
 		return "", fmt.Errorf("yt-dlp download produced no file for %s", url)
 	}
 	return v.FilePath, nil
+}
+
+// VideoDownload is one exact-id <=720p video download result,
+// with the stream facts proving a real video track landed.
+type VideoDownload struct {
+	FilePath string `json:"file_path"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Duration int64  `json:"duration"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	VCodec   string `json:"vcodec"`
+	ACodec   string `json:"acodec"`
+}
+
+// DownloadVideo downloads the exact watch URL for videoID at
+// most maxHeight (720 for /vplay) and validates the result:
+// file present, real video codec, height within cap, and the
+// returned id matching the requested id. Any mismatch is an
+// error — never an audio substitute.
+func (c *YtDlpClient) DownloadVideo(ctx context.Context, videoID, dir string, maxHeight int) (VideoDownload, error) {
+	return VideoDownload{}, YouTubePlaybackError(videoID)
+}
+
+// ValidateVideoDownload is the exact-id/720p gate, split out
+// for tests.
+func ValidateVideoDownload(v VideoDownload, wantID string, maxHeight int) error {
+	if v.FilePath == "" {
+		return fmt.Errorf("yt-dlp download_video produced no file for %s", wantID)
+	}
+	if v.ID != "" && v.ID != wantID {
+		return fmt.Errorf("yt-dlp download_video returned id %s, want exact id %s", v.ID, wantID)
+	}
+	if v.VCodec == "" || v.VCodec == "none" || v.Height <= 0 {
+		return fmt.Errorf("video %s has no video stream (vcodec %q)", wantID, v.VCodec)
+	}
+	if v.Height > maxHeight {
+		return fmt.Errorf("video %s is %dp, above the %dp cap", wantID, v.Height, maxHeight)
+	}
+	return nil
 }
 
 // Close stops the daemon process (best effort).

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Parlay — one-command setup for a fresh Ubuntu 22.04+ / Debian 12 x86_64 VPS.
 #
-# Installs the 2-process engine (FINAL-ARCHITECTURE.md): the C++ core
-# (services/core-cpp) + the Go unified backend (services/backend-go),
-# the persistent yt-dlp daemon venv (scripts/yt-dlp-venv), and the
-# optional slskd daemon. No Docker, no Mongo/Redis, no Node services.
+# Installs the unified stack: the C++ core (services/core-cpp), the
+# Go unified backend (services/backend-go), ml-python
+# (services/ml-python, own venv), the persistent yt-dlp daemon venv
+# (scripts/yt-dlp-venv for non-YouTube sources), and the optional slskd daemon. No Docker,
+# no Mongo/Redis.
 #
 # Usage:
 #   ./install.sh [--from-repo] [--dir <path>]
 #
-# Default mode downloads the v0.3.1 release tarball and extracts it here.
+# Archive installs require a trusted PARLAY_RELEASE_SHA256 before extraction.
 # --from-repo clones https://github.com/filewrap/ParlayMusic.git instead
 # (use when no release asset exists yet, or you want the live tree).
 # If this directory is already a Parlay checkout (tarball root or repo
@@ -24,6 +25,7 @@
 #
 # Overrides (tests / mirrors only):
 #   PARLAY_TARBALL_URL, PARLAY_REPO_URL, SLSKD_LOCAL_ZIP
+# Set SLSKD_SHA256 with a trusted digest to opt into the optional zip.
 set -euo pipefail
 
 PARLAY_VERSION="v0.3.1"
@@ -42,7 +44,7 @@ while [ $# -gt 0 ]; do
         --dir=*) INSTALL_DIR="${1#--dir=}"; shift ;;
         -h|--help)
             echo "Usage: $0 [--from-repo] [--dir <path>]"
-            echo "  (no args)   download + extract the ${PARLAY_VERSION} release tarball here"
+            echo "  (no args)   install a release; requires trusted PARLAY_RELEASE_SHA256"
             echo "  --from-repo clone ${REPO_URL} instead of the tarball"
             echo "  --dir DIR   install into DIR instead of this script's directory"
             exit 0 ;;
@@ -65,6 +67,13 @@ cd "$ROOT"
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+archive_matches_sha256() { # archive expected-digest
+    local actual
+    [[ "$2" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+    actual="$(sha256sum -- "$1")" || return 1
+    [ "${actual%% *}" = "${2,,}" ]
+}
 
 # ---------------------------------------------------------------- OS check
 [ -f /etc/os-release ] || die "cannot detect OS (no /etc/os-release); this installer supports Ubuntu 22.04+ / Debian 12 x86_64 only."
@@ -151,20 +160,47 @@ else
     if [ -x "$ROOT/bin/parlay-core" ]; then
         say "Release already extracted (bin/parlay-core present) — skipping download."
     else
+        [[ "${PARLAY_RELEASE_SHA256:-}" =~ ^[a-fA-F0-9]{64}$ ]] ||
+            die "set PARLAY_RELEASE_SHA256 from a trusted release record, or install with --from-repo"
         say "Downloading Parlay ${PARLAY_VERSION} release tarball…"
-        TMP_TGZ="$(mktemp /tmp/parlay-release-XXXXXX.tar.gz)"
-        trap 'rm -f "$TMP_TGZ"' EXIT
-        curl -fsSL -o "$TMP_TGZ" "$TARBALL_URL" \
-            || die "download failed: $TARBALL_URL — check the URL / network, or re-run with --from-repo to clone the source instead."
-        tar -xzf "$TMP_TGZ" -C "$ROOT" --strip-components=1 \
-            || die "failed to extract the release tarball."
-        rm -f "$TMP_TGZ"
+        WORK="$(mktemp -d "$ROOT/.parlay-install.XXXXXXXX")"
+        trap 'rm -rf -- "$WORK"' EXIT
+        TMP_TGZ="$WORK/release.tgz"
+        curl --proto '=https' --proto-redir '=https' -fsSL -o "$TMP_TGZ" "$TARBALL_URL" \
+            || die "release download failed — check the URL / network"
+        archive_matches_sha256 "$TMP_TGZ" "$PARLAY_RELEASE_SHA256" ||
+            die "release SHA-256 does not match the trusted digest; nothing extracted"
+        mkdir "$WORK/staged"
+        tar --no-same-owner --no-same-permissions -xzf "$TMP_TGZ" \
+            -C "$WORK/staged" --strip-components=1 ||
+            die "failed to extract the verified release into staging"
+        (cd "$WORK/staged" && sha256sum --strict -c SHA256SUMS >/dev/null) ||
+            die "release contents failed the checksum manifest"
+        [ -x "$WORK/staged/bin/parlay-core" ] && [ -x "$WORK/staged/bin/parlay-backend" ] ||
+            die "archive does not contain both required engines"
+        # Publish only verified files and never replace pre-existing entries.
+        # Standalone install.sh may already be in the destination; keep it.
+        shopt -s dotglob nullglob
+        FILES=("$WORK/staged/"*)
+        for entry in "${FILES[@]}"; do
+            name="${entry##*/}"
+            [ "$name" = "install.sh" ] && [ "$ROOT/install.sh" -ef "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" ] && continue
+            if [ -e "$ROOT/$name" ] || [ -L "$ROOT/$name" ]; then
+                die "release would overwrite $ROOT/$name; select a separate directory"
+            fi
+        done
+        for entry in "${FILES[@]}"; do
+            name="${entry##*/}"
+            [ "$name" = "install.sh" ] && [ "$ROOT/install.sh" -ef "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" ] && continue
+            mv --no-clobber -- "$entry" "$ROOT/"
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                die "destination appeared while publishing $name; existing files were not overwritten"
+            fi
+        done
+        shopt -u dotglob nullglob
+        rm -rf -- "$WORK"
         trap - EXIT
-        if [ -f "$ROOT/SHA256SUMS" ]; then
-            ( cd "$ROOT" && sha256sum -c SHA256SUMS >/dev/null 2>&1 ) \
-                && say "Tarball checksums verified (SHA256SUMS)." \
-                || warn "SHA256SUMS present but verification failed — files may be incomplete; continuing."
-        fi
+        say "Release and checksum manifest verified."
     fi
 fi
 if ! is_checkout; then
@@ -195,51 +231,73 @@ if [ ! -x "$YTDLP_VENV/bin/python" ]; then
     say "Creating yt-dlp venv at $YTDLP_VENV …"
     python3 -m venv "$YTDLP_VENV" || die "python3 -m venv failed."
 fi
-if "$YTDLP_VENV/bin/python" -c "import yt_dlp" 2>/dev/null; then
-    say "yt-dlp venv already has yt_dlp — skipping pip install."
+# Pinned for the supported non-YouTube worker: an unpinned yt-dlp silently changes
+# player-client / PO-token behaviour under us. Reinstall when the
+# venv's version is not exactly the pin.
+YTDLP_PIN="2026.12.06"
+YTDLP_HAVE="$("$YTDLP_VENV/bin/python" -c "import yt_dlp.version; print(yt_dlp.version.__version__)" 2>/dev/null || true)"
+if [ "$YTDLP_HAVE" = "$YTDLP_PIN" ]; then
+    say "yt-dlp venv already has pinned yt-dlp $YTDLP_PIN — skipping pip install."
 else
-    say "Installing yt-dlp into the daemon venv…"
-    if ! "$YTDLP_VENV/bin/pip" install -q yt-dlp; then
+    say "Installing pinned yt-dlp $YTDLP_PIN into the daemon venv (have: ${YTDLP_HAVE:-none})…"
+    if ! "$YTDLP_VENV/bin/pip" install -q "yt-dlp==$YTDLP_PIN"; then
         warn "pip install failed (network?). The backend still starts,"
-        warn "but the yt-dlp fallback (age-gated/ciphered YouTube,"
-        warn "TikTok metadata, YouTube/Spotify downloads) stays down"
+        warn "but the supported non-YouTube media worker stays down"
         warn "until you run:"
-        warn "  $YTDLP_VENV/bin/pip install yt-dlp"
+        warn "  $YTDLP_VENV/bin/pip install 'yt-dlp==$YTDLP_PIN'"
+    fi
+fi
+
+# ml-python venv (NeuroSync + Gate + Compass, third process).
+# Requirements are pinned in services/ml-python/requirements.txt
+# (numpy/APScheduler/yt-dlp; torch is the optional
+# requirements-torch.txt and is NOT installed here).
+ML_VENV="$ROOT/services/ml-python/.venv"
+if [ -f "$ROOT/services/ml-python/requirements.txt" ]; then
+    if [ ! -x "$ML_VENV/bin/python" ]; then
+        say "Creating ml-python venv at $ML_VENV …"
+        python3 -m venv "$ML_VENV" || warn "ml-python venv creation failed — ml.* will stay unavailable."
+    fi
+    if [ -x "$ML_VENV/bin/pip" ]; then
+        if ! "$ML_VENV/bin/pip" install -q -r "$ROOT/services/ml-python/requirements.txt"; then
+            warn "ml-python pip install failed (network?). Playback is unaffected;"
+            warn "ml.*/compass.* stay engine_unavailable until you run:"
+            warn "  $ML_VENV/bin/pip install -r $ROOT/services/ml-python/requirements.txt"
+        else
+            say "ml-python venv OK ($ML_VENV)."
+        fi
     fi
 fi
 
 # ---------------------------------------------------------------- slskd (opt-in)
 if [ -x "$ROOT/bin/slskd" ] && "$ROOT/bin/slskd" --version >/dev/null 2>&1; then
     say "slskd already present: $("$ROOT/bin/slskd" --version | head -1)"
-else
+elif [[ "${SLSKD_SHA256:-}" =~ ^[a-fA-F0-9]{64}$ ]]; then
     say "Fetching slskd ${SLSKD_VERSION} (opt-in Soulseek daemon)…"
-    TMP_ZIP="$(mktemp /tmp/slskd-XXXXXX.zip)"
-    trap 'rm -f "$TMP_ZIP"' EXIT
-    SLSKD_OK=0
-    if [ -n "${SLSKD_LOCAL_ZIP:-}" ] && [ -f "$SLSKD_LOCAL_ZIP" ]; then
-        cp "$SLSKD_LOCAL_ZIP" "$TMP_ZIP" && SLSKD_OK=1
-    elif curl -fsSL -o "$TMP_ZIP" "$SLSKD_URL"; then
-        SLSKD_OK=1
-    fi
-    if [ "$SLSKD_OK" -eq 1 ] \
-        && unzip -o -q "$TMP_ZIP" -d "$ROOT/bin/slskd-bin" \
-        && [ -x "$ROOT/bin/slskd-bin/slskd" ]; then
-        ln -sf slskd-bin/slskd "$ROOT/bin/slskd"
-        if "$ROOT/bin/slskd" --version >/dev/null 2>&1; then
-            say "slskd OK: $("$ROOT/bin/slskd" --version | head -1)"
-        else
-            warn "slskd extracted but --version failed; continuing without it."
-        fi
+    WORK="$(mktemp -d "$ROOT/.parlay-slskd.XXXXXXXX")"
+    trap 'rm -rf -- "$WORK"' EXIT
+    TMP_ZIP="$WORK/slskd.zip"
+    if [ -n "${SLSKD_LOCAL_ZIP:-}" ]; then
+        cp -- "$SLSKD_LOCAL_ZIP" "$TMP_ZIP" || die "could not read local slskd archive"
     else
-        warn "slskd download failed — Soulseek is opt-in, continuing without it."
-        say "  To add slskd later, run exactly:"
-        say "    curl -L -o /tmp/slskd.zip $SLSKD_URL"
-        say "    unzip -o /tmp/slskd.zip -d $ROOT/bin/slskd-bin"
-        say "    ln -sf slskd-bin/slskd $ROOT/bin/slskd"
-        say "    $ROOT/bin/slskd --version"
+        curl --proto '=https' --proto-redir '=https' -fsSL -o "$TMP_ZIP" "$SLSKD_URL" ||
+            die "slskd download failed"
     fi
-    rm -f "$TMP_ZIP"
+    archive_matches_sha256 "$TMP_ZIP" "$SLSKD_SHA256" ||
+        die "slskd SHA-256 does not match the trusted digest; nothing extracted"
+    unzip -q "$TMP_ZIP" -d "$WORK/staged" && [ -x "$WORK/staged/slskd" ] ||
+        die "slskd archive is missing its executable"
+    if [ -e "$ROOT/bin/slskd-bin" ] || [ -L "$ROOT/bin/slskd-bin" ] ||
+        [ -e "$ROOT/bin/slskd" ] || [ -L "$ROOT/bin/slskd" ]; then
+        die "existing slskd files left unchanged; move or repair them before reinstalling"
+    fi
+    mv -T -- "$WORK/staged" "$ROOT/bin/slskd-bin"
+    ln -s slskd-bin/slskd "$ROOT/bin/slskd"
+    rm -rf -- "$WORK"
     trap - EXIT
+    say "slskd archive verified and installed."
+else
+    say "Skipping optional Soulseek daemon; set trusted SLSKD_SHA256 to install it."
 fi
 
 # ---------------------------------------------------------------- .env

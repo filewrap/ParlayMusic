@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parlay — native launcher (no Docker). Starts the 2-process engine in
+# Parlay — native launcher (no Docker). Starts the unified stack in
 # dependency order and prints a status table. Logs go to logs/<name>.log,
 # PIDs to run/<name>.pid.
 #
@@ -7,18 +7,28 @@
 #            owns playback/queue/vote/share/Spotify/settings/radio state
 #            in the embedded bbolt store (data/parlay.db) and answers
 #            the core over the persistent UDS socket
-#            data/parlay-backend.sock. It spawns the persistent yt-dlp
-#            daemon itself at boot (scripts/yt_dlp_worker.py on the
-#            scripts/yt-dlp-venv python) — there is no separate yt-dlp
-#            process to start. Readiness = socket file present + PID alive.
+#            data/parlay-backend.sock. Readiness = socket + owned PID.
+#            Optional media worker handles non-YouTube media sources.
+#   ml       ml-python (services/ml-python/main.py): NeuroSync +
+#            Gate + Compass in one process, UDS socket
+#            data/parlay-ml.sock, backend-go is its only client.
+#            Started BEFORE the backend; a missing venv/process
+#            only warns (ml.* answers engine_unavailable, the
+#            interaction outbox keeps recording) — playback never
+#            blocks on ML. PARLAY_ML_ENABLED=0 skips it. It never
+#            sees BOT_TOKEN/API_HASH (stripped from its env).
 #   core     C++ core (services/core-cpp/build/parlay-core): dual TDLib
 #            sessions (bot in data/tdlib-bot, assistant in data/tdlib),
-#            HTTP API on :8080 (GET /healthz). Starts LAST, after the
-#            backend socket is up — the core connects to it at startup.
+#            private HTTP bridge on 127.0.0.1:8080 (health and token-gated
+#            gateway calls).
+#            Starts LAST, after the backend socket is up — the core
+#            connects to it at startup.
 #   slskd    optional Soulseek daemon on :5030 (opt-in, see below).
 #
-# There are no other services: no inter-service HTTP, no Mongo/Redis,
-# no per-service ports 8001-8010/3000. The backend has no HTTP port.
+# There are no other services: no inter-service HTTP mesh, no
+# Mongo/Redis, no per-service ports 8001-8010/3000. The backend's
+# only TCP listener is the Mini App gateway (default
+# 127.0.0.1:8081, PARLAY_HTTP_ADDR).
 #
 # Layouts: works from an extracted release tarball (bin/*) AND from a
 # repo checkout (services/core-cpp/build, services/backend-go built
@@ -67,12 +77,19 @@ SERVICES=(
     "slskd|http"
 )
 BACKEND_SOCK="$ROOT/data/parlay-backend.sock"
+ML_SOCK="${PARLAY_ML_SOCKET:-$ROOT/data/parlay-ml.sock}"
 CORE_PORT="${PORT:-8080}"
 SLSKD_PORT=5030
 
 say()  { printf '%s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
-pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+pid_alive() {
+    [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 1 ] && kill -0 "$1" 2>/dev/null
+}
+record_service() { # storage failure must not silently orphan a launched service
+    python3 "$ROOT/scripts/service-pid.py" record "$1" "$2" ||
+        die "could not record service PID $2 — check the service log before re-running"
+}
 
 # ---------------------------------------------------------------- .env
 [ -f "$ROOT/.env" ] || die "no .env at $ROOT/.env — run ./install.sh first."
@@ -80,10 +97,12 @@ chmod 600 "$ROOT/.env" 2>/dev/null || true
 # shellcheck disable=SC1091
 set -a; . "$ROOT/.env"; set +a
 [ -n "${BOT_TOKEN:-}" ] || die "BOT_TOKEN is missing from .env — set it (./install.sh can create .env) and re-run ./start.sh."
-[ -n "${PARLAY_TOKEN:-}" ] && export PARLAY_TOKEN || say "warning: PARLAY_TOKEN is empty — the core will warn at startup (engine calls go out unauthenticated)."
+[ -n "${PARLAY_TOKEN:-}" ] && export PARLAY_TOKEN || say "warning: PARLAY_TOKEN is empty — the private gateway-to-core chat bridge is disabled."
 
 mkdir -p "$ROOT/run" "$ROOT/logs" "$ROOT/data" "$ROOT/data/downloads"
 export PATH="$ROOT/bin:$PATH"
+exec 9>"$ROOT/run/.launcher.lock"
+flock -n 9 || die "another Parlay start/stop is active"
 
 # ---------------------------------------------------------------- double-start
 RUNNING=()
@@ -91,8 +110,11 @@ for entry in "${SERVICES[@]}"; do
     name="${entry%%|*}"
     pidf="$ROOT/run/$name.pid"
     if [ -f "$pidf" ]; then
-        pid="$(cat "$pidf" 2>/dev/null || true)"
-        if pid_alive "$pid"; then RUNNING+=("$name (pid $pid)"); else rm -f "$pidf"; fi
+        if pid="$(python3 "$ROOT/scripts/service-pid.py" status "$pidf")"; then
+            RUNNING+=("$name (pid $pid)")
+        elif [ "$?" -ne 1 ]; then
+            die "$name has an unverified PID record — stop the original service manually if necessary"
+        fi
     fi
 done
 if [ "${#RUNNING[@]}" -gt 0 ]; then
@@ -201,48 +223,56 @@ slskd_enabled() {
     [ -n "${SLSKD_SLSK_USERNAME:-}" ] && [ -n "${SLSKD_SLSK_PASSWORD:-}" ]
 }
 
-# ---------------------------------------------------------------- POT sidecar
-# bgutil POT server (build/bgutil-ytdlp-pot-provider/server): mints
-# web PO tokens for the backend's InnerTube player calls and the
-# yt-dlp daemon fallback. Started BEFORE the backend; the backend
-# degrades gracefully (no token, old behavior) when it is down, so
-# a failed sidecar only warns here — it never blocks the engine or
-# fails the start.
-POT_PORT=4416
-POT_DIR="$ROOT/build/bgutil-ytdlp-pot-provider/server"
-start_pot() {
-    local pidf="$ROOT/run/pot.pid" log="$ROOT/logs/pot.log" pid="" detail=""
+
+# ---------------------------------------------------------------- ml-python
+# Third process (step 6). Warn-only: the backend degrades
+# ml.*/compass.* to engine_unavailable and keeps recording the
+# interaction outbox, so a dead ML never blocks playback.
+start_ml() {
+    local pidf="$ROOT/run/ml.pid" log="$ROOT/logs/ml.log" pid="" detail=""
+    case "${PARLAY_ML_ENABLED:-1}" in
+        0|false|no|off)
+            print_row "ml" "-" "SKIPPED" "PARLAY_ML_ENABLED=0 — ml.*/compass.* answer engine_unavailable"
+            return 0 ;;
+    esac
     if [ -f "$pidf" ]; then
-        pid="$(cat "$pidf" 2>/dev/null || true)"
-        if pid_alive "$pid"; then
-            print_row "pot" "$POT_PORT" "OK" "already running (pid $pid) — http://127.0.0.1:$POT_PORT/ping"
+        if pid="$(python3 "$ROOT/scripts/service-pid.py" status "$pidf")"; then
+            print_row "ml" "-" "OK" "already running (pid $pid) — socket $ML_SOCK"
             return 0
+        elif [ "$?" -ne 1 ]; then
+            die "unverified PID record: $pidf — stop the original service manually if necessary"
         fi
-        rm -f "$pidf"
     fi
-    if curl -s --max-time 2 "http://127.0.0.1:${POT_PORT}/ping" >/dev/null 2>&1; then
-        print_row "pot" "$POT_PORT" "OK" "already running (no pid file) — http://127.0.0.1:$POT_PORT/ping"
+    local py=""
+    if [ -x "$ROOT/services/ml-python/.venv/bin/python" ]; then py="$ROOT/services/ml-python/.venv/bin/python";
+    elif command -v python3 >/dev/null 2>&1; then py="$(command -v python3)"; fi
+    if [ -z "$py" ] || [ ! -f "$ROOT/services/ml-python/main.py" ]; then
+        print_row "ml" "-" "WARN" "ml-python not found (services/ml-python/main.py or python3 missing) — ml.* unavailable, playback unaffected"
         return 0
     fi
-    if ! command -v node >/dev/null 2>&1; then
-        print_row "pot" "$POT_PORT" "WARN" "node not found — backend resolves without PO tokens (install Node 22+ and re-run ./build.sh)"
-        return 0
-    fi
-    if [ ! -f "$POT_DIR/build/main.js" ]; then
-        print_row "pot" "$POT_PORT" "WARN" "sidecar not built ($POT_DIR/build/main.js missing) — backend resolves without PO tokens (run ./build.sh)"
-        return 0
-    fi
-    ( cd "$POT_DIR" && exec setsid node build/main.js --host 127.0.0.1 --port "$POT_PORT" ) >>"$log" 2>&1 < /dev/null &
-    echo $! > "$pidf"
-    disown $! 2>/dev/null || true
-    pid="$(cat "$pidf")"
-    if wait_health "pot" "$POT_PORT" "/ping" 30 0 "$pid"; then
-        print_row "pot" "$POT_PORT" "OK" "pid $pid — http://127.0.0.1:$POT_PORT/ping"
+    # Strip Telegram credentials: ML must never see BOT_TOKEN or
+    # API_HASH (compose enforces the same by not passing .env).
+    ( cd "$ROOT/services/ml-python" && exec setsid env \
+        -u BOT_TOKEN -u API_HASH -u TD_API_HASH -u PARLAY_TOKEN \
+        -u PARLAY_LEGACY_API_TOKEN -u PARLAY_YOUTUBE_DATA_API_KEY \
+        -u SLSKD_SLSK_USERNAME -u SLSKD_SLSK_PASSWORD \
+        PARLAY_DATA_DIR="$ROOT/data" \
+        PARLAY_ML_SOCKET="$ML_SOCK" \
+        PARLAY_OWNER_ID="${PARLAY_OWNER_ID:-${OWNER_ID:-0}}" \
+        COMPASS_DB_PATH="${COMPASS_DB_PATH:-$ROOT/data/compass.sqlite3}" \
+        COMPASS_MODEL_DIR="${COMPASS_MODEL_DIR:-$ROOT/data/compass-models}" \
+        "$py" main.py ) >>"$log" 2>&1 < /dev/null 9>&- &
+    pid=$!
+    record_service "$pidf" "$pid"
+    disown "$pid" 2>/dev/null || true
+    if wait_socket "$ML_SOCK" 30 "$pid"; then
+        print_row "ml" "-" "OK" "pid $pid — socket $ML_SOCK"
     else
-        if pid_alive "$pid"; then detail="pid $pid alive but no healthy /ping in 30s — see $log";
-        else detail="process exited — see $log"; fi
-        print_row "pot" "$POT_PORT" "WARN" "$detail — backend resolves without PO tokens"
-        rm -f "$pidf"
+        if pid_alive "$pid"; then detail="pid $pid alive but no UDS socket in 30s — see $log";
+        else detail="process exited — see $log (missing deps? run ./install.sh)"; fi
+        print_row "ml" "-" "WARN" "$detail — ml.* unavailable, playback unaffected"
+        # Keep the receipt: a temporarily unhealthy process is still
+        # ours and stop.sh must be able to stop it safely.
     fi
     return 0
 }
@@ -257,7 +287,7 @@ print_row "SERVICE" "PORT" "STATUS" "DETAIL"
 FAILED=()
 STARTED=()
 
-start_pot
+start_ml
 
 for entry in "${SERVICES[@]}"; do
     IFS='|' read -r name kind <<< "$entry"
@@ -276,13 +306,19 @@ for entry in "${SERVICES[@]}"; do
     rm -f "$ROOT/run/.resolve.out"
     log="$ROOT/logs/$name.log"
     pidf="$ROOT/run/$name.pid"
-    ( cd "$WORKDIR" && exec setsid env "${ENVS[@]}" "${CMD[@]}" ) >>"$log" 2>&1 < /dev/null &
-    echo $! > "$pidf"
-    disown $! 2>/dev/null || true
-    pid="$(cat "$pidf")"
+    drop_env=()
+    if [ "$name" != "slskd" ]; then
+        drop_env+=(-u SLSKD_SLSK_USERNAME -u SLSKD_SLSK_PASSWORD)
+    fi
+    if [ "$name" != "backend" ]; then
+        drop_env+=(-u PARLAY_LEGACY_API_TOKEN -u PARLAY_YOUTUBE_DATA_API_KEY)
+    fi
+    ( cd "$WORKDIR" && exec setsid env "${drop_env[@]}" "${ENVS[@]}" "${CMD[@]}" ) >>"$log" 2>&1 < /dev/null 9>&- &
+    pid=$!
+    record_service "$pidf" "$pid"
+    disown "$pid" 2>/dev/null || true
     if [ "$kind" = "socket" ]; then
-        # The backend warms the yt-dlp daemon (up to 30 s) before it
-        # listens, so allow 60 s for the socket to appear.
+        # Allow time for the backend's optional worker to initialize.
         if wait_socket "$BACKEND_SOCK" 60 "$pid"; then
             print_row "$name" "-" "OK" "pid $pid — socket $BACKEND_SOCK"
             STARTED+=("$name")

@@ -12,7 +12,9 @@ package app
 
 import (
 	"parlay/backend-go/internal/config"
+	"parlay/backend-go/internal/listenroom"
 	"parlay/backend-go/internal/lyrics"
+	"parlay/backend-go/internal/ml"
 	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
@@ -43,6 +45,15 @@ type Deps struct {
 	Server   *uds.Server
 	Room     *room.Manager
 	Lyrics   *lyrics.Fetcher
+	// ListenRoom is the step-4 room authority. Set by main after
+	// New (its hooks dispatch back into the UDS server, so it
+	// cannot be built before the server exists); registerAll
+	// builds it when nil.
+	ListenRoom *listenroom.Service
+	// ML is the ml-python broker (step 6); nil = ML disabled,
+	// playback unaffected, ml.* unregistered by registerAll only
+	// when main did not construct it. Set after New.
+	ML *ml.Broker
 }
 
 // New builds the dependency bundle. No argument may be nil except

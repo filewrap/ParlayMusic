@@ -6,10 +6,17 @@
 // empty and every record in it was written by this backend.
 //
 // Buckets: rooms, queue (per room), votes, shares, spotify (oauth,
-// watch, dislikes, skipcheck), settings, radio, cache (resolved
+// watch, dislikes, skipcheck), settings, radio, livevoice
+// (per-chat persona/transport picks), cache (resolved
 // stream URLs + metadata, TTL-aware), downloads (finished download
 // runs), dlprefs (per-user download prefs), library (cached-file
-// index). Values are JSON encodings of the model structs, so the
+// index), plus the step-5 Compass/membership/activity buckets
+// (compass_consent, compass_callbacks, feedback_outbox,
+// membership_audit, vc_activity — see compass_store.go) and the
+// step-4 listen-room buckets (listenrooms, listenroom_actions,
+// miniapp_sessions, ws_tickets, listenroom_callbacks,
+// bot_dm_consent, listenroom_membership). Values are
+// JSON encodings of the model structs, so the
 // on-disk form stays readable and the store never needs a schema version.
 package store
 
@@ -40,12 +47,109 @@ var (
 	bucketDownloads = []byte("downloads")
 	bucketDLPrefs   = []byte("dlprefs")
 	bucketLibrary   = []byte("library")
+	// Step 5 (Compass + membership/activity): Parlay's bot-state
+	// SQLite (consent + opaque callbacks), the shared feedback
+	// outbox feeding Compass and Parlay-ML, the membership audit
+	// log (was a JSONL file), and VC activity state (was SQLite).
+	bucketCompassConsent   = []byte("compass_consent")
+	bucketCompassCallbacks = []byte("compass_callbacks")
+	bucketFeedbackOutbox   = []byte("feedback_outbox")
+	bucketMembershipAudit  = []byte("membership_audit")
+	bucketVCActivity       = []byte("vc_activity")
+	// Step 3 (live voice): per-chat persona/transport picks.
+	bucketLiveVoice = []byte("livevoice")
+	// Step 4 (listen rooms): authoritative room records, idempotent
+	// action log, Mini App sessions, one-time WS tickets, opaque
+	// companion-bot callbacks, DM consent, and core-verified group
+	// membership cache (Parlay rooms/ + bot.py tables -> bbolt).
+	bucketListenRooms       = []byte("listenrooms")
+	bucketListenRoomActions = []byte("listenroom_actions")
+	bucketMiniAppSessions   = []byte("miniapp_sessions")
+	bucketWSTickets         = []byte("ws_tickets")
+	bucketListenCallbacks   = []byte("listenroom_callbacks")
+	bucketDMConsent         = []byte("bot_dm_consent")
+	bucketMembershipCache   = []byte("listenroom_membership")
+	// Step 6 (Parlay-ML): interaction outbox, rec-token store,
+	// and ml_meta (shared-feedback consumer cursor).
+	bucketMlOutbox = []byte("ml_outbox")
+	bucketMlRecs   = []byte("ml_rec_items")
+	bucketMlMeta   = []byte("ml_meta")
+	// Port group B (2026-12-13): file-id song cache (item 12,
+	// Music163 store.go song_infos shape), pending upload/import
+	// intake records (item 16), and the QR-login MUSIC_U +
+	// cache-chat id (items 11/12). The db file is 0600; the
+	// MUSIC_U value is never logged or returned over UDS.
+	bucketSongCache   = []byte("songcache")
+	bucketUploads     = []byte("uploads")
+	bucketNetEaseAuth = []byte("netease_auth")
+	// Port group C (Mini App favorites/recent/sleep, ParvatiMusic
+	// webapp.rs): per-user favorites + recently-played lists and
+	// sleep-timer deadlines, keyed fav:<uid> / recent:<uid> /
+	// sleep:<uid>:<room>.
+	bucketMiniAppLibrary = []byte("miniapp_library")
+	// TODO1 group C: crash journal for accepted downloads
+	// (music-bot journal.py) and Soulseek PM forwarding state
+	// (flows/soulseek_chat.py subscribers/seen/reply_map).
+	bucketDownloadJournal = []byte("download_journal")
+	bucketSoulseekChat    = []byte("soulseek_chat")
+	// TODO1 group D generic KV: chatbot history, rustify companion
+	// prefs/history (skippage/magic/profanity whitelist).
+	bucketTodo1D = []byte("todo1d")
 )
 
 var topBuckets = [][]byte{
 	bucketRooms, bucketQueue, bucketVotes, bucketShares,
 	bucketSpotify, bucketSettings, bucketRadio,
 	bucketCache, bucketDownloads, bucketDLPrefs, bucketLibrary,
+	bucketCompassConsent, bucketCompassCallbacks, bucketFeedbackOutbox,
+	bucketMembershipAudit, bucketVCActivity, bucketLiveVoice,
+	bucketListenRooms, bucketListenRoomActions, bucketMiniAppSessions,
+	bucketWSTickets, bucketListenCallbacks, bucketDMConsent,
+	bucketMembershipCache, bucketMlOutbox, bucketMlRecs, bucketMlMeta,
+	bucketSongCache, bucketUploads, bucketNetEaseAuth,
+	bucketMiniAppLibrary, bucketDownloadJournal, bucketSoulseekChat,
+	[]byte(BucketReplyMedia), bucketTodo1D,
+}
+
+// Listen-room bucket names for the generic KV surface below. The
+// listenroom package owns the record shapes; the store owns only
+// bucket creation and durability.
+const (
+	BucketListenRooms       = "listenrooms"
+	BucketListenRoomActions = "listenroom_actions"
+	BucketMiniAppSessions   = "miniapp_sessions"
+	BucketWSTickets         = "ws_tickets"
+	BucketListenCallbacks   = "listenroom_callbacks"
+	BucketDMConsent         = "bot_dm_consent"
+	BucketMembershipCache   = "listenroom_membership"
+	// Port group B buckets (see bucketSongCache above).
+	BucketSongCache      = "songcache"
+	BucketUploads        = "uploads"
+	BucketReplyMedia = "reply_media"
+	BucketNetEaseAuth    = "netease_auth"
+	BucketMiniAppLibrary = "miniapp_library"
+	// TODO1 group C buckets.
+	BucketDownloadJournal = "download_journal"
+	BucketSoulseekChat    = "soulseek_chat"
+	BucketTodo1D          = "todo1d"
+)
+
+var kvBuckets = map[string][]byte{
+	BucketListenRooms:       bucketListenRooms,
+	BucketListenRoomActions: bucketListenRoomActions,
+	BucketMiniAppSessions:   bucketMiniAppSessions,
+	BucketWSTickets:         bucketWSTickets,
+	BucketListenCallbacks:   bucketListenCallbacks,
+	BucketDMConsent:         bucketDMConsent,
+	BucketMembershipCache:   bucketMembershipCache,
+	BucketSongCache:         bucketSongCache,
+	BucketUploads:           bucketUploads,
+	BucketReplyMedia: []byte(BucketReplyMedia),
+	BucketNetEaseAuth:       bucketNetEaseAuth,
+	BucketMiniAppLibrary:    bucketMiniAppLibrary,
+	BucketDownloadJournal:   bucketDownloadJournal,
+	BucketSoulseekChat:      bucketSoulseekChat,
+	BucketTodo1D:            bucketTodo1D,
 }
 
 // Store is a bbolt-backed key-value store for every model struct.
@@ -182,28 +286,35 @@ func posKey(pos int) []byte {
 // one list, not a waiting-only queue). Positions are renumbered
 // 0..n-1 in slice order.
 func (s *Store) PutQueue(chatID int64, items []model.QueueItem) error {
+	return s.db.Update(func(tx *bbolt.Tx) error { return replaceQueue(tx, chatID, items) })
+}
+
+// PutRoomAndQueue commits one recoverable playback state. If either write
+// fails, bbolt rolls both back; a restart cannot mix different generations.
+func (s *Store) PutRoomAndQueue(st model.RoomState) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		qb, err := queueBucket(tx, chatID)
-		if err != nil {
+		if err := putJSON(tx.Bucket(bucketRooms), chatKey(st.ChatID), st); err != nil {
 			return err
 		}
-		// Drop the old items first so a shorter queue leaves no
-		// stale tail.
-		if err := tx.Bucket(bucketQueue).DeleteBucket(chatKey(chatID)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
-			return err
-		}
-		qb, err = queueBucket(tx, chatID)
-		if err != nil {
-			return err
-		}
-		for i, item := range items {
-			item.Position = i
-			if err := putJSON(qb, posKey(i), item); err != nil {
-				return err
-			}
-		}
-		return nil
+		return replaceQueue(tx, st.ChatID, st.Queue)
 	})
+}
+
+func replaceQueue(tx *bbolt.Tx, chatID int64, items []model.QueueItem) error {
+	if err := tx.Bucket(bucketQueue).DeleteBucket(chatKey(chatID)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+		return err
+	}
+	qb, err := queueBucket(tx, chatID)
+	if err != nil {
+		return err
+	}
+	for i, item := range items {
+		item.Position = i
+		if err := putJSON(qb, posKey(i), item); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetQueue returns the whole ordered list for a chat in play
@@ -471,6 +582,11 @@ type CacheEntry struct {
 	Track     model.Track `json:"track"`
 	ExpiresAt int64       `json:"expires_at"` // unix seconds
 	CachedAt  int64       `json:"cached_at"`  // unix seconds
+	// Negative marks a cached resolve failure (TODO1-B):
+	// Track is empty, Error holds the failure text. Served
+	// only until ExpiresAt (short TTL), never as a track.
+	Negative bool   `json:"negative,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 // PutCacheEntry stores (or replaces) the cache entry for key.
@@ -497,6 +613,73 @@ func (s *Store) GetCacheEntry(key string) (CacheEntry, bool, error) {
 func (s *Store) DeleteCacheEntry(key string) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(bucketCache).Delete([]byte(key))
+	})
+}
+
+// DeleteCacheEntriesForTrack removes EVERY cache entry naming
+// this track or carrying this stream URL — the canonical track
+// key and every free-text query key that resolved to it.
+// Invalidate used to drop only the track key, so the next
+// same-query play hit the dead URL again (deep audit B C1).
+func (s *Store) DeleteCacheEntriesForTrack(trackID, streamURL string) (int, error) {
+	deleted := 0
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCache)
+		var keys [][]byte
+		_ = b.ForEach(func(k, v []byte) error {
+			var e CacheEntry
+			if err := json.Unmarshal(v, &e); err != nil {
+				return nil
+			}
+			if (trackID != "" && e.Track.ID == trackID) ||
+				(streamURL != "" && e.Track.StreamURL == streamURL) {
+				keys = append(keys, append([]byte{}, k...))
+			}
+			return nil
+		})
+		for _, k := range keys {
+			if err := b.Delete(k); err == nil {
+				deleted++
+			}
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+// ListCacheEntries returns every cache entry by key (janitor /
+// cap / invalidate-by-track scans; the bucket is cap-bounded).
+func (s *Store) ListCacheEntries() (map[string]CacheEntry, error) {
+	out := map[string]CacheEntry{}
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketCache).ForEach(func(k, v []byte) error {
+			var e CacheEntry
+			if err := json.Unmarshal(v, &e); err != nil {
+				// Corrupt entry: surface it as expired so the
+				// janitor deletes it instead of wedging scans.
+				out[string(k)] = CacheEntry{ExpiresAt: 0}
+				return nil
+			}
+			out[string(k)] = e
+			return nil
+		})
+	})
+	return out, err
+}
+
+// DeleteCacheEntries removes many keys in one transaction.
+func (s *Store) DeleteCacheEntries(keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCache)
+		for _, k := range keys {
+			if err := b.Delete([]byte(k)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -640,4 +823,95 @@ func (s *Store) ClearLibrary() error {
 		_, err := tx.CreateBucket(bucketLibrary)
 		return err
 	})
+}
+
+// --- livevoice prefs: one record per chat ----------------------------
+
+// PutLiveVoicePrefs stores the chat's live-voice pick.
+func (s *Store) PutLiveVoicePrefs(p model.LiveVoicePrefs) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return putJSON(tx.Bucket(bucketLiveVoice), chatKey(p.ChatID), p)
+	})
+}
+
+// GetLiveVoicePrefs reads the chat's live-voice pick.
+func (s *Store) GetLiveVoicePrefs(chatID int64) (model.LiveVoicePrefs, bool, error) {
+	var p model.LiveVoicePrefs
+	var ok bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		var err error
+		ok, err = getJSON(tx.Bucket(bucketLiveVoice), chatKey(chatID), &p)
+		return err
+	})
+	return p, ok, err
+}
+
+// --- generic KV (listenroom buckets) ----------------------------------
+// Raw JSON values keyed by caller-chosen strings. Only the named
+// listen-room buckets are reachable this way; every other bucket
+// keeps its typed accessors. Callers serialize compound
+// read-modify-write sequences themselves (listenroom.Service holds
+// one mutex for all room mutations, stronger than Parlay's
+// per-room locks).
+
+func kvBucket(name string) ([]byte, error) {
+	b, ok := kvBuckets[name]
+	if !ok {
+		return nil, fmt.Errorf("store: unknown kv bucket %q", name)
+	}
+	return b, nil
+}
+
+// KVPut stores raw under key in a listen-room bucket.
+func (s *Store) KVPut(bucket, key string, raw []byte) error {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).Put([]byte(key), raw)
+	})
+}
+
+// KVGet returns the raw value for key, or found=false.
+func (s *Store) KVGet(bucket, key string) ([]byte, bool, error) {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return nil, false, err
+	}
+	var out []byte
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		if v := tx.Bucket(name).Get([]byte(key)); v != nil {
+			out = append([]byte(nil), v...)
+		}
+		return nil
+	})
+	return out, out != nil, err
+}
+
+// KVDelete removes key (missing key is not an error).
+func (s *Store) KVDelete(bucket, key string) error {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).Delete([]byte(key))
+	})
+}
+
+// KVList returns every key/value in a listen-room bucket.
+func (s *Store) KVList(bucket string) (map[string][]byte, error) {
+	name, err := kvBucket(bucket)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]byte{}
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(name).ForEach(func(k, v []byte) error {
+			out[string(k)] = append([]byte(nil), v...)
+			return nil
+		})
+	})
+	return out, err
 }

@@ -209,6 +209,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Start offset (seek) for the next probed track, seconds.
+    pub fn set_start_offset(&self, sec: f64) -> Result<(), String> {
+        if !sec.is_finite() || sec < 0.0 {
+            return Err("start offset must be finite and >= 0".to_string());
+        }
+        self.with_inner(|inner| {
+            for slot in inner.slots.iter_mut() {
+                slot.set_start_offset(sec);
+            }
+        });
+        Ok(())
+    }
+
     pub fn set_speed(&self, speed: f64) -> Result<(), String> {
         if !speed.is_finite() {
             return Err("speed must be finite".to_string());

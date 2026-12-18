@@ -34,20 +34,6 @@ import (
 // Engine is the test-double DSP engine.
 type Engine struct{}
 
-// checkSpeed mirrors the real engine's speed ceiling
-// (dsp.EngineMaxSpeed): the combined speed (room Speed ×
-// preset rate) above the ceiling is rejected, never silently
-// clamped — the fake must be as honest as the binding it
-// stands in for.
-func checkSpeed(opts dsp.Options) error {
-	speed := opts.Normalized().Speed * dsp.PresetRate(opts.Effect, opts.EffectParams)
-	if speed > dsp.EngineMaxSpeed {
-		return fmt.Errorf("fake dsp: combined speed %.2f exceeds the engine limit %.1f (room speed %.2f × preset rate %.2f for %q)",
-			speed, dsp.EngineMaxSpeed, opts.Normalized().Speed, dsp.PresetRate(opts.Effect, opts.EffectParams), opts.Effect)
-	}
-	return nil
-}
-
 // OpenStream starts decoding r (WAV only) with opts. The header
 // is parsed eagerly so an unsupported input fails here, not on
 // the first frame.
@@ -58,7 +44,7 @@ func (Engine) OpenStream(_ context.Context, r io.ReadCloser, opts dsp.Options) (
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	if err := checkSpeed(opts); err != nil {
+	if err := opts.ValidateEngine(); err != nil {
 		return nil, err
 	}
 	s := &Stream{opts: opts.Normalized(), lastParams: opts.Normalized()}
@@ -342,7 +328,7 @@ func (s *Stream) LoadNext(r io.ReadCloser, opts dsp.Options) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	if err := checkSpeed(opts); err != nil {
+	if err := opts.ValidateEngine(); err != nil {
 		return err
 	}
 	s.decMu.Lock()
@@ -366,7 +352,7 @@ func (s *Stream) SetParams(opts dsp.Options) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	if err := checkSpeed(opts); err != nil {
+	if err := opts.ValidateEngine(); err != nil {
 		return err
 	}
 	s.mu.Lock()

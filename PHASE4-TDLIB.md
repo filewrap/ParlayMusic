@@ -1,5 +1,11 @@
 # Parlay — Phase 4: TDLib build + voice-join wiring
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 ## 1. TDLib build outcome: SUCCEEDED
 
 - Source: `~/workspace/parlay/phase4/tdlib-src` (TDLib **1.8.69**, `CMAKE_PROJECT_VERSION=1.8.69`)

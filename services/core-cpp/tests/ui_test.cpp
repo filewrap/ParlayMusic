@@ -7,11 +7,13 @@
 //   -o /tmp/ui_test && /tmp/ui_test
 // Exit 0 = all checks pass.
 #include <cstdio>
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "ui_texts.hpp"
+#include "rich_message.hpp"
 
 static int failures = 0;
 #define CHECK(cond, msg)                                                    \
@@ -158,62 +160,34 @@ int main() {
     CHECK(cbSearchPick(10, 123456789012LL, "a1b2c3d4e5").size() <= 64,
           "callback_data: search pick fits 64 bytes");
 
-    // --- player keyboard: merged 6-row layout ---------------------------
+    // --- player keyboard: minimal pill rows -------------------------
     {
         InlineKeyboard kb = playerKeyboard(-1001, false, true, 2, "tok123",
                                            true, 90, 200);
-        CHECK(kb.size() == 6, "playerKeyboard: 6 rows with progress");
-        CHECK(kb[0].size() == 1 && kb[0][0].callback_data == "pl:player:progress:-1001",
-              "playerKeyboard: row 1 is the progress no-op button");
-        CHECK(contains(kb[0][0].text, "1:30"),
-              "playerKeyboard: progress label shows the position");
-        CHECK(kb[1].size() == 4 && kb[1][0].text == "Pause" &&
-                  kb[1][0].callback_data == "pl:player:pause:-1001",
-              "playerKeyboard: row 2 pause button when playing");
-        CHECK(kb[1][1].text == "Loop ×2",
-              "playerKeyboard: loop button shows the remaining count");
-        CHECK(kb[2].size() == 2 &&
-                  kb[2][0].callback_data == "pl:player:seekback15:-1001" &&
-                  kb[2][1].callback_data == "pl:player:seek15:-1001",
-              "playerKeyboard: row 3 is the ±15s seek pair");
-        CHECK(kb[3].size() == 1 &&
-                  contains(kb[3][0].text, "Autoplay: Enabled"),
-              "playerKeyboard: row 4 is the autoplay toggle");
-        CHECK(kb[4].size() == 1 &&
-                  contains(kb[4][0].text, "Thumbnails: Enabled") &&
-                  kb[4][0].callback_data == "pl:player:thumb:-1001",
-              "playerKeyboard: row 5 is the thumbnails toggle, on");
-        CHECK(kb[5].size() == 2 &&
-                  kb[5][1].callback_data == "pl:player:addlist:tok123",
-              "playerKeyboard: row 6 has Close + Add to Playlist");
+        CHECK(kb.size() == 2, "playerKeyboard: 2 rows, no progress bar");
+        CHECK(kb[0].size() == 2 && kb[0][0].text == "Pause" &&
+                  kb[0][1].text == "Skip",
+              "playerKeyboard: Pause/Skip text only, no icons, no Stop");
+        CHECK(kb[1].size() == 3 && kb[1][0].text == "-15s" &&
+                  kb[1][1].text == "15s+" &&
+                  kb[1][0].callback_data == "pl:player:seekback15:-1001" &&
+                  kb[1][1].callback_data == "pl:player:seek15:-1001" &&
+                  kb[1][2].text == "\u2715\uFE0E",
+              "playerKeyboard: seek text only/red close, no Save/Download/Loop/Auto");
+        bool has_thumb = false;
+        for (const auto& row : kb)
+            for (const auto& b : row)
+                if (contains(b.text, "Thumbnails")) has_thumb = true;
+        CHECK(!has_thumb, "playerKeyboard: no Thumbnails button");
     }
     {
         InlineKeyboard kb = playerKeyboard(-1001, true, false, 0, "", false, 0, 0);
-        CHECK(kb.size() == 5, "playerKeyboard: 5 rows without progress");
-        CHECK(kb[0][0].text == "Resume" &&
+        CHECK(kb.size() == 2, "playerKeyboard: 2 rows without progress");
+        CHECK(kb[0][0].text == "Play" &&
                   kb[0][0].callback_data == "pl:player:resume:-1001",
-              "playerKeyboard: paused state shows the resume button");
-        CHECK(kb[3].size() == 1 &&
-                  contains(kb[3][0].text, "Thumbnails: Enabled"),
-              "playerKeyboard: thumbnails toggle on by default");
-        CHECK(kb[4].size() == 1 && kb[4][0].text == "Close",
-              "playerKeyboard: no Add to Playlist without a token");
-    }
-    {
-        // Thumbnails toggle shows the current state, like the
-        // autoplay row (Package 2, row A35).
-        InlineKeyboard kb = playerKeyboard(-1001, false, true, 0, "", true,
-                                           0, 0, false);
-        CHECK(kb.size() == 6 &&
-                  kb[4].size() == 1 &&
-                  contains(kb[4][0].text, "Thumbnails: Disabled") &&
-                  kb[4][0].callback_data == "pl:player:thumb:-1001",
-              "playerKeyboard: thumbnails toggle shows Disabled when off");
-        InlineKeyboard kb_on = playerKeyboard(-1001, false, true, 0, "",
-                                              true, 0, 0, true);
-        CHECK(kb_on[4].size() == 1 &&
-                  contains(kb_on[4][0].text, "Thumbnails: Enabled"),
-              "playerKeyboard: thumbnails toggle shows Enabled when on");
+              "playerKeyboard: paused shows Play text only");
+        CHECK(kb[0].size() == 2 && kb[1].size() == 3,
+              "playerKeyboard: same inline rows without token");
     }
 
     // --- menu panel keyboard ---------------------------------------------
@@ -279,23 +253,38 @@ int main() {
         s.auto_delete = false;
         s.auto_delete_min = 5;
         s.silent = false;
-        InlineKeyboard kb = settingsKeyboard(s);
-        CHECK(kb.size() == 14,
-              "settingsKeyboard: 12 rows + timer row + index row = 14");
-        CHECK(kb[0][1].callback_data == "pl:set:adminmode",
-              "settingsKeyboard: admin mode toggle");
-        CHECK(kb[0][1].text == "Auth Users",
-              "settingsKeyboard: admin mode 0 shows Auth Users");
-        CHECK(kb[10].size() == 6, "settingsKeyboard: timer row has 2-7");
-        CHECK(kb[10][3].text == "5 (current)",
-              "settingsKeyboard: current timer value is marked");
-        CHECK(kb[12].size() == 3 &&
-                  kb[12][0].callback_data == "pl:set:page" &&
-                  kb[12][1].callback_data == "pl:set:musicdl" &&
-                  kb[12][2].callback_data == "pl:set:quality",
-              "settingsKeyboard: index row links page/musicdl/quality screens");
-        CHECK(kb[13][0].callback_data == "pl:close",
-              "settingsKeyboard: last row closes");
+        // Paginated: 5 settings + nav row per page, 4 pages.
+        InlineKeyboard kb = settingsKeyboard(s, 0);
+        CHECK(kb.size() == 6 && settingsPageCount() == 4,
+              "settingsKeyboard: page 1 has 5 settings + nav");
+        CHECK(kb.size() == 6 && kb[0].size() == 2 &&
+                  kb[0][1].callback_data == "pl:set:adminmode:pg0" &&
+                  kb[0][1].text == "Auth Users",
+              "settingsKeyboard: admin mode value carries its page");
+        CHECK(kb.size() == 6 && kb.back().size() == 3 &&
+                  kb.back()[1].callback_data == "pl:set:pg:1" &&
+                  kb.back()[2].callback_data == "pl:close",
+              "settingsKeyboard: page 1 nav is indicator/Next/Close");
+        InlineKeyboard kb2 = settingsKeyboard(s, 1);
+        CHECK(kb2.size() == 6 && kb2.back().size() == 4 &&
+                  kb2.back()[0].callback_data == "pl:set:pg:0" &&
+                  kb2.back()[2].callback_data == "pl:set:pg:2",
+              "settingsKeyboard: page 2 nav is Back/indicator/Next/Close");
+        CHECK(kb2.size() >= 5 && kb2[4].size() == 2 &&
+                  kb2[4][1].callback_data == "pl:set:timer:6:pg1",
+              "settingsKeyboard: delete-after value cycles 5 to 6");
+        InlineKeyboard kb3 = settingsKeyboard(s, 2);
+        CHECK(kb3.size() == 6 && kb3.back().size() == 4 &&
+                  kb3.back()[2].callback_data == "pl:set:pg:3",
+              "settingsKeyboard: page 3 can open the final settings page");
+        InlineKeyboard kb4 = settingsKeyboard(s, 3);
+        CHECK(kb4.size() == 3 && kb4[1].size() == 2 &&
+                  kb4[1][1].callback_data == "pl:set:quality:pg3" &&
+                  kb4.back().size() == 3,
+              "settingsKeyboard: final page has Audio Quality and Back/Close");
+        CHECK(contains(settingsPageText("G", -1, s, 0), "Admin Mode") &&
+                  contains(settingsPageText("G", -1, s, 0), "Page:</b> 1/4"),
+              "settingsPageText: explanations + page line");
     }
 
     // --- help menu --------------------------------------------------------
@@ -342,6 +331,66 @@ int main() {
     // --- start / settings templates --------------------------------------
     CHECK(contains(kStartPm, "Parlay") || contains(kStartPm, "music"),
           "kStartPm: mentions the bot");
+    {
+        std::string start = fmt(kStartPm, {{"user", "Kailash"}});
+        CHECK(contains(start, "Hey Kailash"), "kStartPm: {user} fills");
+        CHECK(!contains(start, "{") && !contains(start, "add @ "),
+              "kStartPm: no placeholder or empty username survives");
+        CHECK(!contains(start, "<mark>") && !contains(start, "<details>") &&
+                  !contains(start, "<blockquote>"),
+              "kStartPm: clean card, no highlight/details/blockquote");
+        auto kb = startPmKeyboard("IshitaMusicBot", "", "", "");
+        CHECK(kb.size() == 2, "startPmKeyboard: Add + Help only");
+        CHECK(startPmKeyboard("", "", "", "").size() == 1,
+              "startPmKeyboard: no broken Add link without username");
+        for (const char* topic :
+             {"start", "play", "queue", "rooms", "live", "compass",
+              "settings", "admins"}) {
+            std::string page = fmt(helpTopicText(topic),
+                                   {{"bot", "IshitaMusicBot"}});
+            CHECK(!page.empty() && !contains(page, "{") &&
+                      !contains(page, "add @ "),
+                  "help topic: filled, no placeholder survives");
+            CHECK(!helpTopicTitle(topic).empty(),
+                  "help topic: title present");
+        }
+        CHECK(contains(helpTopicText("start"), "<li>"),
+              "help basic: real list items, not stuffed blockquote");
+    }
+    {
+        // Round 3: line breaks + short labels + welcome card.
+        std::string q = parlay::rich::normalizeRichHtmlLineBreaks(
+            qualityCardText(QualityInfo{}));
+        CHECK(contains(q, "<b>DSP:</b> on<br>") &&
+                  contains(q, "<b>Bitrate:</b>") &&
+                  contains(q, "<br><b>Frame size:</b>") &&
+                  contains(q, "<br><b>DTX:</b>"),
+              "qualityCard: every field own line (<br>)");
+        std::string dl = parlay::rich::normalizeRichHtmlLineBreaks(
+            kSettingsMusicDlScreen);
+        CHECK(contains(dl, "<li>MP3</li>") && contains(dl, "<br>"),
+              "musicdl screen: list + line breaks");
+        std::string bq = parlay::rich::normalizeRichHtmlLineBreaks(
+            "<blockquote><b>A:</b> 1\n<b>B:</b> 2</blockquote>");
+        CHECK(contains(bq, "1<br><b>B:</b>"),
+              "blockquote: fields own lines");
+        auto qkb = settingsQualityKeyboard(QualityInfo{});
+        bool short_labels = true;
+        for (auto& row : qkb)
+            for (auto& b : row)
+                if (std::count_if(b.text.begin(), b.text.end(), [](unsigned char ch) {
+                        return (ch & 0xc0) != 0x80;
+                    }) > 22) short_labels = false;
+        CHECK(short_labels, "quality keyboard: labels fit phone width");
+        CHECK(contains(kBotAdded, "Thanks for adding me") &&
+                  contains(kBotAdded, "<li>"),
+              "kBotAdded: rich welcome card with list");
+        CHECK(contains(kStartGroup, "/play") &&
+                  startGroupKeyboard("", "").size() == 1,
+              "kStartGroup: welcome + Help button");
+        CHECK(!contains(kHelpGroup, "DM me"),
+              "kHelpGroup: no DM-pointer refusal");
+    }
     CHECK(contains(fmt(kSettingsText, {{"title", "G"}, {"id", "-1001"}}),
                   "Group:"),
           "kSettingsText: title + id placeholders fill");
@@ -435,13 +484,13 @@ int main() {
     {
         InlineKeyboard idx = settingsIndexKeyboard();
         CHECK(idx.size() == 1 && idx[0].size() == 3 &&
-                  idx[0][0].callback_data == "pl:set:page" &&
-                  idx[0][1].callback_data == "pl:set:musicdl" &&
-                  idx[0][2].callback_data == "pl:set:quality",
+                  idx[0][0].callback_data == "pl:set:page:pg2" &&
+                  idx[0][1].callback_data == "pl:set:musicdl:pg2" &&
+                  idx[0][2].callback_data == "pl:set:quality:pg2",
               "settingsIndexKeyboard: page + musicdl + quality buttons");
         InlineKeyboard tog = settingsToggleKeyboard("page", true);
         CHECK(tog[0][0].callback_data == "pl:set:page:0" &&
-                  tog[0][1].callback_data == "pl:set:main",
+                  tog[0][1].callback_data == "pl:set:pg:2",
               "settingsToggleKeyboard: enabled page offers :0 + back");
     }
 
@@ -468,9 +517,9 @@ int main() {
                   contains(card, "7 (voice profile)") &&
                   contains(card, "VBR:</b> off (default)") &&
                   contains(card, "FEC:</b> on (chat setting)") &&
-                  contains(card, "next join"),
+                  contains(card, "Changes apply live"),
               "qualityCardText: effective values + source per field + "
-              "next-join note");
+              "live-apply note");
         CHECK(!contains(card, "library currently holds"),
               "qualityCardText: no library note when library == effective");
         q.library.bitrate_bps = 192000;
@@ -482,26 +531,39 @@ int main() {
         CHECK(contains(qualityCardText(q), "live in this chat"),
               "qualityCardText: active-call note");
         InlineKeyboard kb = settingsQualityKeyboard(q);
-        CHECK(kb.size() == 4 && kb[0].size() == 5 && kb[1].size() == 4,
-              "settingsQualityKeyboard: bitrate row (5) + frame row (4) "
-              "+ reset + back");
-        CHECK(kb[0][3].callback_data == "pl:set:quality:br:256" &&
-                  kb[0][3].text == "256 kbps (current)" &&
-                  kb[0][0].text == "128 kbps",
-              "settingsQualityKeyboard: bitrate buttons, current marked");
-        CHECK(kb[1][2].callback_data == "pl:set:quality:fr:40" &&
-                  kb[1][2].text == "40 ms (current)",
-              "settingsQualityKeyboard: frame buttons, current marked");
-        CHECK(kb[2][0].callback_data == "pl:set:quality:reset" &&
-                  kb[3][0].callback_data == "pl:set:main",
-              "settingsQualityKeyboard: reset + back to settings");
+        // One compact action per setting; navigation has a separate row.
+        CHECK(kb.size() == 8 && kb.back().size() == 3 &&
+                  std::all_of(kb.begin(), kb.end() - 1,
+                              [](const auto& row) { return row.size() == 1; }),
+              "settingsQualityKeyboard: one cycling action per setting");
+        auto has = [&](std::string_view callback, std::string_view label = "") {
+            for (const auto& row : kb) {
+                for (const auto& button : row) {
+                    if (button.callback_data == callback &&
+                        button.text.find(label) != std::string::npos) return true;
+                }
+            }
+            return false;
+        };
+        CHECK(has("pl:set:quality:br:320:pg2", "256k"),
+              "settingsQualityKeyboard: bitrate value cycles 256 to 320");
+        CHECK(has("pl:set:quality:fr:60:pg2", "40ms"),
+              "settingsQualityKeyboard: frame value cycles 40 to 60");
+        CHECK(has("pl:set:quality:dsp:0:pg2", "On"),
+              "settingsQualityKeyboard: dsp toggle offers off while on");
+        CHECK(has("pl:set:quality:vbr:1:pg2") &&
+                  has("pl:set:quality:fec:0:pg2") &&
+                  has("pl:set:quality:dtx:1:pg2"),
+              "settingsQualityKeyboard: vbr/fec/dtx toggle from current values");
+        CHECK(has("pl:set:quality:reset:pg2") && has("pl:set:pg:2") && has("pl:close"),
+              "settingsQualityKeyboard: reset + back to page + close");
         CHECK(cbSetQualityBr(320).size() <= 64 &&
                   cbSetQualityFr(60) == "pl:set:quality:fr:60",
               "quality callbacks: builder shapes within 64 bytes");
         {
             InlineKeyboard back = qualityBackKeyboard();
-            CHECK(back.size() == 1 &&
-                      back[0][0].callback_data == "pl:set:main",
+            CHECK(back.size() == 1 && back[0].size() == 2 &&
+                      back[0][0].callback_data == "pl:set:pg:2",
                   "qualityBackKeyboard: load-failure screen offers Back");
         }
     }
@@ -545,8 +607,9 @@ int main() {
     CHECK(std::string(kInlineHelpTitle2) ==
               "2. Enter search + keyword to search songs",
           "kInlineHelpTitle2: second help article");
-    CHECK(std::string(kInlineHelpMessage) == "Parlay v0.3.1",
-          "kInlineHelpMessage: help articles send the version line");
+    CHECK(contains(kInlineHelpMessage, "np now playing") &&
+              contains(kInlineHelpMessage, "search <q>"),
+          "kInlineHelpMessage: help articles explain inline actions");
     CHECK(std::string(kInlineNeedKeyword) == "Please enter a keyword",
           "kInlineNeedKeyword: bare search article");
     CHECK(std::string(kInlineNoResults) == "No results found",

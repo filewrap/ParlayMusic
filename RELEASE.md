@@ -1,4 +1,12 @@
+> Current behavior supersedes older entries: [YouTube playback and metadata](docs/YOUTUBE.md). No YouTube audio download, relay, or token sidecar.
+
 # Parlay — v0.3.1 Release (Phase 10 UI completion + NubCoders primary resolver)
+
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
 
 Date: 2026-11-05. Branch: `main`. Tag: `v0.3.1`.
 

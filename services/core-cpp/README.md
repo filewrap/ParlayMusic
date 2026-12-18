@@ -1,5 +1,11 @@
 # core-cpp — Parlay bot core / router (C++20)
 
+> **Partly historical** (pre-unification service list, Mongo/Redis
+> store, :8003–:8006 ports below are deleted). Current truth:
+> `../../CURRENT-STATE.md`. Core Store is JSON-file only; legacy
+> HTTP binds 127.0.0.1:8080.
+
+
 Base: anonx-cpp (dispatcher, TDLib client, ntgcalls client, FFmpeg pipeline,
 thread pool, rate limiter) + NoxBeats (command/permission surface: play,
 queue, playlist, settings, sudo, broadcast, chat settings, autoplay) +
@@ -161,7 +167,7 @@ supervisor-restart signal.
   the bot process, not a server. Who plays: the **assistant/userbot
   account**, never the bot account (NoxBeats `ensure_assistant`,
   TinaMusic `Play`). `VoiceCall` interface with two real backends,
-  picked by `makeVoiceCall(cfg)`: `TdLibVoiceCall` (TDLib 1.8.69
+  picked by `makeVoiceCall(cfg)`: `TdLibVoiceCall` (TDLib 1.8.72
   signaling — authorize → `getChat`/`createVideoChat` →
   `joinVideoChat` — + dlopen'd `libntgcalls.so` for WebRTC; needs
   `TD_API_ID`/`TD_API_HASH`/`TD_SESSION_DIR` + both `.so` files) →
@@ -305,7 +311,7 @@ supervisor-restart signal.
   after a queue add to vc-go the core proxied the real track
   (`yt:smoke1`) on both endpoints.
 - TDLib: build **finished 100%** 2026-11-02 (log `phase4/tdlib-build.log`,
-  933 lines, 0 errors, `libtdjson.so.1.8.69`, 50 MB); the C++ client
+  933 lines, 0 errors, `libtdjson.so.1.8.72`, 50 MB); the C++ client
   `src/tdlib_client.{hpp,cpp}` exists and passes 44/44 checks
   (TDLib responses + real-offer check via the built `libntgcalls.so`
   + all 17 auth-state checks: phone / QR / code / password / email /
@@ -356,3 +362,5 @@ supervisor-restart signal.
 - **File delivery for `/download`** — the core reports the downloader's
   `file_path`; sending the audio file into chat (Bot API `sendAudio` /
   MTProto for oversize) is a follow-up.
+
+Music telemetry: `/streamstats` samples every three seconds for up to one minute. `/streamstatus` shows an active RTMP broadcast, otherwise the same music card. Source bitrate is an average of the bound audio container size over the track duration, when available; it is not network download speed. The configured Opus target and measured pre-encoder PCM throughput are separate. The linked voice library does not report actual Telegram wire bitrate.

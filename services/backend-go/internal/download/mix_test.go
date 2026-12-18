@@ -33,7 +33,12 @@ func TestHandleMixNonYouTubeSeed(t *testing.T) {
 	// A room playing a Spotify track: the seed is not YouTube, so
 	// the mix fails honestly (only YouTube tracks have mixes).
 	seed := model.Track{ID: "spotify:abc", Title: "Seed", Artist: "A", Source: "spotify"}
-	if err := deps.Store.PutRoom(model.RoomState{ChatID: chatID, Current: &seed}); err != nil {
+	// One-list model: the playing track is queue[0] with
+	// Playing=true (legacy Current is never written any more).
+	if err := deps.Store.PutRoom(model.RoomState{ChatID: chatID, Playing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.PutQueue(chatID, []model.QueueItem{{Position: 0, Track: seed}}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := svc.handleMix(context.Background(), uds.Request{Payload: mustJSON(t, map[string]any{"chat_id": chatID})})
@@ -45,8 +50,10 @@ func TestHandleMixNonYouTubeSeed(t *testing.T) {
 	}
 	// The room is untouched by the failed mix.
 	room, found, err := deps.Store.GetRoom(chatID)
-	if err != nil || !found || room.Current == nil || room.Current.ID != "spotify:abc" {
-		t.Fatalf("room after failed mix = %+v found=%v err=%v", room, found, err)
+	queue, qerr := deps.Store.GetQueue(chatID)
+	if err != nil || qerr != nil || !found || !room.Playing ||
+		len(queue) != 1 || queue[0].Track.ID != "spotify:abc" {
+		t.Fatalf("room after failed mix = %+v queue=%+v found=%v err=%v qerr=%v", room, queue, found, err, qerr)
 	}
 }
 
@@ -92,7 +99,10 @@ func TestRoomCurrentTrack(t *testing.T) {
 	}
 	// Room with a current track -> that track.
 	want := model.Track{ID: "yt:x", Title: "Now", Source: "youtube"}
-	if err := deps.Store.PutRoom(model.RoomState{ChatID: chatID, Current: &want}); err != nil {
+	if err := deps.Store.PutRoom(model.RoomState{ChatID: chatID, Playing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.PutQueue(chatID, []model.QueueItem{{Position: 0, Track: want}}); err != nil {
 		t.Fatal(err)
 	}
 	current, err = svc.roomCurrentTrack(chatID)

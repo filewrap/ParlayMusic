@@ -174,18 +174,21 @@ type cgoStream struct {
 // applyOptions pushes an Options set into the engine. Call order
 // is the contract: set_preset FIRST (it resets the speed/bass
 // targets), then the combined speed, bass, and volume. The
-// combined speed is room Speed × the preset rate (nightcore 1.25,
-// slow-reverb 0.8, else 1.0; params["rate"] overrides for
+// combined speed is room Speed × the preset rate (nightcore 1.2,
+// slow-reverb 0.85, else 1.0; params["rate"] overrides for
 // nightcore/slow-reverb); the combined bass is the preset bass
-// (bass-boost +10 dB, else 0) plus the room bass mapped 0–100 →
+// (bass-boost +12 dB, else 0) plus the room bass mapped 0–100 →
 // 0–+24 dB. A combined speed above EngineMaxSpeed is rejected —
 // the engine would clamp it silently and play at the wrong
 // speed. A combined speed below the engine floor (only reachable
-// as room 0.5 × slow-reverb 0.8 = 0.4) is raised to the floor;
+// as room 0.5 × slow-reverb 0.85 = 0.425) is raised to the floor;
 // the deviation is 0.1 at an extreme setting and the alternative
 // (refusing to play slow-reverb at the slowest room speed) is
 // worse.
 func (s *cgoStream) applyOptions(opts Options) error {
+	if err := opts.ValidateEngine(); err != nil {
+		return err
+	}
 	opts = opts.Normalized()
 	preset := opts.Effect
 	if preset == "" {
@@ -199,10 +202,6 @@ func (s *cgoStream) applyOptions(opts Options) error {
 	}
 
 	speed := opts.Speed * PresetRate(preset, opts.EffectParams)
-	if speed > EngineMaxSpeed {
-		return fmt.Errorf("dsp: combined speed %.2f exceeds the engine limit %.1f (room speed %.2f × preset rate %.2f for %q)",
-			speed, EngineMaxSpeed, opts.Speed, PresetRate(preset, opts.EffectParams), preset)
-	}
 	if speed < EngineMinSpeed {
 		speed = EngineMinSpeed
 	}
@@ -221,6 +220,9 @@ func (s *cgoStream) applyOptions(opts Options) error {
 		return fmt.Errorf("dsp: set_bass_db %.2f: %w", bassDB, s.lastError(rc))
 	}
 
+	if rc := C.parlay_dsp_set_start_offset(s.handle, C.double(opts.StartSec)); rc != 0 {
+		return fmt.Errorf("dsp: set_start_offset %.2f: %w", opts.StartSec, s.lastError(rc))
+	}
 	if rc := C.parlay_dsp_set_volume(s.handle, C.double(opts.Volume)); rc != 0 {
 		return fmt.Errorf("dsp: set_volume %d: %w", opts.Volume, s.lastError(rc))
 	}

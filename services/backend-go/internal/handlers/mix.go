@@ -1,40 +1,9 @@
-// YouTube RD-mix picker — the autoplay pick (inventory §3.2).
-//
-// The picker works a fallback tier chain (queue-port Tier 5,
-// item 30): Tier 1 fetches the mix for a YouTube track —
-// watch?v=<id>&list=RD<id> — Tier 2 searches "<clean title>
-// similar songs". Each tier filters candidates against the played
-// set, shuffles, and takes a random pick from the top 4; Tier 0
-// (an iota /similar endpoint) has no Parlay equivalent and is not
-// faked. A pick is resolved to a playable track through the
-// single resolve path.
-//
-// Why this lives here and not in the resolver: no Related/mix
-// method exists in internal/resolver, the yt-dlp daemon runs with
-// noplaylist (so its Extract cannot return a mix), and this
-// package may not edit the resolver. The call below is the same
-// InnerTube `next` call resolver.fetchPlaylist makes for RD mixes
-// (WEB client, playlistId RD<id>), with the same public InnerTube
-// client key (refs/YukkiMusic-Go — a public client key, not a user
-// credential; see internal/resolver/youtube_key.go) and the same
-// headers the resolver's callInnerTube sends. It is not a second
-// resolver: candidates are resolved to playable tracks through
-// Registry.Resolve, the single resolve path.
-//
-// Outcomes: a zero Track with a nil error means "no pick" (the
-// last track is not a YouTube track, the mix is empty, or every
-// candidate is excluded or unresolvable). A non-nil error means
-// the mix fetch itself failed.
+// Autoplay picker: taste/history/artist/lang-mood search candidates.
+// No YouTube Mix/RD source (removed 2026-12-14, user order).
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"math/rand/v2"
-	"net/http"
 	"strings"
 	"time"
 
@@ -43,127 +12,159 @@ import (
 	"parlay/backend-go/internal/room"
 )
 
-// innerTubeMix* mirrors the resolver's InnerTube constants
-// (internal/resolver/youtube.go): same base, same public key, same
-// WEB client, same mobile UA.
-const (
-	innerTubeMixBase    = "https://m.youtube.com"
-	innerTubeMixKey     = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-	innerTubeMixClient  = "WEB"
-	innerTubeMixVersion = "2.20250101.01.00"
-	innerTubeMixUA      = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
-)
 
-// mixPickerTimeout bounds one mix fetch (vc-go used 30 s).
-const mixPickerTimeout = 30 * time.Second
+// fetchAutoplayCandidates collects up to want ready candidates
+// for req across the tier chain. A nil error with fewer than
+// want (including zero) means the tiers ran and the filters
+// left that many; a non-nil error means every tier fetch failed.
+func fetchAutoplayCandidates(ctx context.Context, reg *resolver.Registry, req room.PickRequest, want int, source string) ([]model.Track, error) {
+	if source == "youtube" { return nil, resolver.YouTubePlaybackError(req.Last.URL) }
+	ctx, cancel := context.WithTimeout(ctx, autoplayFillTTL)
+	defer cancel()
+	if want <= 0 {
+		want = autoplayBufferSize
+	}
+	poolCap := want + 6
+	var pool []model.Track
+	seen := map[string]bool{req.Last.ID: true}
+	var lastErr error
+	anyFetched := false
 
-// Autoplay fallback tiers (queue-port Tier 5, item 30 — Parvati
-// platforms/registry.rs tiers + monitor.rs golden_zone_pick).
-// Tier 0 is the iota `/similar` endpoint: it has NO Parlay
-// equivalent — there is no /similar service in-tree, and the
-// picker does not fake one. Tier 1 is the YouTube radio mix
-// (RD<id> via InnerTube `next`, fetchMix). Tier 2 is a
-// `"<clean title> similar songs"` YouTube search. Each tier
-// filters candidates against the played set (exclude), shuffles,
-// and takes a random pick from the top 4 (golden_zone_pick); a
-// tier that yields no playable track falls through to the next,
-// and a fetch error in one tier is not fatal — the next tier is
-// tried. Only when every tier's fetch fails is the error
-// returned (the room then goes idle on autoplay_failed).
-//
-// newMixPicker builds the autoplay picker around the registry.
-func newMixPicker(reg *resolver.Registry) room.Picker {
-	return func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
-		videoID := mixVideoID(last)
-		if videoID == "" {
-			// Only YouTube tracks autoplay (all three engines).
-			return model.Track{}, nil
+	add := func(track model.Track) bool {
+		if len(pool) >= poolCap || track.ID == "" || seen[track.ID] {
+			return len(pool) >= poolCap
 		}
-		ctx, cancel := context.WithTimeout(ctx, mixPickerTimeout)
-		defer cancel()
-		var lastErr error
-		anyFetched := false
-		// Tier 1: YouTube radio mix.
-		if ids, err := fetchMix(ctx, videoID); err != nil {
-			lastErr = err
+		seen[track.ID] = true
+		if !autoplayCandidateOK(track, req, pool) {
+			return false
+		}
+		pool = append(pool, track)
+		return len(pool) >= poolCap
+	}
+	// resolveAdd resolves one candidate to a playable track and
+	// adds it when it passes the filters with real metadata.
+	resolveAdd := func(track model.Track) bool {
+		if resolver.IsYouTubeMedia(track) { return false }
+		if track.StreamURL != "" && !resolver.IsPreviewURL(track.StreamURL) {
+			return add(track)
+		}
+		cctx, ccancel := context.WithTimeout(ctx, 8*time.Second)
+		t, err := reg.ResolveTrack(cctx, track)
+		ccancel()
+		if err != nil || t.StreamURL == "" || resolver.IsPreviewURL(t.StreamURL) {
+			return false
+		}
+		return add(t)
+	}
+	addSearch := func(query string) {
+		if query == "" || len(pool) >= poolCap {
+			return
+		}
+		var results []model.Track; var err error
+		if source == "jiosaavn" {
+			results, err = reg.Search(ctx, resolver.SourceJioSaavn, query, 8)
 		} else {
-			anyFetched = true
-			if track, ok := pickFromIDs(ctx, reg, ids, exclude); ok {
-				return track, nil
+			results, err = searchLadder(ctx, reg, query, 8)
+		}
+		if err != nil {
+			lastErr = err
+			return
+		}
+		anyFetched = true
+		for _, t := range results {
+			if resolveAdd(t) {
+				return
 			}
 		}
-		// Tier 2: "<clean title> similar songs" search.
-		if ids, err := fetchSimilarSearch(ctx, reg, last); err != nil {
-			lastErr = err
-		} else {
-			anyFetched = true
-			if track, ok := pickFromIDs(ctx, reg, ids, exclude); ok {
-				return track, nil
-			}
+	}
+
+	// Lang/mood tier: the chat's stored preferences finally
+	// drive a search, not just a filter.
+	if q := langMoodQuery(req.Lang, req.Mood); q != "" {
+		addSearch(q)
+	}
+	// Taste/history candidates: recent artists (frequency), last artist,
+	// recent titles. No YouTube Mix/RD source.
+	for _, q := range tasteQueries(req) {
+		addSearch(q)
+		if len(pool) >= poolCap { break }
+	}
+	// Artist-channel candidates + ladder similar.
+	if req.Last.Artist != "" && req.Last.Artist != "Unknown" {
+		addSearch(req.Last.Artist + " songs")
+	}
+	if t := cleanTitleForSimilar(req.Last.Title); t != "" {
+		addSearch(t + " similar songs")
+	}
+	// Trending last resort: only when every other tier left the
+	// pool empty, so the chain never dies on an obscure seed.
+	if len(pool) == 0 {
+		q := "trending songs latest hits"
+		if req.Lang != "" {
+			q = req.Lang + " " + q
+		} else if req.Mood != "" {
+			q = req.Mood + " songs"
 		}
+		addSearch(q)
+	}
+	if len(pool) == 0 {
 		if !anyFetched && lastErr != nil {
-			return model.Track{}, lastErr
+			return nil, lastErr
 		}
-		return model.Track{}, nil
-	}
-}
-
-// pickFromIDs filters ids against exclude (last + queue +
-// history — queue-port Tier 5, item 29: never re-suggest a played
-// track), dedupes, shuffles the survivors (TgMusicBot autoplay
-// shuffle), and resolves the top 4 in order until one yields a
-// playable track (Parvati's golden_zone_pick: random pick from
-// the top 4). An unresolvable candidate is skipped, not fatal:
-// the tier has more entries. It returns false when no candidate
-// resolves.
-func pickFromIDs(ctx context.Context, reg *resolver.Registry, ids []string, exclude map[string]bool) (model.Track, bool) {
-	seen := make(map[string]bool, len(ids))
-	var cands []string
-	for _, id := range ids {
-		if id == "" || exclude[id] || seen[id] {
-			continue
-		}
-		seen[id] = true
-		cands = append(cands, id)
-	}
-	rand.Shuffle(len(cands), func(i, j int) {
-		cands[i], cands[j] = cands[j], cands[i]
-	})
-	if len(cands) > 4 {
-		cands = cands[:4]
-	}
-	for _, cand := range cands {
-		// Resolve the candidate to a playable track through
-		// the single resolve path (InnerTube player, fast).
-		track, err := reg.Resolve(ctx, "yt:"+cand)
-		if err != nil || track.ID == "" || track.StreamURL == "" {
-			continue
-		}
-		return track, true
-	}
-	return model.Track{}, false
-}
-
-// fetchSimilarSearch is autoplay Tier 2: a YouTube search for
-// "<clean title> similar songs", returning the candidate video
-// ids in search order. A track with no usable title yields no
-// candidates (not an error) — the tier simply does not apply.
-func fetchSimilarSearch(ctx context.Context, reg *resolver.Registry, last model.Track) ([]string, error) {
-	title := cleanTitleForSimilar(last.Title)
-	if title == "" {
 		return nil, nil
 	}
-	results, err := reg.Search(ctx, resolver.SourceYouTube, title+" similar songs", 8)
-	if err != nil {
-		return nil, fmt.Errorf("mix: similar search failed: %w", err)
+	pool = preferLangMood(pool, req.Lang, req.Mood)
+	softShuffle(pool)
+	if len(pool) > want {
+		pool = pool[:want]
 	}
-	var ids []string
-	for _, t := range results {
-		if id := mixVideoID(t); id != "" {
-			ids = append(ids, id)
-		}
+	return pool, nil
+}
+
+func tasteQueries(req room.PickRequest) []string {
+ counts:=map[string]int{}; var artists []string
+ addArtist:=func(a string){a=strings.TrimSpace(a); if a==""||a=="Unknown"{return}; if counts[a]==0{artists=append(artists,a)}; counts[a]++}
+ for _,t:=range req.Recent{addArtist(t.Artist)}
+ addArtist(req.Last.Artist)
+ // frequency desc, stable-ish
+ for i:=0;i<len(artists);i++{for j:=i+1;j<len(artists);j++{if counts[artists[j]]>counts[artists[i]]{artists[i],artists[j]=artists[j],artists[i]}}}
+ var qs []string; seenQ:=map[string]bool{}
+ addQ:=func(q string){q=strings.TrimSpace(q); if q!=""&&!seenQ[q]{seenQ[q]=true;qs=append(qs,q)}}
+ if req.Last.Artist!=""&&req.Last.Artist!="Unknown"{addQ(req.Last.Artist+" songs")}
+ for _,a:=range artists{addQ(a+" songs"); if len(qs)>=4{break}}
+ if t:=cleanTitleForSimilar(req.Last.Title);t!=""{addQ(t+" similar songs")}
+ // recent title taste (last 3 distinct)
+ n:=0; for i:=len(req.Recent)-1;i>=0&&n<3;i--{if t:=cleanTitleForSimilar(req.Recent[i].Title);t!=""{addQ(t+" similar songs");n++}}
+ if q:=langMoodQuery(req.Lang,req.Mood);q!=""{addQ(q)}
+ return qs
+}
+
+// langMoodQuery builds the lang/mood search query, or "" when
+// the chat set neither preference.
+func langMoodQuery(lang, mood string) string {
+	parts := []string{}
+	if lang != "" {
+		parts = append(parts, lang)
 	}
-	return ids, nil
+	if mood != "" {
+		parts = append(parts, mood)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " ") + " songs"
+}
+
+// searchLadder searches JioSaavn/Deezer only (NetEase dropped: poor picks).
+func searchLadder(ctx context.Context, reg *resolver.Registry, query string, limit int) ([]model.Track, error) {
+ var out []model.Track; var lastErr error; anyOK:=false
+ for _,src:=range []resolver.Source{resolver.SourceJioSaavn,resolver.SourceDeezer}{
+  results,err:=reg.Search(ctx,src,query,limit)
+  if err!=nil{lastErr=err;continue}
+  anyOK=true; softShuffle(results); out=append(out,results...)
+ }
+ if !anyOK{return nil,lastErr}
+ return out,nil
 }
 
 // similarTitleNoise are the bracketed tags stripped from a seed
@@ -250,77 +251,3 @@ func extractBareYouTubeID(s string) string {
 	return resolver.ExtractYouTubeID(q)
 }
 
-// fetchMix runs one InnerTube `next` call for the RD mix of
-// videoID and returns the candidate video ids in mix order.
-func fetchMix(ctx context.Context, videoID string) ([]string, error) {
-	body, err := json.Marshal(map[string]any{
-		"context": map[string]any{"client": map[string]any{
-			"clientName": innerTubeMixClient, "clientVersion": innerTubeMixVersion,
-		}},
-		"playlistId": "RD" + videoID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	url := fmt.Sprintf("%s/youtubei/v1/next?key=%s", innerTubeMixBase, innerTubeMixKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", innerTubeMixUA)
-	client := &http.Client{Timeout: mixPickerTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("mix: innertube next request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("mix: innertube next error: HTTP %d", resp.StatusCode)
-	}
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("mix: innertube next: read failed: %w", err)
-	}
-	return parseMixJSON(bodyBytes, videoID)
-}
-
-// parseMixJSON extracts the candidate video ids, in mix order,
-// from one InnerTube `next` response body.
-func parseMixJSON(bodyBytes []byte, videoID string) ([]string, error) {
-	var result map[string]any
-	if err := json.Unmarshal(bodyBytes, &result); err != nil {
-		return nil, fmt.Errorf("mix: innertube next: bad JSON: %w", err)
-	}
-	items, ok := digMix(result, "contents", "twoColumnWatchNextResults", "playlist", "playlist", "contents").([]any)
-	if !ok {
-		return nil, fmt.Errorf("mix: mix contents not found for RD%s", videoID)
-	}
-	var out []string
-	for _, item := range items {
-		vid, ok := digMix(item, "playlistPanelVideoRenderer").(map[string]any)
-		if !ok {
-			continue
-		}
-		id, _ := vid["videoId"].(string)
-		if id == "" {
-			continue
-		}
-		out = append(out, id)
-	}
-	return out, nil
-}
-
-// digMix walks a decoded JSON tree by keys (the resolver's dig,
-// re-implemented here because it is unexported there).
-func digMix(node any, keys ...string) any {
-	cur := node
-	for _, k := range keys {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil
-		}
-		cur = m[k]
-	}
-	return cur
-}

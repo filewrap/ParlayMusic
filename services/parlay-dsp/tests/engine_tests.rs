@@ -57,6 +57,17 @@ fn sine_fixture(dir: &Path, name: &str, rate: u32, dur_s: u32, fmt: &str) -> Pat
     path
 }
 
+/// Reference for gapless tests: join the actual lossless input samples.
+/// Even an integer number of sine periods does not guarantee FFmpeg's
+/// quantized oscillator restarts with the same samples in a longer render.
+fn join_lossless(a: &Path, b: &Path, full: &Path, codec: &str) {
+    ffmpeg(&[
+        "-i", a.to_str().unwrap(), "-i", b.to_str().unwrap(),
+        "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+        "-c:a", codec, full.to_str().unwrap(),
+    ]);
+}
+
 /// Hand-written f32 WAV: 440 Hz @ 0.5 + 12 kHz @ `fine_amp`, stereo,
 /// 44.1 kHz. Exact sample control (ffmpeg cannot emit sub-LSB detail
 /// reliably through its filter graph).
@@ -372,16 +383,17 @@ fn opus_sample_count_matches_ffmpeg() {
 
 #[test]
 fn gapless_two_track_exact() {
-    // Two identical 2 s halves (440 Hz = 880 whole periods per 2 s, so the
-    // concatenation is a continuous sine) vs the 4 s file played as one
-    // track. The outputs must be bit-identical: zero silence/click.
+    // Play two tracks separately and joined. Different lengths also catch
+    // an unintended repeat of the first slot in place of the second.
     let dir = tmpdir("gapless");
     let half = sine_fixture(&dir, "half.flac", 44100, 2, "flac");
-    let full = sine_fixture(&dir, "full.flac", 44100, 4, "flac");
+    let next = sine_fixture(&dir, "next.flac", 44100, 1, "flac");
+    let full = dir.join("full.flac");
+    join_lossless(&half, &next, &full, "flac");
 
     let d = Driver::new();
     d.push_file(0, &half);
-    d.push_file(1, &half);
+    d.push_file(1, &next);
     let (two, tr) = d.pull_all_f32(300);
     let st_two = d.stats();
 
@@ -401,15 +413,18 @@ fn gapless_two_track_exact() {
 
     // Same check for WAV (no codec delay/padding at all).
     let half_wav = sine_fixture(&dir, "half.wav", 44100, 2, "pcm_s16le");
-    let full_wav = sine_fixture(&dir, "full.wav", 44100, 4, "pcm_s16le");
+    let next_wav = sine_fixture(&dir, "next.wav", 44100, 1, "pcm_s16le");
+    let full_wav = dir.join("full.wav");
+    join_lossless(&half_wav, &next_wav, &full_wav, "pcm_s16le");
     let d3 = Driver::new();
     d3.push_file(0, &half_wav);
-    d3.push_file(1, &half_wav);
+    d3.push_file(1, &next_wav);
     let (two_w, tr_w) = d3.pull_all_f32(300);
     let d4 = Driver::new();
     d4.push_file(0, &full_wav);
     let (one_w, _) = d4.pull_all_f32(300);
     assert_eq!(tr_w, vec![1]);
+    assert_eq!(two_w.len(), one_w.len(), "WAV handoff length mismatch");
     let mut max_diff_w = 0.0f32;
     for i in 0..two_w.len() {
         max_diff_w = max_diff_w.max((two_w[i] - one_w[i]).abs());
@@ -424,7 +439,8 @@ fn gapless_loop_exact() {
     // Loop a 2 s sine twice; must equal the 4 s file played once.
     let dir = tmpdir("loop");
     let half = sine_fixture(&dir, "half.flac", 44100, 2, "flac");
-    let full = sine_fixture(&dir, "full.flac", 44100, 4, "flac");
+    let full = dir.join("full.flac");
+    join_lossless(&half, &half, &full, "flac");
     let d = Driver::new();
     assert_eq!(unsafe { parlay_dsp_set_loop(d.handle, 1) }, 0);
     d.push_file(0, &half);
@@ -796,7 +812,7 @@ fn abi_validation() {
     }
     let st = d.stats();
     println!("preset nightcore: speed settled at {}", st.speed);
-    assert!((st.speed - 1.25).abs() < 1e-9);
+    assert!((st.speed - 1.2).abs() < 1e-9);
     // free_slot: slot 1 is free (slot 0 active), slot 0 is not.
     assert_eq!(unsafe { parlay_dsp_free_slot(d.handle) }, 1);
     // Resetting the active slot is an error.
@@ -804,3 +820,67 @@ fn abi_validation() {
     assert_eq!(unsafe { parlay_dsp_reset_slot(d.handle, 1) }, 0);
 }
 
+
+/// Regression (live 2026-12-12): JioSaavn AAC MP4 pushed in chunks
+/// while pull runs concurrently. isomp4 probe needs byte_len(),
+/// known only after finish_input; probing the still-growing buffer
+/// failed "stream is not seekable" before first frame.
+#[test]
+fn mp4_chunked_push_pull_before_finish() {
+    let dir = tmpdir("mp4chunk");
+    let path = sine_fixture(&dir, "tone.m4a", 44100, 3, "aac");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    let d = Driver::new();
+    let handle = d.handle;
+    let feeder = std::thread::spawn(move || {
+        for chunk in bytes.chunks(32 * 1024) {
+            assert_eq!(
+                unsafe { parlay_dsp_push(handle, 0, chunk.as_ptr(), chunk.len()) },
+                0
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { parlay_dsp_finish_input(handle, 0) }, 0);
+    });
+    let (samples, _) = d.pull_all_f32(400);
+    feeder.join().unwrap();
+    assert!(!samples.is_empty(), "no PCM frames from chunked MP4");
+    assert!(samples.iter().any(|s| *s != 0.0), "frames are silent");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (live 2026-12-12): seek +15s on JioSaavn MP4. The old
+/// Go Range byte-offset feed gave the probe a headerless MP4 slice
+/// ("probe failed: end of stream"). Start-offset seek probes from
+/// byte 0 and seeks inside the container: a 3s tone at offset 2s
+/// yields ~1s of audio, not 3s and not an error.
+#[test]
+fn mp4_start_offset_seek() {
+    let dir = tmpdir("mp4seek");
+    let path = sine_fixture(&dir, "tone.m4a", 44100, 3, "aac");
+    let bytes = std::fs::read(&path).unwrap();
+    let d = Driver::new();
+    assert_eq!(unsafe { parlay_dsp_set_start_offset(d.handle, 2.0) }, 0);
+    let handle = d.handle;
+    let feeder = std::thread::spawn(move || {
+        for chunk in bytes.chunks(32 * 1024) {
+            assert_eq!(
+                unsafe { parlay_dsp_push(handle, 0, chunk.as_ptr(), chunk.len()) },
+                0
+            );
+        }
+        assert_eq!(unsafe { parlay_dsp_finish_input(handle, 0) }, 0);
+    });
+    let (samples, _) = d.pull_all_f32(400);
+    feeder.join().unwrap();
+    assert!(!samples.is_empty(), "no PCM frames after seek");
+    assert!(samples.iter().any(|s| *s != 0.0), "frames are silent");
+    // samples are interleaved stereo f32 at 48kHz: ~1s = 96000.
+    assert!(
+        samples.len() < 96000 * 2,
+        "seek did not skip: {} interleaved samples (full 3s would be ~288000)",
+        samples.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,3 +1,5 @@
+# DEAD — port source only, do not build/run (see README.md banner;
+# the live DSP is services/parlay-dsp). Kept for history.
 # audio-fx-rust image. Multi-stage: Rust build (std-only, zero crates —
 # --offline works), slim runtime with ffmpeg (the service is a thin
 # wrapper around ffmpeg filter chains) and curl (healthcheck).

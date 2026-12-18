@@ -66,7 +66,8 @@ const EngineMinSpeed = 0.5
 
 // PresetRate is the playback-rate multiplier of an effect preset
 // (services/parlay-dsp/src/params.rs preset table): nightcore
-// 1.25, slow-reverb 0.8, everything else 1.0. For nightcore and
+// 1.2, slow-reverb 0.85, everything else 1.0 (source values,
+// audit 2026-12-13 item 27). For nightcore and
 // slow-reverb the fx.apply params map may override the rate with
 // a "rate" entry (a non-positive or non-finite rate falls back to
 // the preset default); other presets ignore it. The effective
@@ -76,9 +77,9 @@ func PresetRate(effect string, params map[string]float64) float64 {
 	def := 1.0
 	switch effect {
 	case EffectNightcore:
-		def = 1.25
+		def = 1.2
 	case EffectSlowReverb:
-		def = 0.8
+		def = 0.85
 	default:
 		return 1.0
 	}
@@ -91,11 +92,11 @@ func PresetRate(effect string, params map[string]float64) float64 {
 }
 
 // PresetBassDB is the bass shelf gain in dB a preset contributes
-// (params.rs preset table): bass-boost +10 dB @ 110 Hz, everything
+// (params.rs preset table): bass-boost +12 dB @ 110 Hz, everything
 // else 0. It ADDS to the room bass (see RoomBassDB).
 func PresetBassDB(effect string) float64 {
 	if effect == EffectBassBoost {
-		return 10.0
+		return 12.0
 	}
 	return 0.0
 }
@@ -136,7 +137,7 @@ func ValidEffect(effect string) bool {
 
 // Options is everything the DSP needs for one stream. Speed and
 // the preset rate combine inside the DSP (rate = speed × preset
-// rate: nightcore 1.25, slow-reverb 0.8); Go never pre-multiplies,
+// rate: nightcore 1.2, slow-reverb 0.85); Go never pre-multiplies,
 // so the room's speed survives a preset change and vice versa.
 // EffectParams are copied on the way in, never aliased.
 type Options struct {
@@ -153,6 +154,11 @@ type Options struct {
 	// EffectParams are the preset's parameters (e.g. nightcore
 	// rate), passed through to the DSP untouched.
 	EffectParams map[string]float64 `json:"params,omitempty"`
+	// StartSec is the seek start offset in seconds (0 = start).
+	// Applied once at probe inside the DSP: the container is
+	// probed from byte 0 (header/moov intact) and the format
+	// reader seeks to this time.
+	StartSec float64 `json:"start_sec,omitempty"`
 }
 
 // DefaultOptions is the neutral DSP state: normal speed, no bass,
@@ -185,7 +191,7 @@ func (o Options) Normalized() Options {
 // effects. A zero Speed is "unset", not an error (see Normalized);
 // a zero Volume is valid (silence).
 func (o Options) Validate() error {
-	if o.Speed != 0 && (o.Speed < 0.5 || o.Speed > 4.0) {
+	if math.IsNaN(o.Speed) || (o.Speed != 0 && (o.Speed < 0.5 || o.Speed > 4.0)) {
 		return fmt.Errorf("dsp: speed %v out of range 0.5..4.0", o.Speed)
 	}
 	if o.Bass < 0 || o.Bass > 100 {
@@ -194,8 +200,35 @@ func (o Options) Validate() error {
 	if o.Volume != 0 && (o.Volume < 0 || o.Volume > 200) {
 		return fmt.Errorf("dsp: volume %d out of range 0..200", o.Volume)
 	}
+	if o.StartSec < 0 || math.IsNaN(o.StartSec) || math.IsInf(o.StartSec, 0) {
+		return fmt.Errorf("dsp: start_sec %v out of range", o.StartSec)
+	}
 	if !ValidEffect(o.Effect) {
 		return fmt.Errorf("dsp: unknown effect %q", o.Effect)
+	}
+	return nil
+}
+
+// ValidateEngine checks the effective rate before any native setters run.
+func (o Options) ValidateEngine() error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	for key, value := range o.EffectParams {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("dsp: param %q is not finite", key)
+		}
+	}
+	if rate, ok := o.EffectParams["rate"]; ok && (o.Effect == EffectNightcore || o.Effect == EffectSlowReverb) && rate <= 0 {
+		return fmt.Errorf("dsp: preset rate must be positive")
+	}
+	roomSpeed := o.Speed
+	if roomSpeed == 0 {
+		roomSpeed = 1
+	}
+	rate := PresetRate(o.Effect, o.EffectParams)
+	if speed := roomSpeed * rate; speed > EngineMaxSpeed {
+		return fmt.Errorf("dsp: combined speed %.2f exceeds the engine limit %.1f (room speed %.2f × preset rate %.2f for %q)", speed, EngineMaxSpeed, roomSpeed, rate, o.Effect)
 	}
 	return nil
 }

@@ -2,11 +2,9 @@
 // locked). Ported from services/downloaders/src/navidrome.py and
 // refs/music-bot-navidrome/src/navidrome.py.
 //
-// Auth: token auth {u, t: md5(password+salt), s: salt, v: 1.16.1,
-// c: parlay, f: json}; plain-password auth (p=<password>) is the
-// fallback on 401/403 or Subsonic error 40/41/50, sticky per process
-// (proven 2026-11-02 against demo.navidrome.org: token auth is
-// rejected with HTTP 403 there while p= succeeds).
+// Auth: Subsonic token auth {u, t: md5(password+salt), s: salt}.
+// A denial never triggers a retry with a plaintext password. Credentials and
+// signed request addresses must never appear in errors crossing the IPC layer.
 //
 // Endpoints: rest/search3 (then search2) for lookup,
 // rest/stream for a transcode stream, rest/download for the original
@@ -28,14 +26,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 )
 
 // NavidromeResolver resolves Navidrome library tracks.
 type NavidromeResolver struct {
-	mu       sync.Mutex
-	authMode string // "token" | "password"; sticky per process
+
 	// Endpoint wired from [backend] navidrome_url / navidrome_user /
 	// navidrome_pass by Registry.Configure (Q10); empty means "read
 	// the NAVIDROME_* env vars directly", the Phase 3 behaviour.
@@ -44,11 +41,18 @@ type NavidromeResolver struct {
 
 // NewNavidromeResolver builds a Navidrome resolver.
 func NewNavidromeResolver() *NavidromeResolver {
-	return &NavidromeResolver{authMode: "token"}
+	return &NavidromeResolver{}
 }
 
 // Source implements Resolver.
 func (n *NavidromeResolver) Source() Source { return SourceNavidrome }
+
+// configured reports whether base/user/password are all present
+// (config file or env) — the /status provider-health check.
+func (n *NavidromeResolver) configured() bool {
+	_, _, _, err := n.endpoints()
+	return err == nil
+}
 
 // endpoints returns (base, user, password) or the honest
 // missing-config error naming every missing var. The [backend]
@@ -89,14 +93,8 @@ func (n *NavidromeResolver) endpoints() (string, string, string, error) {
 	return base, user, password, nil
 }
 
-// authParams builds the Subsonic auth params for the current mode.
+// authParams builds only the token variant of the Subsonic protocol.
 func (n *NavidromeResolver) authParams(user, password string) map[string]string {
-	n.mu.Lock()
-	mode := n.authMode
-	n.mu.Unlock()
-	if mode == "password" {
-		return map[string]string{"u": user, "p": password}
-	}
 	var saltBytes [8]byte
 	_, _ = rand.Read(saltBytes[:])
 	salt := hex.EncodeToString(saltBytes[:])
@@ -104,52 +102,48 @@ func (n *NavidromeResolver) authParams(user, password string) map[string]string 
 	return map[string]string{"u": user, "t": hex.EncodeToString(sum[:]), "s": salt}
 }
 
-// call performs one Subsonic call, returning the raw body bytes.
-// On 401/403 in token mode it flips to password mode (sticky) and
-// retries once.
+// call performs one request. Do not echo provider error text: net/http errors
+// may contain the full signed address. Preserve context cancellation semantics.
 func (n *NavidromeResolver) call(ctx context.Context, path string, params map[string]string) ([]byte, error) {
 	base, user, password, err := n.endpoints()
 	if err != nil {
 		return nil, err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		query := url.Values{}
-		query.Set("v", "1.16.1")
-		query.Set("c", "parlay")
-		query.Set("f", "json")
-		for k, v := range n.authParams(user, password) {
-			query.Set(k, v)
-		}
-		for k, v := range params {
-			query.Set(k, v)
-		}
-		callURL := base + "/rest/" + path + "?" + query.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, callURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "Parlay/1.0")
-		resp, err := httpClient(30 * time.Second).Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("Navidrome request failed (%s): %w", callURL, err)
-		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		resp.Body.Close()
-		if rerr != nil {
-			return nil, fmt.Errorf("Navidrome read failed: %w", rerr)
-		}
-		if (resp.StatusCode == 401 || resp.StatusCode == 403) && n.authMode == "token" {
-			n.mu.Lock()
-			n.authMode = "password"
-			n.mu.Unlock()
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("Navidrome HTTP %d from %s", resp.StatusCode, callURL)
-		}
-		return body, nil
+	query := url.Values{"v": {"1.16.1"}, "c": {"parlay"}, "f": {"json"}}
+	for k, v := range n.authParams(user, password) {
+		query.Set(k, v)
 	}
-	return nil, engineUnavailable(SourceNavidrome, "Navidrome auth rejected in both token and password modes")
+	for k, v := range params {
+		query.Set(k, v)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/rest/"+path+"?"+query.Encode(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("Navidrome %s: invalid endpoint", path)
+	}
+	req.Header.Set("User-Agent", "Parlay/1.0")
+	client := httpClient(30 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("Navidrome %s: connection failed", path)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Navidrome %s: HTTP %d", path, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, fmt.Errorf("Navidrome %s: reading response failed", path)
+	}
+	return body, nil
+}
+
+func subsonicFailure(path string, details map[string]any) error {
+	code, _ := details["code"].(float64)
+	return fmt.Errorf("Navidrome %s: provider error %d", path, int(code))
 }
 
 // unwrap checks a subsonic-response envelope and returns its root.
@@ -166,7 +160,7 @@ func navidromeUnwrap(body []byte, path string) (map[string]any, error) {
 	}
 	if status, _ := root["status"].(string); status == "failed" {
 		errObj, _ := root["error"].(map[string]any)
-		return nil, fmt.Errorf("Navidrome %s: [%v] %v", path, errObj["code"], errObj["message"])
+		return nil, subsonicFailure(path, errObj)
 	}
 	return root, nil
 }
@@ -195,7 +189,7 @@ func (n *NavidromeResolver) Resolve(ctx context.Context, query string) (Track, e
 	q := strings.TrimSpace(query)
 	q = strings.TrimPrefix(strings.ToLower(q), "navidrome:")
 	if q == "" || strings.ContainsAny(q, " \t/") {
-		return Track{}, engineUnavailable(SourceNavidrome, "not a Navidrome song id: %q", query)
+		return Track{}, engineUnavailable(SourceNavidrome, "not a Navidrome song id")
 	}
 	song, err := n.songByID(ctx, q)
 	if err != nil {
@@ -320,13 +314,15 @@ func (n *NavidromeResolver) Download(ctx context.Context, track Track, destDir s
 	}
 	suffix := "mp3"
 	if track.ID != "" {
-		if song, serr := n.songByID(ctx, track.ID); serr == nil {
-			if s, ok := song["suffix"].(string); ok && s != "" {
-				suffix = strings.ToLower(s)
-			}
-			if track.Title == "" {
-				track = n.songToTrack(ctx, song)
-			}
+		song, serr := n.songByID(ctx, track.ID)
+		if serr != nil {
+			return DownloadResult{}, serr
+		}
+		if s, ok := song["suffix"].(string); ok && s != "" {
+			suffix = strings.ToLower(s)
+		}
+		if track.Title == "" {
+			track = n.songToTrack(ctx, song)
 		}
 	}
 	query := url.Values{}
@@ -341,7 +337,10 @@ func (n *NavidromeResolver) Download(ctx context.Context, track Track, destDir s
 	name := SanitizeFilename(track.Artist+" - "+track.Title) + "." + suffix
 	res, err := downloadHTTP(ctx, track, destDir, name, dlURL, runID, onProgress)
 	if err != nil {
-		return DownloadResult{}, err
+		if ctx.Err() != nil {
+			return DownloadResult{}, ctx.Err()
+		}
+		return DownloadResult{}, fmt.Errorf("Navidrome download failed")
 	}
 	// A Subsonic error is JSON, not audio — detect it by size + sniff.
 	if res.SizeBytes < 4096 {
@@ -352,7 +351,7 @@ func (n *NavidromeResolver) Download(ctx context.Context, track Track, destDir s
 			if json.Unmarshal(data, &probe) == nil && probe.Response != nil {
 				if status, _ := probe.Response["status"].(string); status == "failed" {
 					errObj, _ := probe.Response["error"].(map[string]any)
-					return DownloadResult{}, fmt.Errorf("Navidrome download: [%v] %v", errObj["code"], errObj["message"])
+					return DownloadResult{}, subsonicFailure("download", errObj)
 				}
 			}
 		}

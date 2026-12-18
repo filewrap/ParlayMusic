@@ -240,6 +240,7 @@ std::string IpcClient::canonicalAction(const std::string& action) {
         // vc.* short names (engine_router / dispatcher vcCall)
         {"play", "vc.play"},         {"pause", "vc.pause"},
         {"resume", "vc.resume"},     {"skip", "vc.skip"},
+        {"previous", "vc.previous"},
         {"stop", "vc.stop"},         {"seek", "vc.seek"},
         {"queue", "vc.queue"},       {"loop", "vc.loop"},
         {"shuffle", "vc.shuffle"},   {"autoplay", "vc.autoplay"},
@@ -247,6 +248,7 @@ std::string IpcClient::canonicalAction(const std::string& action) {
         {"autoplay-skip", "vc.autoplay_skip"},
         {"radio", "vc.radio"},       {"join", "vc.join"},
         {"mute", "vc.mute"},         {"volume", "vc.volume"},
+        {"speed", "vc.speed"},       {"bass", "vc.bass"},
         {"now-playing", "vc.now_playing"},
         {"progress", "vc.progress"}, {"panel", "vc.panel"},
         {"lyrics", "vc.lyrics"},
@@ -368,20 +370,40 @@ IpcClient::IpcClient(const Config& cfg, std::string socket_path)
     };
     for (const char* a : kGetStyle) deadlines_[a] = 10000;
     deadlines_["ping"] = 5000;
+    // Live voice (step 3): join may wait on VC join + provider
+    // open; reads/picks are quick.
+    // vc.play = resolve + join + initial buffer + first frames;
+    // 30s total blew live (resolve alone 10.9s, 2026-12-11).
+    deadlines_["vc.play"] = 120000;
+    deadlines_["vc.play_next"] = 120000;
+    deadlines_["vc.play_file"] = 120000;
+    deadlines_["livevoice.join"] = 60000;
+    deadlines_["livevoice.leave"] = 30000;
+    deadlines_["livevoice.status"] = 10000;
+    deadlines_["livevoice.persona"] = 10000;
+    deadlines_["livevoice.transport"] = 10000;
+    deadlines_["livevoice.participant"] = 10000;
+    // Real speedtest: 25 MB down + 8 MB up probes, 40 s each in
+    // the backend; the IPC budget must cover both.
+    deadlines_["tools.speedtest"] = 90000;
 }
 
-IpcClient::~IpcClient() {
+struct IpcClient::Connection {
+    const int fd;
+    explicit Connection(int socket_fd) : fd(socket_fd) {}
+    ~Connection() { ::close(fd); }
+};
+
+IpcClient::~IpcClient() { stop(); }
+
+void IpcClient::stop() {
     stop_.store(true);
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (fd_ >= 0) {
-            ::shutdown(fd_, SHUT_RDWR);
-            ::close(fd_);
-            fd_ = -1;
-        }
+        dropConnectionLocked("client is shutting down");
     }
-    for (auto& t : readers_)
-        if (t.joinable()) t.join();
+    readers_.stop();
+    handlers_.stop();
 }
 
 void IpcClient::setSocketPath(const std::string& path) {
@@ -409,7 +431,7 @@ int IpcClient::deadlineMsFor(const std::string& action,
 
 bool IpcClient::connected() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return fd_ >= 0;
+    return connection_ != nullptr;
 }
 
 void IpcClient::setJoinRequestHandler(JoinRequestHandler handler) {
@@ -428,11 +450,11 @@ void IpcClient::setEventHandler(EventHandler handler) {
 
 bool IpcClient::ensureConnectedLocked(
     std::chrono::steady_clock::time_point deadline) const {
-    if (fd_ >= 0) return true;
     if (stop_.load()) return false;
+    if (connection_) return true;
 
     size_t attempt = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (!stop_.load() && std::chrono::steady_clock::now() < deadline) {
         int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) return false;
         sockaddr_un addr{};
@@ -444,8 +466,13 @@ bool IpcClient::ensureConnectedLocked(
         std::memcpy(addr.sun_path, socket_path_.data(), socket_path_.size());
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr),
                       sizeof(addr)) == 0) {
-            fd_ = fd;
-            readers_.emplace_back([this, fd] { readerLoop(fd); });
+            auto connection = std::make_shared<Connection>(fd);
+            // A stuck peer cannot hold send_mu_ indefinitely.
+            timeval timeout{5, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            if (!readers_.launch([this, connection] { readerLoop(connection); }))
+                return false;
+            connection_ = std::move(connection);
             return true;
         }
         ::close(fd);
@@ -466,14 +493,13 @@ bool IpcClient::ensureConnectedLocked(
 }
 
 void IpcClient::dropConnectionLocked(const std::string& reason) const {
-    if (fd_ >= 0) {
-        ::shutdown(fd_, SHUT_RDWR);
-        ::close(fd_);
-        fd_ = -1;
+    if (connection_) {
+        // Reader and writers hold their own reference. Shutdown wakes
+        // them, but the descriptor is never reused until they release it.
+        ::shutdown(connection_->fd, SHUT_RDWR);
+        connection_.reset();
     }
-    for (auto& kv : pending_)
-        failPendingLocked(kv.first, reason);
-    pending_.clear();
+    while (!pending_.empty()) failPendingLocked(pending_.begin()->first, reason);
 }
 
 void IpcClient::failPendingLocked(uint64_t id,
@@ -487,28 +513,23 @@ void IpcClient::failPendingLocked(uint64_t id,
     pending_.erase(it);
 }
 
-// Reader thread: one frame at a time, dispatch by "type".
-void IpcClient::readerLoop(int fd) const {
+void IpcClient::readerLoop(const std::shared_ptr<Connection>& connection) const {
     while (!stop_.load()) {
         std::string frame;
-        if (!uds::readFrame(fd, frame)) break;
-        dispatchFrame(frame, fd);
+        if (!uds::readFrame(connection->fd, frame)) break;
+        dispatchFrame(frame, connection);
     }
-    // Socket died: fail everything still waiting, mark disconnected
-    // so the next call reconnects with backoff.
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (fd_ == fd) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-        for (auto& kv : pending_)
-            failPendingLocked(kv.first, "backend connection lost");
-        pending_.clear();
-    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (connection_ == connection)
+        dropConnectionLocked("backend connection lost");
 }
 
-void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
+void IpcClient::dispatchFrame(
+    const std::string& frame, const std::shared_ptr<Connection>& connection) const {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (connection_ != connection) return;
+    }
     Json msg;
     try {
         msg = Json::parse(frame);
@@ -524,6 +545,7 @@ void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
         std::shared_ptr<PendingCall> call;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (connection_ != connection) return;
             auto it = pending_.find(id);
             if (it == pending_.end()) return;  // late / unknown: ignore
             call = it->second;
@@ -548,7 +570,7 @@ void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
                 data ? *data : Json(Json::Object{}));
         return;
     }
-    if (t == "join_request") {
+    if (t == "join_request" || t == "leave_request") {
         // Handled on a worker thread: the handler may block on TDLib
         // (Wave 2) and must never stall the reader — responses for
         // other in-flight requests keep flowing.
@@ -557,7 +579,7 @@ void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
                           ? static_cast<uint64_t>(rid->asInt())
                           : 0;
         Json request = msg;
-        std::thread([this, fd, id, request] {
+        handlers_.launch([this, connection, id, request] {
             Json response = Json::objectOf(
                 {{"type", Json("response")},
                  {"request_id", Json(static_cast<int64_t>(id))}});
@@ -585,10 +607,14 @@ void IpcClient::dispatchFrame(const std::string& frame, int fd) const {
             // connection (the fd number may have been reused).
             {
                 std::lock_guard<std::mutex> lk2(mu_);
-                if (fd_ != fd) return;
+                if (connection_ != connection) return;
             }
-            uds::writeFrame(fd, response.dump());
-        }).detach();
+            if (!uds::writeFrame(connection->fd, response.dump())) {
+                std::lock_guard<std::mutex> lk2(mu_);
+                if (connection_ == connection)
+                    dropConnectionLocked("backend write failed");
+            }
+        });
         return;
     }
     // Unknown frame type: ignore.
@@ -622,27 +648,27 @@ IpcResult IpcClient::call(const std::string& action, const Json& payload,
 
     auto pending = std::make_shared<PendingCall>();
     std::future<IpcResult> fut = pending->promise.get_future();
+    std::shared_ptr<Connection> connection;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!ensureConnectedLocked(deadline)) {
             return transportError("backend unreachable at " + socket_path_ +
                                   " (connect failed)");
         }
+        connection = connection_;
         pending_[id] = pending;
     }
     {
         std::lock_guard<std::mutex> lk(send_mu_);
-        int fd;
         {
             std::lock_guard<std::mutex> lk2(mu_);
-            fd = fd_;  // capture under mu_: the reader may have
-                       // replaced it since ensureConnectedLocked
+            if (connection_ != connection)
+                return transportError("backend connection lost before request");
         }
-        if (fd < 0 || !uds::writeFrame(fd, envelope.dump())) {
+        if (!uds::writeFrame(connection->fd, envelope.dump())) {
             std::lock_guard<std::mutex> lk2(mu_);
-            // Only drop the connection we actually wrote to; a
-            // concurrent reconnect must not be torn down.
-            if (fd_ == fd) dropConnectionLocked("backend write failed");
+            if (connection_ == connection)
+                dropConnectionLocked("backend write failed");
             return transportError("backend write failed");
         }
     }
@@ -653,7 +679,8 @@ IpcResult IpcClient::call(const std::string& action, const Json& payload,
         // and is ignored.
         std::lock_guard<std::mutex> lk(mu_);
         pending_.erase(id);
-        dropConnectionLocked("deadline exceeded for action " + action);
+        if (connection_ == connection)
+            dropConnectionLocked("deadline exceeded for action " + action);
         return transportError("deadline exceeded for action " + action +
                               " after " + std::to_string(timeout_ms) +
                               " ms");

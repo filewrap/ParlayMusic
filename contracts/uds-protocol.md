@@ -3,7 +3,7 @@
 Status: **Phase 2, implemented** (core side: `services/core-cpp/src/ipc.*`;
 test peer: `services/core-cpp/tests/stub_backend.cpp`).
 Replaces the HTTP wire protocol described in `contracts/ipc.json`
-(live contract since Phase 4 — the 66 actions and their payload shapes,
+(live contract — 117 actions at step 8 and their payload shapes,
 retargeted to the unified backend; only the transport changes). `ipc.json` stays the
 authority for request/response field shapes; this document is the
 authority for how those shapes move over the wire.
@@ -120,21 +120,31 @@ ignored (forward compatibility).
 
 ```json
 { "type": "join_request", "request_id": 900001,
-  "chat_id": -1001234567890,
+  "chat_id": -1001234567890, "assistant_id": "assistant-2", "video": false,
   "local_sdp": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=…\r\n…" }
 ```
 
 The backend initiates a voice join with its local SDP offer; the
 core answers with a **response** frame (§3.2) carrying the same
-`request_id` — `ok: true, data: {remote_sdp, group_call_id}` on
+`request_id` — `ok: true, data: {remote_sdp, group_call_id, assistant_id}` on
 success, `ok: false, error: {code: "internal", …}` when no handler
 is registered or the join fails. The backend's `request_id`
 sequence for join requests is independent of the core's (the stub
 uses 1,000,000+). The core runs the handler on a worker thread, so
 a slow TDLib `joinVideoChat` never stalls the reader or other
-in-flight responses. See §6.
+in-flight responses. See §6. `video: true` (a /vplay join) makes
+the core set `is_my_video_enabled` on joinVideoChat.
 
-## §4. Action table — all 68 contract actions
+`assistant_id` (join_request and leave_request, optional) names
+the pool assistant session to use: `assistant` (primary, also
+the empty/default) through `assistant-10` for extras from
+`TD_ASSISTANT_SESSION_DIRS`. An unknown id fails honestly; the
+core ensures that assistant's chat membership (with invite
+refetch / join-request approve / CHANNELS_TOO_MUCH recovery)
+before `joinVideoChat`. Backend actions `vc.clearass`,
+`vc.leaveall`, `vc.assistants` back the sudo commands.
+
+## §4. Action table — all 143 contract actions
 
 Payload/response shapes are exactly `contracts/ipc.json`
 `actions/<name>` (request / response objects, `Track` /
@@ -160,6 +170,7 @@ keep working.
 | 2 | `download.deezer` | `query`, `requested_by` | `file_path`, `track`, `run_id` | 30 s* |
 | 3 | `download.navidrome` | `url`, `requested_by` | `imported`, `track`, `run_id` | 30 s* |
 | 4 | `download.progress` | `run_id` | `run_id`, `percentage`, `done_bytes`, `total_bytes`, `speed_bytes_per_sec`, `eta_sec`, `elapsed_sec`, `phase`, `per_track`, `lossy_available`, `lossy_summary` | 10 s |
+| 5a | `soulseek.chat` / `soulseek.chat.reply` / `soulseek.chat.delivered` | `user_id`, `op` / `reply_to_message_id`, `text` / `message_id`, `username` | `subscribed` / `handled`, `sent`, `username` / `ok` | 15 s |
 | 5 | `download.soulseek` | `query`, `artist`, `title`, `duration_sec`, `accept_lossy`, `album`, `requested_by` | `file_path`, `track`, `oversize`, `size_bytes`, `peer`, `format`, `count`, `total`, `failed`, `album_dir`, `source`, `run_id` | 30 s* |
 | 6 | `download.spotify` | `url`, `requested_by` | `file_path`, `track`, `run_id` | 30 s* |
 | 7 | `download.spotify_playlist` | `mode` (zip\|files), `url`, `requested_by` | `count`, `file_path`, `file_paths`, `run_id` | 30 s* |
@@ -198,8 +209,9 @@ keep working.
 | 40 | `vc.progress` | `chat_id` | `position_sec`, `duration_sec`, `is_paused`, `is_muted`, `loop_enabled`, `now`, `next` | 10 s |
 | 41 | `vc.panel` | `chat_id` | `now_playing` | 10 s |
 | 42 | `vc.pause` | `chat_id` | `now_playing` | 30 s |
-| 43 | `vc.play` | `chat_id`, `query`, `requested_by` | `now_playing` | 30 s |
-| 44 | `vc.queue` | `action` (add\|remove\|clear\|list), `chat_id`, `position`, `track` | `queue` ([QueueItem]) | 30 s |
+| 43 | `vc.play` | `chat_id`, `query`, `requested_by`, `video` (optional; exact-id <=720p video, never audio) | `now_playing` | 30 s |
+| 44 | `vc.queue` | `action` (add\|remove\|clear\|list\|move\|shuffle), `chat_id`, `position`, `from`, `to`, `track` | `queue` ([QueueItem]) | 30 s |
+| 44a | `vc.previous` | `chat_id` | `now_playing` | 30 s |
 | 45 | `vc.radio` | `action` (start\|stop), `chat_id`, `station` | `now_playing` | 30 s |
 | 46 | `vc.resume` | `chat_id` | `now_playing` | 30 s |
 | 47 | `vc.seek` | `chat_id`, `position_sec` | `now_playing` | 30 s |
@@ -225,6 +237,90 @@ keep working.
 | 67 | `vc.play_next` | `chat_id`, `track_id` | `now_playing`, `moved`, `track_id` | 30 s |
 | 68 | `download.cancel_chat` | `chat_id` | `cancelled`, `chat_id`, `run_ids` | 10 s |
 | 69 | `vc.card` | `chat_id`, `track_id`, `message_id` | `now_playing` | 30 s |
+| 70 | `po.status` | — | `sidecar_url`, `sidecar_reachable`, `cached_tokens`, `newest_token_age_sec`, `oldest_token_age_sec`, `last_mint_at`, `last_mint_age_sec`, `last_403_at`, `last_403_age_sec`, `last_403_path`, `last_403_kind`, `forbidden_count`, `mint_successes`, `mint_failures`, `acceptance`, `visitor_data` | 10 s |
+| 71 | `livevoice.join` | `chat_id` | live status (below) | 60 s |
+| 72 | `livevoice.leave` | `chat_id` | live status | 30 s |
+| 73 | `livevoice.status` | `chat_id` | live status | 10 s |
+| 74 | `livevoice.persona` | `chat_id`; POST only: `template_index` (1–30), `persona` (custom text, `""` clears) | `chat_id`, `template_index`, `template_label`, `voice`, `gender`, `persona_custom`, `templates` ([{index,label,voice,gender,selected}] ×30), `applies` (now\|next_join) | 10 s |
+| 75 | `livevoice.transport` | `chat_id`; POST only: `transport` (auto\|token\|apikey) | live status | 10 s |
+| 76 | `livevoice.participant` | `chat_id`, `user_id`, `name`, `audio_source_id`, `action` (joined\|left\|updated), `is_speaking` | `chat_id`, `participants`, `speaker` | 10 s |
+| 77 | `compass.prefs` | `user_id`, `op`, `count`, `enabled`, `quiet_start`, `quiet_end`, `timezone`, `is_private` | `preference`, `op` | 30 s |
+| 78 | `compass.status` | `user_id` | `model_version`, `preference`, `consent` | 30 s |
+| 79 | `compass.suggestions` | `user_id`, `limit` | `items` | 30 s |
+| 80 | `compass.feedback` | `user_id`, `token`, `track_id`, `positive`, `event_id` | `accepted` | 30 s |
+| 81 | `compass.reset` | `user_id` | `ok` | 30 s |
+| 82 | `compass.delete` | `user_id` | `ok` | 30 s |
+| 83 | `compass.consent` | `user_id`, `eligible` | `ok`, `eligible` | 30 s |
+| 84 | `compass.event` | `user_id`, `track_id`, `event_type`, `event_id`, `context`, `track` | `accepted` | 30 s |
+| 85 | `compass.delivery_result` | `delivery_id`, `user_id`, `ok`, `blocked` | `ok`, `forwarded` | 30 s |
+| 86 | `membership.event` | `account_id`, `action`, `chat_id`, `chat_title`, `adder_id`, `adder_name`, `at` | `audit` | 30 s |
+| 87 | `membership.list` | `limit` | `audit` | 30 s |
+| 88 | `activity.update` | `account_id`, `chat_id`, `call_id`, `access_hash`, `call_state`, `membership`, `transport`, `version`, `unavailable_reason` | `activity`, `status_text`, `notify_unavailable` | 30 s |
+| 89 | `activity.get` | `account_id`, `chat_id` | `found`, `activity`, `status_text` | 30 s |
+| 90 | `activity.list` | `account_id` | `activity` | 30 s |
+| 91 | `activity.transport` | `account_id`, `chat_id`, `connected` | `activity`, `status_text`, `notify_unavailable` | 30 s |
+| 92 | `activity.reset` | `account_id` | `ok` | 30 s |
+| 93 | `listenroom.create` | `owner_id`, `invited_id?`, `duration?` | `room` (ListenRoomSnapshot), `room_url` | 10 s |
+| 94 | `listenroom.ensure_group` | `chat_id`, `call_id`, `owner_id`, `member`, `authority` | `room`, `room_url` | 10 s |
+| 95 | `listenroom.end_group` | `chat_id`, `reason` | `ok` | 10 s |
+| 96 | `listenroom.set_recovering` | `chat_id`, `reason` | `ok` | 10 s |
+| 97 | `listenroom.publish_playback` | `chat_id`, `playback` | `ok` | 10 s |
+| 98 | `listenroom.join` | `room_id`, `user`, `password?`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 99 | `listenroom.state` | `room_id`, `user_id`, `member?`, `authority?` | `room`, `room_url` | 10 s |
+| 100 | `listenroom.action` | `room_id`, `user_id`, `action_id`, `expected_revision`, `action`, `payload` | `room` or `status:pending`, `room_url` | 95 s* |
+| 101 | `listenroom.list` | `user_id` | `rooms` | 10 s |
+| 102 | `listenroom.membership` | `user_id`, `chat_id`, `member`, `authority`, `ttl_sec?` | `ok` | 10 s |
+| 103 | `listenroom.callback_create` | `owner_id`, `kind`, `payload` | `token`, `callback_data` | 10 s |
+| 104 | `listenroom.callback_get` | `token`, `user_id` | `callback` | 10 s |
+| 105 | `listenroom.callback_result` | `token`, `result` | `result` | 10 s |
+| 106 | `listenroom.dm_consent` | `user_id`, `eligible?` | `eligible` | 10 s |
+| 107 | `ml.recommend` | `user_id`, `chat_id`, `mood`, `top_k`, `exclude_ids` | `session_id`, `items` | 30 s |
+| 108 | `ml.feedback` | `user_id`, `chat_id`, `token`, `track_id`, `signal`, `session_id`, `event_id`, `source` | `status`, `feedback_event` | 30 s |
+| 109 | `ml.prefs` | `user_id`, `action`, `track_id`, `token`, `level`, `enabled`, `chat_id` | `user_id`, `blacklist`, `anchor`, `adventurous`, `push_opt_in`, `digest_opt_in` | 30 s |
+| 110 | `ml.why` | `user_id`, `chat_id`, `token`, `track_id` | `track_id`, `why_text`, `drivers` | 30 s |
+| 111 | `ml.dossier` | `user_id`, `chat_id`, `token`, `track_id` | `dossier` | 30 s |
+| 112 | `ml.feel_like` | `user_id`, `query` | `items` | 30 s |
+| 113 | `ml.listen_to` | `user_id`, `query`, `chat_id` | `status` | 30 s |
+| 114 | `ml.status` | — | `connected`, `outbox_depth`, `ml` | 30 s |
+| 115 | `ml.digest` | `user_id` | `text` | 30 s |
+| 116 | `ml.journal` | `user_id` | `days` | 30 s |
+| 117 | `ml.resolve` | `token`, `user_id`, `chat_id` | `track`, `session_id`, `why_text` | 30 s |
+| 118 | `download.cleanup` | `dry_run?` | `removed`, `bytes`, `kept`, `dry_run`, `idle_hours` | 30 s |
+| 119 | `library.stats` | `user_id?`, `chat_id?` | `cached_songs`, `cached_bytes`, `file_id_songs`, `file_id_by_user`, `file_id_by_chat`, `cache_chat_id` | 10 s |
+| 120 | `netease.login.qr` | — | `unikey`, `qr_url`, `qr_png_base64`, `expires_in_sec` | 30 s |
+| 121 | `netease.login.poll` | `unikey` | `status` (800/801/802/803), `nickname`, `logged_in?`, `note?` | 15 s |
+| 122 | `netease.login.status` | — | `auth`, `cookie_ok`, `valid`, `nickname?`, `error?` | 15 s |
+| 123 | `cache.song.put` | `id`, `file_id`, `title?`, `artist?`, `album?`, `source?`, `file_ext?`, `size_bytes?`, `duration_sec?`, `from_user_id?`, `from_chat_id?` | `stored`, `id` | 10 s |
+| 124 | `cache.song.get` | `id` | `found`, `entry?` | 10 s |
+| 125 | `cache.song.delete` | `id` | `deleted`, `title` | 10 s |
+| 126 | `cache.song.counts` | `user_id?`, `chat_id?` | `total`, `by_user`, `by_chat`, `cache_chat_id` | 10 s |
+| 127 | `cache.chat.set` | `chat_id` (0 clears) | `cache_chat_id` | 10 s |
+| 128 | `cache.chat.get` | — | `cache_chat_id` | 10 s |
+| 129 | `library.browse` | `query?`, `limit?` | `albums`, `tracks`, `library_dir` | 15 s |
+| 130 | `library.tags` | `id` or `path` | `track`, `tags`, `writable`, `proposed` | 15 s |
+| 131 | `library.maintain.preview` | `query?`, `fields?`, `replace?`, `scope?` | `preview_id`, `kind`, `files`, `count`, `unsupported`, `expires_at` | 30 s |
+| 132 | `library.maintain.apply` | `preview_id`, `scope?` | `applied`, `skipped_unsupported`, `failures` | 60 s |
+| 133 | `library.retag.preview` | `query?`, `fields?`, `scope?` | `preview_id`, `kind`, `files`, `count`, `unsupported`, `expires_at` | 30 s |
+| 134 | `library.retag.apply` | `preview_id`, `scope?` | `applied`, `skipped_unsupported`, `failures` | 60 s |
+| 135 | `library.retag.stop` | `preview_id`, `scope?` | `stopped` | 15 s |
+| 136 | `upload.pending` | — | `pending`, `upload_dir` | 15 s |
+| 137 | `upload.keep` | `id` | `imported`, `artist`, `album`, `files` | 120 s |
+| 138 | `upload.identify` | `id` | `imported`, `artist`, `album`, `deezer_id`, `files` | 120 s |
+| 139 | `upload.import` | `id`, `url` (streaming URL or Deezer album id) | `imported`, `artist`, `album`, `deezer_id`, `files` | 120 s |
+| 140 | `upload.reject` | `id` | `rejected`, `id` | 15 s |
+| 141 | `upload.status` | — | `upload_dir`, `library_dir`, `pending`, `max_bytes`, `web_upload` | 15 s |
+| 142 | `link.resolve` | `url` | `kind`, `deezer_id`, `deezer_url`, `title`, `artist`, `source`, `url` | 30 s |
+| 143 | `vc.quality_live` | `chat_id` | `now_playing` (registered earlier, missing from this table until port group B) | 30 s |
+| 144 | `ai.chat` | `chat_id`, `user_id`, `text` | `text`, `model` (TODO1-D Parvati chatbot; OpenAI-compat env chain, 12-msg history, 2 s cooldown) | 60 s |
+| 145 | `ai.reset` | `chat_id` | `cleared` | 10 s |
+| 146 | `spotify.skippage` | `user_id`, `args` | `text` (TODO1-D rustify replay-window auto-skip) | 30 s |
+| 147 | `spotify.magic` | `user_id`, `args` | `text` (play-once magic playlist) | 30 s |
+| 148 | `spotify.profanity` | `user_id`, `args` | `text` (skip\|notify\|off mode) | 30 s |
+| 149 | `spotify.whitelist` | `user_id`, `args` | `text` (profanity word whitelist add\|remove\|list) | 30 s |
+| 150 | `netease.programme` | `query`, `limit` | `text`, `radios`, `programmes` (Music163 DJ programme/podcast) | 30 s |
+
+\* `listenroom.action` group playback confirms against the VC
+runtime with a 90 s bound (Parlay playback_timeout), hence 95 s.
 
 \* Download actions: the old HTTP call sites passed an explicit
 120 s timeout for `download.*` POSTs. That explicit value still
@@ -232,8 +328,38 @@ governs (the deadline table has no `download.*` entry, so the
 call-site parameter wins — see §8). The config rewrite should set
 a `download_ms` budget instead.
 
-Protocol-level action (NOT one of the 68): `ping`, empty payload,
+Protocol-level action (NOT one of the 143): `ping`, empty payload,
 answers `{service: "backend-go", …}` — the core's `healthz()`.
+
+Rows 71–76 are step 3 livevoice.* (Gemini Live voice); rows
+77–92 are step 5 compass.*/membership.*/activity.* (Compass
+broker + membership/activity intake — documented in
+`contracts/ipc.json` at step 5, table rows added at the step 4
+merge; 30 s = the core `vcCall` budget); rows 93–106 are step 4
+listenroom.* (listen-room authority); rows 107–117 are step 6
+ml.* (Parlay-ML companion, §4.4); rows 118–119 are step 7
+source-recheck actions (idle-download cleanup, library stats).
+70 + 6 + 16 + 14 + 11 + 2 = 119, plus rows 120-142 (port group B
+items 11-16) and row 143 (`vc.quality_live`, previously unlisted)
+= 143 contract actions, 144 registered incl. ping. Backend events
+`NetEaseCookie`, `UploadPending`, `UploadRejected` (no chat_id) DM
+the sudoers from the core.
+
+Live status (rows 71–73, 75; unification step 3, Gemini Live
+voice): `chat_id`, `running`, `state`
+(idle|joining|running|speaking|stopping|failed), `configured`,
+`transport_configured` (auto|token|apikey), `transport_active`
+(token|apikey|""), `token_configured`, `apikey_configured`,
+`model` (the mint-response model on the token leg), 
+`template_index`, `template_label`, `voice`, `persona_custom`,
+`participants` ([string]), `speaker`, `music_state`
+(none|playing|paused_by_live|preempted_ai), `started_at`,
+`last_error`. Credentials are env-only
+(`GEMINI_LIVE_TOKEN_URL`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`) and
+never appear in any response. Events: `LiveVoiceState`
+(join/leave/loss card state), `LiveVoiceParticipant`
+(joined|left roster), `LiveVoiceSpeaking` (throttled in-call
+notice).
 
 ### §4.1 OD-3 actions (Phase 3, Wave 2)
 
@@ -414,6 +540,41 @@ empty room → `not_found`. The call is fire-and-forget from the
 core: a failure is a stderr line, never a card failure and never
 an owner error DM.
 
+### §4.4 ML companion actions (rows 107–117, unification step 6)
+
+`ml.recommend`, `ml.feedback`, `ml.prefs`, `ml.why`, `ml.dossier`,
+`ml.feel_like`, `ml.listen_to`, `ml.status`, `ml.digest`,
+`ml.journal`, `ml.resolve` — core → backend-go only. Backend is
+the sole client/broker of ml-python (`data/parlay-ml.sock`, same
+length-prefixed JSON envelope); core never connects to ML and ML
+holds no Telegram token. Playback interactions
+(TrackStarted/Advanced/Ended with completion inputs, end reason,
+requested_by, chat_id) and `catalog.upsert` ride a durable bbolt
+outbox in backend-go, drained at-least-once; ml-python dedups by
+`event_id`. Canonical track identity is `<source>:<id>`; seed rows
+(`owner_*`, `preview:*`, `synthetic:*`) are dropped by the backend
+before any rec item reaches core, and every surviving item carries
+a short `token` (backend rec-token store) for 64-byte callback
+data (`pl:ml:<verb>:<token>`). `ml.feedback` queues into the
+outbox when ML is down, and only reports queued after a successful durable
+write. Tokens expire after 24 hours and are bound to the original recipient
+and, when minted for a specific chat, the originating chat. Unrecoverable
+rejected outbox rows are retained in the `ml_outbox_rejected` bbolt bucket
+so later valid rows can proceed. Other `ml.*` answer `engine_unavailable`.
+`ml.listen_to` answers `{status:"accepted"}` immediately; the
+result arrives as an `MlListenDone` event. Shared feedback event
+format (ML + Compass): `{event_id, user_id, chat_id, track_id,
+signal, session_id, source, ts}`. One backend ml broker owns the
+sole ml-python connection and also carries compass.* (CompassWorker
+in-process in ml-python; CompassDelivery routed to the compass
+broker). Shared feedback: compass +/- rows in the bbolt
+feedback_outbox are consumed by Parlay-ML from a persisted cursor
+as ml.feedback with the same event_id (deduped); play/click rows
+are not replayed — playback reaches ML once via
+interaction.record, room queue_add/force_play map to compass.event
+click/play + interaction RoomQueueAdd/RoomForcePlay. /api/ml/picks
+dispatches ml.recommend through this broker.
+
 ## §5. Backend-initiated events
 
 The backend pushes these over the same socket whenever they happen
@@ -425,9 +586,19 @@ The backend pushes these over the same socket whenever they happen
 | `TrackAdvanced` | `track`, `previous_track_id`, `chat_id` | parlay-dsp crossed a track boundary / EOF; the queue advanced. |
 | `TrackEnded` | `track`, `chat_id`, `reason` | A track ended without a successor. |
 | `QueueEmpty` | `chat_id` | The queue drained (autoplay decision point). |
-| `DownloadReady` | `run_id`, `file_path`, `track`, `chat_id` | An async download finished (Phase 3+; `download.*` POSTs are synchronous until then). |
+| `DownloadReady` | `run_id`, `file_path`, `title`, `chat_id` | An async/resumed (crash-journal) download finished; core delivers the file. Sync downloads never emit. |
+| `DownloadFailed` | `run_id`, `title`, `error`, `chat_id` | An async/resumed download failed (incl. resume-attempt cap); core reports it. |
+| `SoulseekPM` | `user_id`, `username`, `text` | A Soulseek private message for a /chat subscriber; core DMs it and answers `soulseek.chat.delivered`. |
 | `VoiceError` | `chat_id`, `code`, `message` | Voice-call failure the core should surface (e.g. join failed, stream error). |
+| `RecReady` | `user_id`, `chat_id`, `session_id`, `mood`, `items:[{token,rank,why_text,track}]` | ml-python pushed recommendations (opted-in users); backend enriched tokens, core renders the ML PICK card. |
+| `CompanionMessage` | `user_id`, `chat_id`, `kind` (digest/heard/streak), `text` | ml-python companion push; core renders a rich card. |
+| `CompassDelivery` | `chat_id=user_id`, `user_id`, `delivery_id`, `title`, `items:[{id,title,source_url,score,reason,plus_token,minus_token}]` | Hourly Compass picks; core DMs the rich card, answers `compass.delivery_result`. |
+| `ListenRoomReentry` | `owner_id`, `room_id`, `user_id`, `callback_data`, `room_url` | Kicked room member requests re-entry; core DMs owner approve button. |
+| `MlListenDone` | `user_id`, `chat_id`, `ok`, `caption`/`error` | Gate listen finished. |
 | `PlayProgress` | `chat_id`, `play_status_id`, `stage`, `title`, `artist`, `duration_str`, `source`, `has_thumbnail` | One vc.play's staged progress (`resolved` / `thumbnail` / `joining`), emitted mid-request so the core can edit that play's status message live. Only when the play body carried `play_status_id`; the core ignores it for a status it no longer tracks. |
+| `LiveVoiceState` | `chat_id`, `running`, `state`, `transport_active`, `model`, `voice`, `template_index`, `speaker`, `participants`, `music_state`, `last_error` | Live-voice session joined/left/failed (card state; step 3). |
+| `LiveVoiceParticipant` | `chat_id`, `action` (joined\|left), `user_id`, `name` | A voice-chat participant joined or left. |
+| `LiveVoiceSpeaking` | `chat_id` | The AI started a reply (throttled in-call notice). |
 
 Event frames carry `chat_id` at top level as well as in `data`.
 The core's event handler runs on the reader thread and must be

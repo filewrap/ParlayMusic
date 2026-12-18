@@ -11,11 +11,15 @@ package model
 // "unknown" serialises as null (and omits on encode when unset),
 // matching the contract's integer|null / string|null types.
 type Track struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Source      string `json:"source"`
-	URL         string `json:"url,omitempty"`
-	Artist      string `json:"artist,omitempty"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Source string `json:"source"`
+	URL    string `json:"url,omitempty"`
+	Artist string `json:"artist,omitempty"`
+	// Album is the release name when the source reports one
+	// (Apple/Tidal metadata lanes, library browse, cross-service
+	// resolver). Empty when unknown — never invented.
+	Album       string `json:"album,omitempty"`
 	DurationSec int64  `json:"duration_sec,omitempty"`
 	Thumbnail   string `json:"thumbnail,omitempty"`
 	// ThumbnailPath is the local path of the backend's cached copy of
@@ -38,11 +42,15 @@ type Track struct {
 	Uploader      *string `json:"uploader,omitempty"`
 	UploadTime    *string `json:"upload_time,omitempty"`
 	IsLive        bool    `json:"is_live,omitempty"`
+	// FromAutoplay marks a track the autoplay picker chose, so
+	// the card shows an Autoplay badge instead of a requester.
+	FromAutoplay bool `json:"from_autoplay,omitempty"`
 	// CachedFileID is the Telegram file_id of the backend's cached
 	// copy of this track, when one is known (actions-inventory §9-E10).
 	// The backend never invents one: it stays empty until the core
-	// reports a file_id back for a cached file (no such action exists
-	// yet), so inline results honestly report "Song not cached".
+	// reports a file_id back for a cached file (cache.song.put,
+	// port group B item 12), so inline results honestly report
+	// "Song not cached" until then.
 	CachedFileID string `json:"cached_file_id,omitempty"`
 	// SizeBytes is the size of the backend's cached file for this
 	// track in bytes, when one is known (§9-E10/E11: the core's
@@ -50,6 +58,14 @@ type Track struct {
 	// not the stream size, and is only set after verifying the file
 	// still exists on disk (stale index entries are dropped lazily).
 	SizeBytes int64 `json:"size_bytes,omitempty"`
+	// Video marks a 720p video track (/vplay, TODO1 group C):
+	// VideoFile is the downloaded exact-id video file (<=720p,
+	// validated), StreamURL points at the same file for the DSP
+	// audio decode, and the camera source reads it too. A video
+	// track must never be substituted by an audio stream.
+	Video       bool   `json:"video,omitempty"`
+	VideoFile   string `json:"video_file,omitempty"`
+	VideoHeight int    `json:"video_height,omitempty"`
 }
 
 // QueueItem is one entry in a chat's ordered list. Position is
@@ -69,11 +85,15 @@ type QueueItem struct {
 // is_muted, loop_count, speed, autoplay_enabled) are both present
 // because the core's now-playing card reads both sets.
 type NowPlaying struct {
-	ChatID          int64       `json:"chat_id"`
-	Track           *Track      `json:"track"`
-	Engine          string      `json:"engine"`
-	Loop            int         `json:"loop"`
-	LoopCount       int         `json:"loop_count"`
+	ChatID    int64  `json:"chat_id"`
+	Track     *Track `json:"track"`
+	Engine    string `json:"engine"`
+	Loop      int    `json:"loop"`
+	LoopCount int    `json:"loop_count"`
+	// LoopQueue is loop-queue mode (openradiobot /loop queue,
+	// audit 2026-12-13 item 25): the ended track re-queues at
+	// the end instead of leaving the list.
+	LoopQueue       bool        `json:"loop_queue"`
 	Paused          bool        `json:"paused"`
 	IsPaused        bool        `json:"is_paused"`
 	IsMuted         bool        `json:"is_muted"`
@@ -85,6 +105,13 @@ type NowPlaying struct {
 	Volume          int         `json:"volume"`
 	Speed           float64     `json:"speed"`
 	StreamURL       string      `json:"stream_url,omitempty"`
+	// RequestedBy is who requested the active track (0 for
+	// autoplay/radio/unknown). Skip rollback restores it instead
+	// of borrowing the next queued track's requester.
+	RequestedBy int64 `json:"requested_by,omitempty"`
+	// PreviousTrackID is the most recent earlier track in this
+	// room (the /previous target), "" when there is none.
+	PreviousTrackID string `json:"previous_track_id,omitempty"`
 }
 
 // RoomState is the persisted per-room playback state (one row per
@@ -120,11 +147,19 @@ type RoomState struct {
 	// Queue is the full ordered list for the chat (see the type
 	// comment): index 0 is the playing track when Playing is
 	// true, else the next-up track.
-	Queue       []QueueItem        `json:"queue"`
-	Playing     bool               `json:"playing"`
-	Loop        int                `json:"loop"`
-	Shuffle     bool               `json:"shuffle"`
-	Autoplay    bool               `json:"autoplay"`
+	Queue   []QueueItem `json:"queue"`
+	Playing bool        `json:"playing"`
+	Loop    int         `json:"loop"`
+	// LoopQueue persists loop-queue mode (item 25); additive,
+	// old records read back false.
+	LoopQueue bool `json:"loop_queue,omitempty"`
+	Shuffle   bool `json:"shuffle"`
+	Autoplay  bool `json:"autoplay"`
+	// AutoplaySet records an explicit user choice. Autoplay is ON
+	// by default (user order 2026-12-12): a stored false with
+	// AutoplaySet=false is the old never-chosen default and reads
+	// as ON; only an explicit disable (AutoplaySet=true) is off.
+	AutoplaySet bool               `json:"autoplay_set,omitempty"`
 	Volume      int                `json:"volume"`
 	Speed       float64            `json:"speed"`
 	Paused      bool               `json:"paused"`
@@ -153,13 +188,23 @@ type RoomState struct {
 	// after the room goes idle so the core's last_track display
 	// and the autoplay picker keep working.
 	LastTrackID string `json:"last_track_id,omitempty"`
+	// PlayHistory is the ordered stack of tracks that already
+	// played in this room, oldest first, capped by the room
+	// manager. It backs /previous (walk back one track at a
+	// time) and gives the autoplay picker recent titles for
+	// same-song filtering. Additive: old records read back empty.
+	PlayHistory []QueueItem `json:"play_history,omitempty"`
 }
 
 // DefaultRoomState returns a fresh room for a chat: volume 100,
 // speed 1.0, everything else off/empty (vc-go room.go: newRoom).
 func DefaultRoomState(chatID int64) RoomState {
-	return RoomState{ChatID: chatID, Volume: 100, Speed: 1.0}
+	return RoomState{ChatID: chatID, Volume: 100, Speed: 1.0, Autoplay: true}
 }
+
+// AutoplayOn is the effective autoplay flag: on unless the user
+// explicitly turned it off.
+func (st RoomState) AutoplayOn() bool { return st.Autoplay || !st.AutoplaySet }
 
 // VoteState is one crowd-vote round on a track in a chat (bucket
 // "votes", ported from queue-rust). Voters maps voter user id to the
@@ -230,13 +275,15 @@ type SkipCheckRecord struct {
 // [quality] (see internal/quality.Resolve). A set value wins
 // over the file for the next join in that chat.
 type ChatSettings struct {
-	AdminMode         int    `json:"admin_mode"`
-	PlayMode          string `json:"play_mode"`
-	CmdDelete         bool   `json:"cmd_delete"`
-	CleanMode         bool   `json:"clean_mode"`
-	CleanDelayMin     int    `json:"clean_delay_min"`
-	Thumbnails        bool   `json:"thumbnails"`
-	Autoplay          bool   `json:"autoplay"`
+	AdminMode     int    `json:"admin_mode"`
+	PlayMode      string `json:"play_mode"`
+	CmdDelete     bool   `json:"cmd_delete"`
+	CleanMode     bool   `json:"clean_mode"`
+	CleanDelayMin int    `json:"clean_delay_min"`
+	Thumbnails    bool   `json:"thumbnails"`
+	Autoplay      bool   `json:"autoplay"`
+	// AutoplaySet: explicit user choice recorded (see RoomState).
+	AutoplaySet       bool   `json:"autoplay_set,omitempty"`
 	AutoplayLang      string `json:"autoplay_lang"`
 	AutoplayMood      string `json:"autoplay_mood"`
 	SilentMode        bool   `json:"silent_mode"`
@@ -245,6 +292,10 @@ type ChatSettings struct {
 	Language          string `json:"language"`
 	PaginatePurgeOld  bool   `json:"paginate_purge_old"`
 	ChatMusicDownload bool   `json:"chat_music_download"`
+	Transport         string `json:"transport"`
+	AutoplaySource    string `json:"autoplay_source,omitempty"`
+	HourlyPicks       bool   `json:"hourly_picks"`
+	HourlyPicksSet    bool   `json:"hourly_picks_set,omitempty"`
 	// QualityBitrateBps is the per-chat Opus bitrate override
 	// in bits per second (nil = unset). Validated 6000-510000
 	// on write (voice.OpusMinBitrateBps/OpusMaxBitrateBps).
@@ -279,7 +330,7 @@ func DefaultChatSettings() ChatSettings {
 		CleanMode:         false,
 		CleanDelayMin:     0,
 		Thumbnails:        true,
-		Autoplay:          false,
+		Autoplay:          true,
 		AutoplayLang:      "",
 		AutoplayMood:      "",
 		SilentMode:        false,
@@ -288,8 +339,17 @@ func DefaultChatSettings() ChatSettings {
 		Language:          "en",
 		PaginatePurgeOld:  true,
 		ChatMusicDownload: true,
+		Transport:         "parallel",
+		AutoplaySource:    "transport_only",
 	}
 }
+
+// AutoplayOn is the effective autoplay flag for settings: on
+// unless explicitly turned off.
+func (st ChatSettings) AutoplayOn() bool { return st.Autoplay || !st.AutoplaySet }
+
+// HourlyPicksOn: hourly ML picks on unless explicitly turned off.
+func (st ChatSettings) HourlyPicksOn() bool { return st.HourlyPicks || !st.HourlyPicksSet }
 
 // RadioState is the persisted radio state for one chat (bucket
 // "radio", ported from radio-js). Reachable is a pointer because the
@@ -302,6 +362,18 @@ type RadioState struct {
 	Reachable  *bool  `json:"reachable"`
 	NowPlaying *Track `json:"now_playing"`
 	UpdatedAt  int64  `json:"updated_at"`
+}
+
+// LiveVoicePrefs is the persisted per-chat live-voice pick
+// (unification step 3): voice template (1-30), optional custom
+// persona text, transport preference (auto|token|apikey).
+// Parlay kept the template pick in memory only; here it
+// survives restarts in the store's livevoice bucket.
+type LiveVoicePrefs struct {
+	ChatID        int64  `json:"chat_id"`
+	TemplateIndex int    `json:"template_index"`
+	Persona       string `json:"persona,omitempty"`
+	Transport     string `json:"transport,omitempty"`
 }
 
 // DownloadTrackProgress is one per-track checklist entry in a

@@ -21,7 +21,7 @@
 // Build: g++ -std=c++20 -I src tests/dispatcher_test.cpp
 //   src/dispatcher.cpp src/ipc.cpp src/store.cpp src/scram.cpp src/json.cpp
 //   src/config.cpp src/toml.cpp src/rate_limiter.cpp src/tdlib_client.cpp
-//   <path>/libtdjson.so.1.8.69 -Wl,-rpath,<dir>
+//   <path>/libtdjson.so.1.8.72 -Wl,-rpath,<dir>
 //   -o /tmp/dispatcher_test && /tmp/dispatcher_test
 // Exit 0 = all checks pass. No network: Telegram/IPC/TDLib are faked,
 // the Store uses its JSON file backend in a temp dir.
@@ -115,6 +115,26 @@ public:
     };
     std::vector<InlineCall> inlines;
     std::string member_status_for_other = "member";
+    std::vector<std::string> member_status_calls;  // TODO1-D
+    bool setMemberStatus(int64_t chat, int64_t user,
+                         const std::string& kind, int64_t,
+                         std::string* = nullptr) override {
+        member_status_calls.push_back(kind + ":" +
+                                      std::to_string(chat) + ":" +
+                                      std::to_string(user));
+        return true;
+    }
+    bool pinMessage(int64_t, int64_t, bool,
+                    std::string* = nullptr) override { return true; }
+    bool deleteMessages(int64_t,
+                        const std::vector<int64_t>& ids,
+                        std::string* = nullptr) override {
+        member_status_calls.push_back("purge:" +
+                                      std::to_string(ids.size()));
+        return true;
+    }
+    std::vector<parlay::ProfileAudio> profile_audios;
+    std::string message_file_id;  // getMessageAudioFileId answer
     int64_t next_id = 1000;
 
     static std::string serialiseKb(const parlay::InlineKeyboard& kb) {
@@ -287,6 +307,18 @@ public:
         (void)message_id;
         return forward_fail.count(to_chat) == 0;
     }
+    int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                             int64_t message_id) override {
+        return forwardMessage(to_chat, from_chat, message_id)
+                   ? ++next_id
+                   : -1;
+    }
+    int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                          int64_t message_id) override {
+        return copyMessage(to_chat, from_chat, message_id)
+                   ? ++next_id
+                   : -1;
+    }
     int64_t sendDocument(int64_t chat_id, const std::string& filename,
                          const std::string& content,
                          const std::string& caption,
@@ -313,6 +345,22 @@ public:
         } catch (...) {
             return 0;
         }
+    }
+    bool getUserProfileAudios(int64_t user_id, int limit,
+                              std::vector<parlay::ProfileAudio>& out,
+                              std::string& error_out) override {
+        (void)user_id; (void)limit; (void)error_out;
+        out = profile_audios;
+        return true;
+    }
+    bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                               std::string& file_id_out, int64_t& size_out,
+                               int64_t& duration_out) override {
+        (void)chat_id; (void)message_id;
+        file_id_out = message_file_id;
+        size_out = 12345;
+        duration_out = 200;
+        return !file_id_out.empty();
     }
     bool downloadFile(const std::string& file_id,
                       const std::string& dest_dir,
@@ -389,6 +437,11 @@ public:
     mutable std::string library_scan_response;
     mutable std::string library_sharescan_response;
     mutable std::string cache_clear_response;
+    // Step 7 scripted answers: download.prefs / download.cleanup /
+    // library.stats (empty = fall through to the 404 below).
+    mutable std::string download_prefs_response;
+    mutable std::string download_cleanup_response;
+    mutable std::string library_stats_response;
     mutable std::string last_post_body;
     // Every POST body, in order (last_post_body keeps the latest).
     mutable std::vector<std::string> post_bodies;
@@ -403,6 +456,9 @@ public:
     mutable std::string queue_list_response;
     // Scripted vc.join / vc.mute answers (Phase 2): join_ok=false
     // fails the join with join_error; mute_error fails a mute.
+    // Scripted livevoice.* answer (step 3): returned verbatim
+    // for every livevoice action when set.
+    mutable std::string live_response;
     mutable bool join_ok = true;
     mutable std::string join_error = "backend join failed";
     mutable std::string mute_error;
@@ -444,6 +500,17 @@ public:
         last_post_body = body.dump();
         post_bodies.push_back(body.dump());
         parlay::IpcResult r;
+        if (action == "vc.stream_stats") {
+            r.ok = true;
+            r.data = parlay::Json::parse(R"({"active":false,"state":"idle","telegram_wire_bps":null})");
+            return r;
+        }
+        if (action.rfind("livevoice.", 0) == 0 && !live_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(live_response);
+            return r;
+        }
         if (action == "inline" && !inline_response.empty()) {
             r.ok = true;
             r.http_status = 200;
@@ -518,7 +585,8 @@ public:
             r.data = parlay::Json::parse(play_file_response);
             return r;
         }
-        if (action == "download.cancel" &&
+        if ((action == "download.cancel" ||
+             action == "download.cancel_chat") &&
             !download_cancel_response.empty()) {
             r.ok = true;
             r.http_status = 200;
@@ -553,6 +621,27 @@ public:
             r.data = parlay::Json::parse(cache_clear_response);
             return r;
         }
+        if (action == "download.prefs" &&
+            !download_prefs_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(download_prefs_response);
+            return r;
+        }
+        if (action == "download.cleanup" &&
+            !download_cleanup_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(download_cleanup_response);
+            return r;
+        }
+        if (action == "library.stats" &&
+            !library_stats_response.empty()) {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(library_stats_response);
+            return r;
+        }
         if (action == "fx" && !fx_response.empty()) {
             r.ok = true;
             r.http_status = 200;
@@ -564,6 +653,23 @@ public:
             r.ok = true;
             r.http_status = 200;
             r.data = parlay::Json::parse(spotify_analyze_response);
+            return r;
+        }
+        if (action == "speed" || action == "bass") {
+            // vc.speed/vc.bass: live_applied mirrors np_ok (a live
+            // feed exists exactly when now-playing reports one).
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(
+                np_ok ? R"({"live_applied":true})"
+                      : R"({"live_applied":false})");
+            return r;
+        }
+        if (action == "tools.speedtest") {
+            r.ok = true;
+            r.http_status = 200;
+            r.data = parlay::Json::parse(
+                R"({"down_mbps":123.45,"up_mbps":67.89,"up_ok":true,"ping_ms":12.3})");
             return r;
         }
         if (action == "seek" && np_ok) {
@@ -1022,6 +1128,31 @@ struct Rig {
           d(cfg, tg, ipc, store, assistant, limiter, "parlaybot") {}
 };
 
+// Test the Telegram command router, not a standalone string parser.
+void testUnknownCommands() {
+    Rig rig;
+    for (int i = 0; i < 32; ++i)
+        rig.d.handleMessage(makeMsg(-1001, 111, "/nosuchcommand arg"));
+    auto dm = makeMsg(111, 111, "/typo@ParlayBot");
+    dm.chat.type = "private";
+    rig.d.handleMessage(dm);
+    rig.d.handleMessage(makeMsg(-1001, 111, "/help@otherbot"));
+    CHECK(rig.tg.replies.empty() && rig.tg.edits.empty() &&
+              rig.ipc.posts.empty(),
+          "unregistered commands and other-bot mentions stay silent");
+    rig.d.handleMessage(makeMsg(-1001, 111, "/help@ParlayBot"));
+    CHECK(rig.tg.replies.size() == 1 && contains(rig.tg.replies.back(), "Help"),
+          "ignored commands do not consume the budget for real commands");
+
+    rig.cfg.block_chats.insert(-1002);
+    rig.d.handleMessage(makeMsg(-1002, 222, "/nosuchcommand"));
+    CHECK(rig.tg.replies.size() == 1,
+          "unknown command remains silent in a blocked chat");
+    rig.d.handleMessage(makeMsg(-1002, 222, "/help"));
+    CHECK(rig.tg.replies.size() == 2 && contains(rig.tg.replies.back(), "not allowed"),
+          "known commands still report genuine refusal");
+}
+
 }  // namespace
 
 int main() {
@@ -1033,6 +1164,47 @@ int main() {
     };
     auto last_post_body = [](const Rig& rig) {
         return rig.ipc.last_post_body;
+    };
+    // /play sends ONE status message and edits it in place
+    // (emoji ack -> final card/error), so the final
+    // rendered text is the last edit, not replies[0] (the
+    // status text). No status flow -> the last reply.
+    auto final_text = [](const Rig& rig) -> std::string {
+        if (!rig.tg.edits.empty()) return rig.tg.edits.back().text;
+        if (!rig.tg.replies.empty()) return rig.tg.replies.back();
+        return "";
+    };
+    // Query /play is async: status message now, blocking vc.play
+    // on a worker thread, outcome rendered by processPendingWork
+    // on the main thread (startPlayWorker). Pump until the status
+    // message's final edit lands (card or error), like main.cpp's
+    // loop does; without this the checks race the worker and
+    // last_post_body is still empty.
+    auto settle_play = [](Rig& rig) {
+        for (int i = 0; i < 400; ++i) {
+            rig.d.processPendingWork();
+            if (!rig.tg.edits.empty()) {
+                const std::string& last = rig.tg.edits.back().text;
+                if (!contains(last, "Searching for") &&
+                    !contains(last, "Joining voice chat") &&
+                    !contains(last, "Fetching"))
+                    return;
+            }
+            if (!rig.tg.photos.empty()) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    // /download is async the same way (startDownloadWorker):
+    // progress message now, blocking download.* on a worker,
+    // finishDownload edits the progress message on the main
+    // thread. Pump until that final edit (or the audio) lands.
+    auto settle_download = [](Rig& rig) {
+        for (int i = 0; i < 400; ++i) {
+            rig.d.processPendingWork();
+            if (!rig.tg.edits.empty() || !rig.tg.audios.empty())
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     };
 
     // --- A. parseMessage: deleted with telegram_api.cpp
@@ -1072,8 +1244,8 @@ int main() {
                   "kind, no video/force");
         }
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing") &&
-                  contains(rig.tg.replies[0], "Artist - Song"),
+                  contains(final_text(rig), "Now Playing") &&
+                  contains(final_text(rig), "Artist - Song"),
               "play reply audio: Now playing card, no gap reply");
         auto c = rig.store.get("call:-1001");
         CHECK(c && *c == "1", "play reply audio: call marked active");
@@ -1092,7 +1264,7 @@ int main() {
         CHECK(has_post(rig, "vc.play_file"),
               "play reply document: vc.play_file issued");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing"),
+                  contains(final_text(rig), "Now Playing"),
               "play reply document: Now playing card");
     }
     {
@@ -1110,8 +1282,8 @@ int main() {
         CHECK(has_post(rig, "vc.play_file"),
               "play reply audio, backend refuses: vc.play_file issued");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "not_found") &&
-                  !contains(rig.tg.replies[0], "Now playing"),
+                  contains(final_text(rig), "not_found") &&
+                  !contains(final_text(rig), "Now Playing"),
               "play reply audio, backend refuses: exact error, no "
               "fake Now playing");
     }
@@ -1137,7 +1309,7 @@ int main() {
         m.reply_media_title = "Artist - Song";
         rig.d.handleMessage(m);
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Could not fetch"),
+                  contains(final_text(rig), "Could not fetch"),
               "play reply audio, download fails: honest error, no fake "
               "play");
         CHECK(rig.ipc.posts.empty(),
@@ -1265,6 +1437,55 @@ int main() {
               "join already in call: exact reply is the emoji-free "
               "string");
     }
+    // --- D2. onLive / onTem (step 3) --------------------------------------
+    // /live status renders the rich status card (classic
+    // equivalent recorded by the fake sender); /live join and
+    // /tem pick issue the livevoice.* actions.
+    {
+        Rig rig;
+        rig.ipc.live_response =
+            R"({"chat_id":-1024,"running":true,"state":"running",)"
+            R"("configured":true,"transport_configured":"auto",)"
+            R"("transport_active":"token","token_configured":true,)"
+            R"("apikey_configured":false,"model":"gemini-live-x",)"
+            R"("template_index":1,"template_label":"Warm",)"
+            R"("voice":"Sulafat","persona_custom":false,)"
+            R"("participants":["Asha"],"speaker":"Asha",)"
+            R"("music_state":"paused_by_live"})";
+        rig.d.handleMessage(makeMsg(-1024, 111, "/live status"));
+        CHECK(!rig.ipc.posts.empty() &&
+                  rig.ipc.posts[0].find("|livevoice.status") !=
+                      std::string::npos,
+              "live status: livevoice.status issued");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Live Voice") &&
+                  contains(rig.tg.replies[0], "Sulafat"),
+              "live status: card shows voice");
+        rig.d.handleMessage(makeMsg(-1024, 111, "/live join"));
+        CHECK(rig.ipc.posts.size() >= 2 &&
+                  rig.ipc.posts[1].find("|livevoice.join") !=
+                      std::string::npos,
+              "live join: livevoice.join issued");
+    }
+    {
+        Rig rig;
+        rig.ipc.live_response =
+            R"({"chat_id":-1025,"template_index":3,)"
+            R"("template_label":"Upbeat","voice":"Puck",)"
+            R"("gender":"Male","persona_custom":false,)"
+            R"("templates":[{"index":3,"label":"Upbeat",)"
+            R"("voice":"Puck","gender":"Male","selected":true}],)"
+            R"("applies":"now"})";
+        rig.d.handleMessage(makeMsg(-1025, 111, "/tem 3"));
+        CHECK(!rig.ipc.posts.empty() &&
+                  rig.ipc.posts[0].find("|livevoice.persona") !=
+                      std::string::npos &&
+                  contains(rig.ipc.last_post_body, "template_index"),
+              "tem pick: livevoice.persona with template_index");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Puck"),
+              "tem pick: persona card shows picked voice");
+    }
     // --- E. onAutoplaySkip (Phase 6) --------------------------------------
     {
         Rig rig;
@@ -1309,10 +1530,12 @@ int main() {
     // --- F. onBroadcast: errors.txt attachment (Phase 6, B11) ------------
     // Each block wipes the shared store dir first: Rig instances share
     // /tmp/parlay-dispatcher-test, and "chats" is a set that would
-    // otherwise leak targets between blocks. /broadcast does NOT add
-    // the source chat itself (only /start and /play record chats), so
-    // the fan-out targets are exactly the seeded chats.
+    // otherwise leak targets between blocks. Served recording (port
+    // group A item 7) marks the source chat served on the command
+    // itself, so the fan-out targets are the seeded chats plus the
+    // source chat -1035.
     {
+        std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
         Rig rig;
         rig.store.sadd("chats", "-1036");
         rig.store.sadd("chats", "-1037");
@@ -1322,9 +1545,9 @@ int main() {
         m.reply_to_message_id = 5;
         rig.d.handleMessage(m);
         CHECK(rig.tg.replies.size() == 2 &&
-                  contains(rig.tg.replies[0], "Broadcasting to 2"),
-              "broadcast: announces 2 seeded targets");
-        CHECK(contains(rig.tg.replies[1], "1 delivered, 1 failed"),
+                  contains(rig.tg.replies[0], "Broadcasting to 3"),
+              "broadcast: announces seeded + served source targets");
+        CHECK(contains(rig.tg.replies[1], "2 delivered, 1 failed"),
               "broadcast: summary counts delivered/failed");
         CHECK(!contains(rig.tg.replies[1], "Failed ids"),
               "broadcast: failures NOT inline in the summary");
@@ -1352,8 +1575,8 @@ int main() {
         CHECK(rig.tg.docs.empty(),
               "broadcast all delivered: no errors.txt sent");
         CHECK(rig.tg.replies.size() == 2 &&
-                  contains(rig.tg.replies[1], "2 delivered, 0 failed"),
-              "broadcast all delivered: summary 2/0");
+                  contains(rig.tg.replies[1], "3 delivered, 0 failed"),
+              "broadcast all delivered: summary 3/0");
     }
     {
         std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
@@ -1382,54 +1605,87 @@ int main() {
               "broadcast without reply: usage error, no fan-out");
     }
 
-    // --- G. /speed + /bass: backend DSP is Phase 5 ---------------------
-    // The value is stored and the stream restarts at the current
-    // position; the reply says plainly the filter did not apply.
+    // --- G. /speed + /bass: applied DSP (port group A item 1) -----
+    // vc.speed/vc.bass store on the room and push live to the DSP;
+    // live_applied in the backend answer decides the reply wording.
     {
         Rig rig;
         rig.ipc.np_ok = true;
         rig.d.handleMessage(makeMsg(-1045, 111, "/speed 1.5"));
         CHECK(!rig.ipc.posts.empty() &&
-                  rig.ipc.posts[0].find("|seek") != std::string::npos,
-              "speed playing: seek-restart issued to the backend");
+                  rig.ipc.posts[0].find("|speed") != std::string::npos,
+              "speed playing: vc.speed issued to the backend");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "1.5x saved") &&
-                  contains(rig.tg.replies[0],
-                           "cannot apply audio filters") &&
-                  contains(rig.tg.replies[0], "Phase 5"),
-              "speed playing: honest saved-not-applied reply");
+                  rig.tg.replies[0] == "Speed set to 1.5x.",
+              "speed playing: applied reply");
     }
     {
         Rig rig;
         rig.ipc.np_ok = true;
         rig.d.handleMessage(makeMsg(-1046, 111, "/bass 40"));
         CHECK(!rig.ipc.posts.empty() &&
-                  rig.ipc.posts[0].find("|seek") != std::string::npos,
-              "bass playing: seek-restart issued to the backend");
+                  rig.ipc.posts[0].find("|bass") != std::string::npos,
+              "bass playing: vc.bass issued to the backend");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "40 saved") &&
-                  contains(rig.tg.replies[0],
-                           "cannot apply audio filters") &&
-                  contains(rig.tg.replies[0], "Phase 5"),
-              "bass playing: honest saved-not-applied reply");
+                  rig.tg.replies[0] == "Bass set to 40.",
+              "bass playing: applied reply");
     }
     {
         Rig rig;
         rig.d.handleMessage(makeMsg(-1047, 111, "/speed 1.5"));
         CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "Nothing is playing.",
-              "speed nothing playing: honest reply, no seek");
-        CHECK(rig.ipc.posts.empty(),
-              "speed nothing playing: no IPC issued");
+                  contains(rig.tg.replies[0], "applies from the next track"),
+              "speed nothing playing: recorded-for-next-track reply");
+        CHECK(!rig.ipc.posts.empty(),
+              "speed nothing playing: still recorded on the room");
     }
     {
         Rig rig;
         rig.d.handleMessage(makeMsg(-1048, 111, "/bass 40"));
         CHECK(rig.tg.replies.size() == 1 &&
-                  rig.tg.replies[0] == "Nothing is playing.",
-              "bass nothing playing: honest reply, no seek");
-        CHECK(rig.ipc.posts.empty(),
-              "bass nothing playing: no IPC issued");
+                  contains(rig.tg.replies[0], "applies from the next track"),
+              "bass nothing playing: recorded-for-next-track reply");
+    }
+    // --- G2. broadcast cleanup + stop_gcast + served (items 6/7) ---
+    {
+        std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
+        Rig rig;
+        rig.store.sadd("chats", "-1051");
+        rig.store.sadd("chats", "-1052");
+        parlay::TgMessage m = makeMsg(-1050, 999, "/broadcast");
+        m.has_reply_to = true;
+        m.reply_to_message_id = 5;
+        rig.d.handleMessage(m);
+        // The /broadcast command itself marks -1050 served, so it is
+        // a target too: 3 delivered copies recorded for cleanup.
+        auto record = rig.store.get("bcast_sent");
+        CHECK(record && contains(*record, "-1051:") &&
+                  contains(*record, "-1052:"),
+              "broadcast cleanup: delivered pairs recorded");
+        CHECK(!rig.tg.markups.empty() &&
+                  contains(rig.tg.markups.back(), "pl:bcast:cleanup"),
+              "broadcast cleanup: button on the done message");
+        parlay::TgCallbackQuery cq;
+        cq.id = "cb1";
+        cq.from.id = 999;
+        cq.chat_id = -1050;
+        cq.message_id = 42;
+        cq.has_message = true;
+        cq.data = "pl:bcast:cleanup";
+        rig.d.handleCallback(cq);
+        CHECK(rig.tg.deleted.size() == 3,
+              "broadcast cleanup: all delivered copies deleted");
+        CHECK(!rig.store.get("bcast_sent") ||
+                  rig.store.get("bcast_sent")->empty(),
+              "broadcast cleanup: record cleared");
+        rig.d.handleMessage(makeMsg(-1050, 999, "/stop_gcast"));
+        CHECK(contains(rig.tg.replies.back(),
+                       "No broadcast in progress."),
+              "stop_gcast idle: honest reply");
+        // Served stats: the command chat + user were recorded.
+        CHECK(rig.store.sismember("chats", "-1050") &&
+                  rig.store.sismember("users", "999"),
+              "served: command chat/user recorded without /start");
     }
     {
         Rig rig;
@@ -1458,6 +1714,7 @@ int main() {
         Rig rig;
         rig.ipc.play_response = play_np;
         rig.d.handleMessage(makeMsg(-1051, 111, "/play Test Song"));
+        settle_play(rig);
         CHECK(has_post(rig, "play"),
               "play query: vc.play issued to the backend");
         {
@@ -1469,8 +1726,8 @@ int main() {
                   "bass 0, no video/force");
         }
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing") &&
-                  contains(rig.tg.replies[0], "Test Song"),
+                  contains(final_text(rig), "Now Playing") &&
+                  contains(final_text(rig), "Test Song"),
               "play query: Now playing reply");
         auto c = rig.store.get("call:-1051");
         CHECK(c && *c == "1", "play query: call marked active");
@@ -1483,6 +1740,7 @@ int main() {
         rig.store.hset("chatrt:-1052", "speed", "1.5");
         rig.store.hset("chatrt:-1052", "bass", "40");
         rig.d.handleMessage(makeMsg(-1052, 111, "/play Test Song"));
+        settle_play(rig);
         CHECK(has_post(rig, "play"),
               "play query: vc.play issued with stored speed/bass");
         {
@@ -1494,7 +1752,7 @@ int main() {
                   "bass 40 into the room, no video/force");
         }
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing"),
+                  contains(final_text(rig), "Now Playing"),
               "play query: Now playing reply with stored speed/bass");
         auto f = rig.store.hgetall("chatrt:-1052");
         CHECK(f["speed"] == "1.5" && f["bass"] == "40",
@@ -1505,10 +1763,20 @@ int main() {
         // a "Now playing" over a silent call.
         Rig rig;
         rig.d.handleMessage(makeMsg(-1053, 111, "/play Test Song"));
-        CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Service error") &&
-                  contains(rig.tg.replies[0], "not_found"),
-              "play backend 404: exact error reported, no Now playing");
+        settle_play(rig);
+        // The ack emoji is random per play (nextPlayAckEmoji pool);
+        // assert membership, not one fixed emoji.
+        bool ack_in_pool = false;
+        if (rig.tg.replies.size() == 1) {
+            for (const char* e : parlay::ui_texts::kPlayAckEmojis)
+                if (rig.tg.replies[0] == e) ack_in_pool = true;
+        }
+        CHECK(rig.tg.replies.size() == 1 && ack_in_pool &&
+                  !contains(final_text(rig), "Service error") &&
+                  !contains(final_text(rig), "Now Playing") &&
+                  !contains(final_text(rig), "Searching"),
+              "play backend 404: emoji ack edited into clean error, "
+              "no narration, no Now playing");
         auto c = rig.store.get("call:-1053");
         CHECK(!c || *c != "1",
               "play backend 404: call stays inactive");
@@ -1520,34 +1788,39 @@ int main() {
         rig.ipc.play_response =
             R"({"now_playing":{"track":{"id":"t3","title":"No URL Song","duration_sec":120},"position_sec":0,"paused":false}})";
         rig.d.handleMessage(makeMsg(-1054, 111, "/play No URL Song"));
+        settle_play(rig);
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing") &&
-                  contains(rig.tg.replies[0], "No URL Song"),
+                  contains(final_text(rig), "Now Playing") &&
+                  contains(final_text(rig), "No URL Song"),
               "play no stream_url: play succeeds without a URL");
     }
     {
-        // /vplay is accepted but the video flag is dropped from the
-        // vc.play payload (D13): the backend owns the audio now and
-        // there is no video lane.
+        // /vplay carries video=true in the vc.play payload
+        // (exact-id 720p; force stays core-side only).
         Rig rig;
         rig.ipc.play_response = play_np;
         rig.d.handleMessage(makeMsg(-1055, 111, "/vplay Test Song"));
-        CHECK(has_post(rig, "play") &&
-                  !contains(last_post_body(rig), "\"video\"") &&
+        settle_play(rig);
+        bool video_posted = false;
+        for (const auto& b : rig.ipc.post_bodies)
+            if (contains(b, "\"video\":true")) video_posted = true;
+        CHECK(has_post(rig, "play") && video_posted &&
                   !contains(last_post_body(rig), "\"force\""),
-              "vplay: vc.play issued, video/force dropped");
+              "vplay: vc.play issued with video=true, no force");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing"),
+                  contains(final_text(rig), "Now Playing"),
               "vplay: Now playing reply");
     }
     {
         Rig rig;
         rig.ipc.play_response = play_np;
         rig.d.handleMessage(makeMsg(-1056, 111, "/playforce Test Song"));
-        CHECK(has_post(rig, "stop") && has_post(rig, "play"),
-              "playforce: vc.stop then vc.play issued");
+        settle_play(rig);
+        CHECK(!has_post(rig, "stop") && has_post(rig, "play") &&
+                  contains(last_post_body(rig), "\"force\":true"),
+              "playforce: vc.play force=true, no stop, pending preserved");
         CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Now playing"),
+                  contains(final_text(rig), "Now Playing"),
               "playforce: Now playing reply");
     }
     {
@@ -1667,9 +1940,11 @@ int main() {
         rig.d.handleMessage(makeMsg(-1065, 111, "/playplaylist"));
         CHECK(has_post(rig, "queue"),
               "playplaylist: vc.queue issued to the backend");
-        CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "Playing your playlist"),
-              "playplaylist: playlist reply");
+        // Reply + separate expandable-blockquote remainder card.
+        CHECK(rig.tg.replies.size() == 2 &&
+                  contains(rig.tg.replies[0], "Playing your playlist") &&
+                  contains(rig.tg.replies[1], "Song B"),
+              "playplaylist: playlist reply + remainder card");
         auto c = rig.store.get("call:-1065");
         CHECK(c && *c == "1", "playplaylist: call marked active");
     }
@@ -1744,22 +2019,27 @@ int main() {
         rig.d.handleCallback(makeCq("pl:help:main"));
         CHECK(rig.tg.edits.size() == 1 &&
                   contains(rig.tg.edits[0].text, "Help") &&
-                  rig.tg.toasts.size() == 1 &&
-                  !rig.tg.toasts[0].alert,
+                  rig.tg.toasts.size() == 2 &&
+                  rig.tg.toasts[0].text.empty() &&
+                  !rig.tg.toasts[1].alert,
               "callback: pl:help:main re-renders the help menu in place");
     }
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:help:nosuchtopic"));
-        CHECK(rig.tg.toasts.size() == 1 && rig.tg.toasts[0].alert,
+        // Answer-first empty ack + the handler's alert.
+        CHECK(rig.tg.toasts.size() == 2 && rig.tg.toasts[0].text.empty() &&
+                  rig.tg.toasts[1].alert,
               "callback: unknown help topic gets an alert");
     }
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:player:progress:-1001"));
-        CHECK(rig.tg.toasts.size() == 1 &&
+        // Answer-first ack + the progress verb's own silent ack.
+        CHECK(rig.tg.toasts.size() == 2 &&
                   rig.tg.toasts[0].text.empty() &&
-                  !rig.tg.toasts[0].alert && rig.tg.edits.empty(),
+                  rig.tg.toasts[1].text.empty() &&
+                  !rig.tg.toasts[1].alert && rig.tg.edits.empty(),
               "callback: progress button is a silent no-op ack");
     }
     {
@@ -1773,21 +2053,22 @@ int main() {
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:set:info:adminmode"));
-        CHECK(rig.tg.toasts.size() == 1 && rig.tg.toasts[0].alert &&
-                  contains(rig.tg.toasts[0].text, "Admin Mode"),
+        CHECK(rig.tg.toasts.size() == 2 && rig.tg.toasts[1].alert &&
+                  contains(rig.tg.toasts[1].text, "Admin Mode"),
               "callback: pl:set:info answers the explainer as an alert");
     }
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:player:pause:-1001"));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  contains(rig.tg.toasts[0].text, "Nothing playing"),
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  rig.tg.toasts[0].text.empty() &&
+                  contains(rig.tg.toasts[1].text, "Nothing playing"),
               "callback: pause with nothing playing toasts, no crash");
     }
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:queue:more:-1001"));
-        CHECK(rig.tg.toasts.size() == 1,
+        CHECK(rig.tg.toasts.size() == 2 && rig.tg.toasts[0].text.empty(),
               "callback: queue more with no playback answers (no crash)");
     }
     {
@@ -1803,8 +2084,10 @@ int main() {
         rig.store.set("panelmsg:-1001", "7");
         rig.store.set("paneluser:-1001", "111");
         rig.d.handleCallback(makeCq("pl:player:pause:-1001", -1001, 222));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  rig.tg.toasts[0].text.empty() && rig.tg.edits.empty(),
+        // Answer-first ack + silent empty answer; no edit, no toast text.
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  rig.tg.toasts[0].text.empty() &&
+                  rig.tg.toasts[1].text.empty() && rig.tg.edits.empty(),
               "callback: another user's panel press is silently ignored");
     }
     {
@@ -2097,8 +2380,8 @@ int main() {
         Rig rig3;
         rig3.d.handleMessage(makeMsg(-1001, 111, "/streamstatus"));
         CHECK(rig3.tg.replies.size() == 1 &&
-                  contains(rig3.tg.replies[0], "No active RTMP stream"),
-              "streamstatus: nothing active");
+                  contains(rig3.tg.replies[0], "No active voice call"),
+              "streamstatus: no RTMP falls back to music diagnostics");
         rig3.store.hset("chatrt:-1001", "rtmp_url", "rtmp://x/app");
         rig3.store.hset("chatrt:-1001", "rtmp_key", "k");
         Rig rig4;
@@ -2163,12 +2446,12 @@ int main() {
         // pl:bcast:cancel: non-owner refused, owner with no run.
         Rig rig;
         rig.d.handleCallback(makeCq("pl:bcast:cancel", -1001, 111));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  contains(rig.tg.toasts[0].text, "Only the bot owner"),
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  contains(rig.tg.toasts[1].text, "Only the bot owner"),
               "bcast cancel: non-owner refused");
         rig.d.handleCallback(makeCq("pl:bcast:cancel", -1001, 999));
-        CHECK(rig.tg.toasts.size() == 2 &&
-                  contains(rig.tg.toasts[1].text, "Cancelled"),
+        CHECK(rig.tg.toasts.size() == 4 &&
+                  contains(rig.tg.toasts[3].text, "Cancelled"),
               "bcast cancel: owner with no run gets the cancelled toast");
     }
     {
@@ -2182,16 +2465,17 @@ int main() {
         rig.ipc.np_stream_url = "https://example.invalid/next.webm";
         rig.store.set("call:-1001", "1");
         rig.d.handleCallback(makeCq("pl:player:skip:-1001"));
-        CHECK(!rig.tg.toasts.empty() &&
-                  contains(rig.tg.toasts[0].text, "Skipped by"),
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  rig.tg.toasts[0].text.empty() &&
+                  contains(rig.tg.toasts[1].text, "Skipped by"),
               "player skip: success toasts the pressing user");
     }
     {
         // pl:search pick with no session edits the message to expired.
         Rig rig;
         rig.d.handleCallback(makeCq("pl:search:1:111:tok123"));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  contains(rig.tg.toasts[0].text, "expired") &&
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  contains(rig.tg.toasts[1].text, "expired") &&
                   !rig.tg.edits.empty() &&
                   contains(rig.tg.edits[0].text, "Search expired"),
               "search pick: expired session edits the message");
@@ -2308,7 +2592,8 @@ int main() {
         CHECK(!rig.tg.toasts.empty() &&
                   rig.tg.toasts.back().text == "Unknown action.",
               "quality: fr:25 rejected with Unknown action");
-        // Reset: clears all six overrides with JSON null; the card
+        // Reset: clears all seven overrides (incl. quality_dsp_enabled)
+        // with JSON null; the card
         // falls back to the defaults.
         size_t posts_before = rig.ipc.post_bodies.size();
         rig.d.handleCallback(makeCq("pl:set:quality:reset", -1001, 111));
@@ -2321,8 +2606,8 @@ int main() {
                 v->isNull())
                 ++null_clears;
         }
-        CHECK(null_clears == 6,
-              "quality: reset clears all six quality_* keys with null");
+        CHECK(null_clears == 7,
+              "quality: reset clears all seven quality_* keys with null");
         CHECK(contains(rig.tg.edits.back().text, "192 kbps (default)") &&
                   contains(rig.tg.edits.back().text, "20 ms (default)"),
               "quality: reset re-renders at the defaults");
@@ -2784,17 +3069,50 @@ int main() {
               "inline search: no matches -> No results found article");
     }
     {
-        // lib/del: no library backend -> empty results (ruling 1).
+        // lib/audio/del real (port group B item 13): lib article,
+        // audio cached-audio result, del confirm article.
         Rig rig;
-        rig.ipc.inline_response = R"({"results":[]})";
-        rig.d.handleInlineQuery(makeIq("lib foo"));
-        CHECK(rig.tg.inlines.size() == 1 &&
-                  rig.tg.inlines[0].results_json == "[]",
-              "inline lib: empty results, not rendered functional");
-        rig.d.handleInlineQuery(makeIq("del foo"));
-        CHECK(rig.tg.inlines.size() == 2 &&
-                  rig.tg.inlines[1].results_json == "[]",
-              "inline del: empty results, not rendered functional");
+        rig.ipc.inline_response =
+            R"({"results":[{"id":"yt:abc","title":"Gerua","artist":"Arijit Singh","album":"Dilwale","duration_sec":285,"cached_file_id":"FID123","file_path":"/tmp/gerua.mp3","cached":true,"source":"youtube"}]})";
+        rig.d.handleInlineQuery(makeIq("lib gerua"));
+        parlay::Json res = inlineResults(rig);
+        CHECK(res.size() == 1 && resField(res, 0, "type") == "article" &&
+                  resField(res, 0, "title") == "Gerua",
+              "inline lib: library article rendered");
+        rig.d.handleInlineQuery(makeIq("audio gerua"));
+        res = inlineResults(rig);
+        CHECK(res.size() == 1 &&
+                  resField(res, 0, "type") == "audio_cached" &&
+                  resField(res, 0, "audio_file_id") == "FID123",
+              "inline audio: cached-audio result with file_id");
+        rig.d.handleInlineQuery(makeIq("del gerua"));
+        res = inlineResults(rig);
+        CHECK(res.size() == 1 &&
+                  contains(rig.tg.inlines.back().results_json,
+                           "pl:del:yes:"),
+              "inline del: delete-confirm article with token button");
+    }
+    {
+        // Bare /play profile audios (item 9): admin + idle queues
+        // profile tracks; non-admin falls through to usage.
+        Rig rig;
+        rig.ipc.play_file_response = play_file_np;
+        parlay::ProfileAudio pa;
+        pa.file_id = "PROF1"; pa.title = "One"; pa.performer = "A";
+        pa.duration_sec = 200; pa.size_bytes = 1000;
+        parlay::ProfileAudio pb = pa;
+        pb.file_id = "PROF2"; pb.title = "Two";
+        rig.tg.profile_audios = {pa, pb};
+        rig.d.handleMessage(makeMsg(-1006, 111, "/play"));
+        int play_files = 0;
+        for (const auto& post : rig.ipc.posts)
+            if (post.find("|vc.play_file") != std::string::npos)
+                play_files++;
+        CHECK(play_files == 2,
+              "bare play: both profile audios queued via vc.play_file");
+        CHECK(contains(rig.tg.replies.back(), "Queued") &&
+                  contains(rig.tg.replies.back(), "profile songs"),
+              "bare play: queued summary reply");
     }
     {
         // Deep link: inline search stores the track; /start
@@ -2852,7 +3170,9 @@ int main() {
             makeMsg(111, 111, "/start spotify----lemonic:zzz");
         pm.chat.type = "private";
         rig.d.handleMessage(pm);
-        CHECK(rig.ipc.posts.empty() &&
+        // /start in DM posts the step-4/5 consent actions; the
+        // invariant is no download post for the unresolvable id.
+        CHECK(!posted(rig, "download/") &&
                   !rig.tg.replies.empty() &&
                   contains(rig.tg.replies.back(),
                            parlay::ui_texts::kDlDeepLinkExpired),
@@ -3003,6 +3323,7 @@ int main() {
         {
             CoutCapture cap;
             rig.d.handleMessage(makeMsg(-1070, 111, "/play Test Song"));
+            settle_play(rig);
             out = cap.str();
         }
         std::string line = telemetryLine(out, "t_dispatch_to_ipc");
@@ -3028,6 +3349,7 @@ int main() {
         {
             CoutCapture cap;
             rig.d.handleMessage(makeMsg(-1071, 111, "/play Test Song"));
+            settle_play(rig);
             out = cap.str();
         }
         std::string line = telemetryLine(out, "t_dispatch_to_ipc");
@@ -3194,16 +3516,20 @@ int main() {
               "event VoiceError: error text delivered to the chat");
     }
     {
-        // Unknown / no-UI events (DownloadReady) change nothing.
+        // DownloadReady (async/resumed outcome) delivers: with
+        // no readable file it reports the finish honestly.
         Rig rig;
         rig.d.onBackendEvent(
             "DownloadReady",
             parlay::Json::objectOf(
                 {{"chat_id", parlay::Json(static_cast<int64_t>(-1095))},
-                 {"track_id", parlay::Json("t9")}}));
+                 {"title", parlay::Json("Resumed Song")},
+                 {"file_path", parlay::Json("/nonexistent/x.flac")}}));
         rig.d.processPendingWork();
-        CHECK(rig.tg.edits.empty() && rig.tg.replies.empty(),
-              "event DownloadReady: no UI action");
+        CHECK(rig.tg.replies.size() == 1 &&
+                  contains(rig.tg.replies[0], "Download finished") &&
+                  contains(rig.tg.replies[0], "Resumed Song"),
+              "event DownloadReady: outcome delivered to the chat");
     }
 
     // --- O. duplex join handshake (Phase 2) -----------------------------
@@ -3554,6 +3880,7 @@ int main() {
         rig.ipc.download_response = dl_ok;
         rig.d.handleMessage(makeMsg(
             -1121, 111, "/download https://www.deezer.com/track/123"));
+        settle_download(rig);
         CHECK(has_post(rig, "download/deezer"),
               "/download Deezer URL: download.deezer issued");
         parlay::Json b = parlay::Json::parse(last_post_body(rig));
@@ -3567,6 +3894,7 @@ int main() {
         rig.d.handleMessage(makeMsg(
             -1122, 111,
             "/download https://www.tiktok.com/@user/video/123"));
+        settle_download(rig);
         CHECK(has_post(rig, "download/tiktok"),
               "/download TikTok URL: download.tiktok issued");
         parlay::Json b = parlay::Json::parse(last_post_body(rig));
@@ -3578,6 +3906,7 @@ int main() {
         Rig rig;
         rig.ipc.download_response = dl_ok;
         rig.d.handleMessage(makeMsg(-1123, 111, "/download navidrome:abc123"));
+        settle_download(rig);
         CHECK(has_post(rig, "download/navidrome"),
               "/download navidrome: id: download.navidrome issued");
         parlay::Json b = parlay::Json::parse(last_post_body(rig));
@@ -3589,6 +3918,7 @@ int main() {
         rig.ipc.download_response = dl_ok;
         rig.d.handleMessage(
             makeMsg(-1124, 111, "/download soulseek:Artist - Title"));
+        settle_download(rig);
         CHECK(has_post(rig, "download/soulseek"),
               "/download soulseek: query: download.soulseek issued");
         parlay::Json b = parlay::Json::parse(last_post_body(rig));
@@ -3599,6 +3929,7 @@ int main() {
         Rig rig;
         rig.ipc.download_response = dl_ok;
         rig.d.handleMessage(makeMsg(-1125, 111, "/download some song"));
+        settle_download(rig);
         CHECK(has_post(rig, "download/youtube"),
               "/download plain query: still falls through to YouTube");
     }
@@ -3654,7 +3985,7 @@ int main() {
             R"({"cancelled":true,"run_id":"run1","phase":"cancelled"})";
         rig.d.handleCallback(makeCq("pl:dl:cancel:run1"));
         CHECK(has_post(rig, "download.cancel"),
-              "cbDl cancel: download.cancel POST issued");
+              "cbDl cancel: download.cancel_chat POST issued");
         CHECK(!rig.store.get("dlrun:run1"),
               "cbDl cancel: dlrun key cleared on success");
         CHECK(!rig.tg.toasts.empty() &&
@@ -3698,7 +4029,7 @@ int main() {
         rig.store.set("dlrun:run1", "/tmp/in.ogg\n-1001");
         rig.d.handleCallback(makeCq("pl:dl:cancel:run1"));
         CHECK(has_post(rig, "download.cancel"),
-              "cbDl cancel 404: download.cancel POST issued");
+              "cbDl cancel 404: download.cancel_chat POST issued");
         CHECK(!rig.tg.toasts.empty() && rig.tg.toasts.back().alert,
               "cbDl cancel 404: error toast (alert)");
     }
@@ -3770,31 +4101,20 @@ int main() {
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:spotify:links:track1"));
-        CHECK(rig.tg.toasts.size() == 1 && rig.tg.toasts[0].alert &&
-                  contains(rig.tg.toasts[0].text, "not available yet"),
+        CHECK(rig.tg.toasts.size() == 2 && rig.tg.toasts[1].alert &&
+                  contains(rig.tg.toasts[1].text, "not available yet"),
               "cbSpotify unknown verb: honest unavailable toast");
     }
     {
         Rig rig;
         rig.d.handleCallback(makeCq("pl:spotify:dislike:track1"));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  contains(rig.tg.toasts[0].text, "Disliked"),
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  contains(rig.tg.toasts[1].text, "Disliked"),
               "cbSpotify dislike: still routed to spotify.dislike");
     }
 
     // --- Package 1 (S0–S5): silent denials + sudo gaps ---------------
-    // S0 (per user ruling 2026-11-05, superseding the silent drop):
-    // unknown commands answer the refined kUnknownCommand card — the
-    // command doesn't exist, use /help. No IPC post.
-    {
-        Rig rig;
-        rig.d.handleMessage(makeMsg(-1001, 111, "/nosuchcommand"));
-        CHECK(rig.tg.replies.size() == 1 &&
-                  contains(rig.tg.replies[0], "doesn't exist") &&
-                  contains(rig.tg.replies[0], "/help") &&
-                  rig.ipc.posts.empty(),
-              "pkg1 unknown command: refined reply, no post");
-    }
+    testUnknownCommands();
     // S1: /rmcache — sudo-only gate, cache.clear post, cleared
     // result, honest refusal when the backend refuses.
     {
@@ -4014,6 +4334,66 @@ int main() {
               "pkg1 blacklist: non-blacklisted non-owner still runs /id");
     }
 
+
+    // --- Step 7: download.prefs wiring, /cleanup, /status counts ---
+    {
+        // /download-settings format pick posts download.prefs to the
+        // backend (previously core-store only, downloads never saw it).
+        Rig rig;
+        rig.ipc.download_prefs_response =
+            R"({"user_id":111,"format":"flac","use_youtube":true,"path_template":"{artist} - {title}.{ext}"})";
+        rig.d.handleCallback(makeCq("pl:dlset:fmt:flac", -1001, 111));
+        CHECK(has_post(rig, "download.prefs"),
+              "step7 dlset: download.prefs issued to the backend");
+        parlay::Json b = parlay::Json::parse(last_post_body(rig));
+        CHECK(b.find("format") && b.find("format")->asString() == "flac" &&
+                  b.find("user_id") && b.find("user_id")->asInt() == 111,
+              "step7 dlset: prefs body carries user + format");
+    }
+    {
+        // Backend refusal: honest alert, local copy unchanged.
+        // The store file is shared across Rigs, so clear the key
+        // the success case above saved before asserting absence.
+        Rig rig;
+        rig.store.del("dlset:111");
+        rig.d.handleCallback(makeCq("pl:dlset:fmt:flac", -1001, 111));
+        CHECK(has_post(rig, "download.prefs"),
+              "step7 dlset refusal: download.prefs attempted");
+        CHECK(!rig.store.get("dlset:111").has_value(),
+              "step7 dlset refusal: local prefs not saved on refusal");
+    }
+    {
+        Rig rig;
+        rig.d.handleMessage(makeMsg(-1001, 112, "/cleanup"));
+        CHECK(rig.tg.replies.empty() && rig.ipc.posts.empty(),
+              "step7 cleanup: non-sudo denied silently, no post");
+    }
+    {
+        Rig rig;
+        rig.store.sadd("sudoers", "111");
+        rig.ipc.download_cleanup_response =
+            R"({"removed":3,"bytes":12345,"kept":7,"dry_run":true,"idle_hours":2})";
+        rig.d.handleMessage(makeMsg(-1001, 111, "/cleanup preview"));
+        CHECK(has_post(rig, "download.cleanup"),
+              "step7 cleanup: download.cleanup issued");
+        parlay::Json b = parlay::Json::parse(last_post_body(rig));
+        CHECK(b.find("dry_run") && b.find("dry_run")->asBool(),
+              "step7 cleanup preview: dry_run carried");
+        CHECK(!rig.tg.replies.empty() &&
+                  contains(rig.tg.replies[0], "Download Cleanup"),
+              "step7 cleanup: rich/classic card replied");
+    }
+    {
+        Rig rig;
+        rig.ipc.library_stats_response =
+            R"({"cached_songs":42,"cached_bytes":999})";
+        rig.d.handleMessage(makeMsg(111, 111, "/status"));
+        CHECK(has_post(rig, "library.stats"),
+              "step7 status: library.stats issued");
+        CHECK(!rig.tg.replies.empty() &&
+                  contains(rig.tg.replies[0], "database: 42"),
+              "step7 status: real cached count shown");
+    }
     // --- P2. /mix, /volume, /recognize, s-aliases (Package 2) -------------
     const std::string mix_tracks =
         R"({"tracks":[{"id":"yt:mix1","title":"Mix Song One","artist":"Mix Artist","source":"youtube","url":"https://www.youtube.com/watch?v=mix1","duration_sec":200,"duration_str":"3:20"},{"id":"yt:mix2","title":"Mix Song Two","artist":"Mix Artist","source":"youtube","url":"https://www.youtube.com/watch?v=mix2","duration_sec":180,"duration_str":"3:00"}],"source_track":{"id":"yt:seed","title":"Seed Song","source":"youtube"}})";
@@ -4351,6 +4731,7 @@ int main() {
                 "https://example.invalid/default.jpg";
             rig.ipc.play_response = npNoThumb;
             rig.d.handleMessage(makeMsg(-1101, 111, "/play No Thumb Song"));
+        settle_play(rig);
             CHECK(rig.tg.photos.size() == 1 &&
                       rig.tg.photos[0] ==
                           "https://example.invalid/default.jpg",
@@ -4360,6 +4741,7 @@ int main() {
             Rig rig;
             rig.ipc.play_response = npNoThumb;
             rig.d.handleMessage(makeMsg(-1102, 111, "/play No Thumb Song"));
+        settle_play(rig);
             CHECK(rig.tg.photos.empty(),
                   "R2: text card when neither track nor default "
                   "thumbnail exists");
@@ -4371,6 +4753,7 @@ int main() {
             rig.ipc.seedSetting(-1103, "thumbnails", "false");
             rig.ipc.play_response = npNoThumb;
             rig.d.handleMessage(makeMsg(-1103, 111, "/play No Thumb Song"));
+        settle_play(rig);
             CHECK(rig.tg.photos.empty(),
                   "R2: thumbnails-off still forces a text card");
         }
@@ -4381,6 +4764,7 @@ int main() {
             rig.ipc.play_response =
                 R"({"now_playing":{"track":{"id":"t1","title":"Thumb Song","artist":"A","duration_sec":200,"thumbnail":"https://example.invalid/track.jpg"},"position_sec":0,"paused":false}})";
             rig.d.handleMessage(makeMsg(-1104, 111, "/play Thumb Song"));
+        settle_play(rig);
             CHECK(rig.tg.photos.size() == 1 &&
                       rig.tg.photos[0] ==
                           "https://example.invalid/track.jpg",
@@ -4413,22 +4797,41 @@ int main() {
                       contains(rig.tg.replies[0], "<i>Page 1 of 3</i>"),
                   "R4: search page 1 carries the italic Page 1 of 3 "
                   "footer");
+            // paginate_purge_old defaults on (beetube): paging
+            // deletes the old page message and sends the new page
+            // fresh, footer intact.
+            rig.d.handleCallback(makeCq(
+                "pl:search:page:111:2:" +
+                    parlay::ui_texts::queryHash("q"),
+                -1001, 111, 1));
+            CHECK(rig.tg.replies.size() >= 2 &&
+                      contains(rig.tg.replies[1], "<i>Page 2 of 3</i>") &&
+                      rig.tg.deleted.size() == 1,
+                  "R4: search page 2 carries the italic Page 2 of 3 "
+                  "footer (purge: old page deleted)");
+            rig.d.handleCallback(makeCq(
+                "pl:search:page:111:3:" +
+                    parlay::ui_texts::queryHash("q"),
+                -1001, 111, 1));
+            CHECK(rig.tg.replies.size() >= 3 &&
+                      contains(rig.tg.replies[2], "<i>Page 3 of 3</i>"),
+                  "R4: last search page carries the italic Page 3 of "
+                  "3 footer");
+        }
+        {
+            // Purge off: paging edits the same message in place.
+            Rig rig;
+            rig.ipc.seedSetting(-1001, "paginate_purge_old", "false");
+            rig.ipc.search_response = searchJson(25);
+            rig.d.handleMessage(makeMsg(-1001, 111, "/search q"));
             rig.d.handleCallback(makeCq(
                 "pl:search:page:111:2:" +
                     parlay::ui_texts::queryHash("q"),
                 -1001, 111, 1));
             CHECK(!rig.tg.edits.empty() &&
-                      contains(rig.tg.edits[0].text, "<i>Page 2 of 3</i>"),
-                  "R4: search page 2 carries the italic Page 2 of 3 "
-                  "footer");
-            rig.d.handleCallback(makeCq(
-                "pl:search:page:111:3:" +
-                    parlay::ui_texts::queryHash("q"),
-                -1001, 111, 1));
-            CHECK(rig.tg.edits.size() >= 2 &&
-                      contains(rig.tg.edits[1].text, "<i>Page 3 of 3</i>"),
-                  "R4: last search page carries the italic Page 3 of "
-                  "3 footer");
+                      contains(rig.tg.edits[0].text, "<i>Page 2 of 3</i>") &&
+                      rig.tg.deleted.empty(),
+                  "R4: purge off edits search page 2 in place");
         }
         {
             Rig rig;
@@ -4482,6 +4885,7 @@ int main() {
         rig.ipc.download_error = "Track is not available yet";
         rig.d.handleMessage(
             makeMsg(-1121, 111, "/download some song"));
+        settle_download(rig);
         CHECK(!rig.tg.edits.empty() &&
                   contains(rig.tg.edits[0].text, "not available"),
               "R6: not-available failure renders the retry card");
@@ -4505,11 +4909,11 @@ int main() {
         size_t edits_before = rig.tg.edits.size();
         rig.d.handleCallback(
             makeCq("pl:dl:retry:" + run, -1121, 111, 1));
-        CHECK(rig.tg.toasts.size() == 1 &&
-                  rig.tg.toasts[0].text ==
+        CHECK(rig.tg.toasts.size() == 2 &&
+                  rig.tg.toasts[1].text ==
                       "Track is still being processed. Please try "
                       "again later" &&
-                  !rig.tg.toasts[0].alert,
+                  !rig.tg.toasts[1].alert,
               "R6: still-unavailable tap answers the non-alert "
               "still-processing toast");
         CHECK(rig.tg.edits.size() == edits_before,
@@ -4536,6 +4940,7 @@ int main() {
         rig.ipc.download_error = "YouTube lookup failed";
         rig.d.handleMessage(
             makeMsg(-1121, 111, "/download some song"));
+        settle_download(rig);
         CHECK(!rig.tg.edits.empty() &&
                   contains(rig.tg.edits[0].text, "Download failed") &&
                   (rig.tg.edit_markups.empty() ||
@@ -4579,6 +4984,59 @@ int main() {
               "R7: np inline result carries no deep-link button");
     }
 
+
+    {
+        // TODO1-D: moderation warn x3 -> kick, notes/filters plain
+        // text, welcome toggle, lang 13, inbox link, callback dedupe.
+        Rig rig;
+        rig.tg.admins = {111, 112, 113, 114, 115, 116};
+        auto replyMsg = [](const std::string& text, int64_t target) {
+            parlay::TgMessage m = makeMsg(-1001, 111, text);
+            m.has_reply_to = true;
+            m.reply_to_message_id = 50;
+            m.reply_from_id = target;
+            return m;
+        };
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        rig.d.handleMessage(replyMsg("/warn spam", 222));
+        CHECK(!rig.tg.member_status_calls.empty() &&
+                  rig.tg.member_status_calls.back() == "kick:-1001:222",
+              "D: third warn kicks");
+        { auto m = replyMsg("/ban 1h", 333); m.chat.id = -2005; m.from.id = 116;
+          rig.d.handleMessage(m); }
+        CHECK(rig.tg.member_status_calls.back() == "ban:-2005:333",
+              "D: ban by reply");
+        rig.d.handleMessage(makeMsg(-2001, 112, "/save rules Be nice"));
+        rig.d.handleMessage(makeMsg(-2001, 444, "#rules"));
+        CHECK(contains(rig.tg.replies.back(), "Be nice"),
+              "D: #note trigger replies");
+        rig.d.handleMessage(makeMsg(-2002, 113, "/filter hello Hi there"));
+        rig.d.handleMessage(makeMsg(-2002, 444, "well hello everyone"));
+        CHECK(contains(rig.tg.replies.back(), "Hi there"),
+              "D: keyword filter auto-reply");
+        rig.d.handleMessage(makeMsg(-2003, 114, "/welcome on"));
+        CHECK(contains(rig.tg.replies.back(), "Welcome on"),
+              "D: welcome toggle");
+        rig.d.handleMessage(makeMsg(-2004, 115, "/lang"));
+        CHECK(contains(rig.tg.replies.back(), "hi") &&
+                  contains(rig.tg.replies.back(), "zh"),
+              "D: lang lists 13 locales");
+        parlay::TgMessage dm = makeMsg(555, 555, "/inbox");
+        dm.chat.type = "private";
+        rig.d.handleMessage(dm);
+        CHECK(contains(rig.tg.replies.back(), "start=inbox_"),
+              "D: inbox link minted");
+        parlay::TgCallbackQuery cq;
+        cq.id = "1"; cq.chat_id = -1001; cq.from.id = 444;
+        cq.data = "pl:noop:x"; cq.has_message = true; cq.message_id = 9;
+        size_t toasts_before = rig.tg.toasts.size();
+        rig.d.handleCallback(cq);
+        rig.d.handleCallback(cq);  // identical tap inside 800ms
+        CHECK(rig.tg.toasts.size() > toasts_before &&
+                  contains(rig.tg.toasts.back().text, "Slow down"),
+              "D: callback dedupe drops double tap");
+    }
 
     std::filesystem::remove_all("/tmp/parlay-dispatcher-test");
     if (failures == 0) {

@@ -1,5 +1,11 @@
 # Parlay — REMAINING.md (source of truth)
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 > **Superseded note (2026-11-03, Phase 3):** this file was the
 > source of truth for the **old** 12-service topology (Phase 7
 > verification: 717 tests across 12 services, Mongo/Redis store,

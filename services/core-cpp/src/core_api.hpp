@@ -18,7 +18,7 @@
 //
 // POST /v1/join is the IPC action vc.join (contracts/ipc.json), so it
 // uses the IPC envelope instead of the flat GUI shape:
-//   POST /v1/join  {"chat_id":<id>}  + X-Parlay-Token when configured
+//   POST /v1/join  {"chat_id":<id>}  + X-Parlay-Token
 //     200 {"ok":true,"data":{"joined":true,"chat_id":<id>,
 //         "now_playing":{...}|null}} — the core's TDLib backend joined
 //         the chat's voice call (authorize -> createOffer ->
@@ -29,7 +29,7 @@
 //         (no session/credentials, no .so, TDLib/ntgcalls error).
 //         joined:true is NEVER reported without a real join.
 //     400 bad/missing chat_id; 401 missing or wrong X-Parlay-Token
-//         (only when a token is configured); 405 non-POST.
+//         (an unconfigured token disables the route); 405 non-POST.
 // The vc-ts / vc-rust engines call this endpoint from their join():
 // they hold no MTProto client and must never claim a join the core
 // did not make.
@@ -49,8 +49,7 @@
 //         backend mute/unmute failed. muted:true is NEVER reported
 //         without a real backend mute.
 //     400 bad/missing chat_id, or "muted" present but not a boolean;
-//     401 missing or wrong X-Parlay-Token (only when a token is
-//     configured); 405 non-POST.
+//     401 missing or wrong X-Parlay-Token; 405 non-POST.
 //
 // VcStateProvider is the seam between these endpoints and the engines:
 // the production provider asks the Dispatcher (vcGet with engine
@@ -100,22 +99,30 @@ public:
         error = "voice mute not available on this provider";
         return false;
     }
+    // TODO1-D MiniApp chat: op history|send|delete|react|read|
+    // members|ban|unban|dm with flat JSON args (Dispatcher::apiChat).
+    virtual bool chatOp(const std::string&, const Json&, Json&,
+                        std::string& error) {
+        error = "chat not available on this provider";
+        return false;
+    }
 };
 
 class CoreApi {
 public:
-    // parlay_token: when non-empty, POST /v1/join and POST /v1/mute
-    // require the X-Parlay-Token header to match (the IPC auth
-    // rule); the read-only GET endpoints stay public. Empty = no
-    // check (the core warns at startup when PARLAY_TOKEN is unset).
+    // Only /healthz is public. Configure a service token for the
+    // remaining loopback routes. The Mini App must use the gateway,
+    // which handles user identity and room authorization.
     explicit CoreApi(VcStateProvider& provider,
                      std::string parlay_token = "")
         : provider_(provider), parlay_token_(std::move(parlay_token)) {}
     HttpResponse handle(const HttpRequest& req) const;
 
 private:
+    bool authenticated(const HttpRequest& req) const;
     HttpResponse handleJoin(const HttpRequest& req) const;
     HttpResponse handleMute(const HttpRequest& req) const;
+    HttpResponse handleChat(const HttpRequest& req) const;
 
     VcStateProvider& provider_;
     std::string parlay_token_;

@@ -1,5 +1,6 @@
 // dispatcher.cpp — part 1: routing, permissions, helpers, background loops.
 #include "dispatcher.hpp"
+#include "stream_stats_card.hpp"
 
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -13,15 +14,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <sstream>
 
 #include "scram.hpp"  // base64Encode (TDLib `bytes` fields are base64)
 #include "rich_message.hpp"  // Rich Messages engine (TDLib only)
+#include "rich_ui.hpp"       // production rich cards (tables/details/badges)
 #include "telemetry.hpp"
+#include "locales.hpp"
 
 namespace parlay {
 namespace {
@@ -325,7 +330,7 @@ void Dispatcher::registerCommands() {
         routes_.push_back({std::move(cmds), scope, perm, std::move(fn)});
     };
     // Playback / queue (NoxBeats cmd/play.cpp, playback.cpp, queue_ops.cpp).
-    add({"play", "playforce", "vplay", "vplayforce"}, Scope::Group,
+    add({"play", "playforce", "playnext", "vplay", "vplayforce"}, Scope::Group,
         Perm::Everyone, [this](const CommandContext& c) { onPlay(c); });
     add({"mix"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onMix(c); });
@@ -333,6 +338,10 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onPlayPlaylist(c); });
     add({"skip", "next"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onSkip(c); });
+    add({"previous", "prev", "back"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onPrevious(c); });
+    add({"request", "vote"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onRequestVote(c); });
     add({"autoplay-skip", "askip"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onAutoplaySkip(c); });
     add({"pause"}, Scope::Group, Perm::Everyone,
@@ -373,6 +382,11 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onReplay(c); });
     add({"player"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onPlayer(c); });
+    // Listen rooms (step 4): personal in DM, group room in groups.
+    add({"room"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onRoom(c); });
+    add({"rooms"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onRooms(c); });
     add({"lyrics", "lyric"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onLyrics(c); });
     add({"recognize"}, Scope::Any, Perm::Everyone,
@@ -380,6 +394,8 @@ void Dispatcher::registerCommands() {
     // Search / download / radio / share / engine.
     add({"search"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onSearch(c); });
+    add({"genre", "genres"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onGenre(c); });
     add({"download"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onDownload(c); });
     add({"radio"}, Scope::Any, Perm::Everyone,
@@ -430,8 +446,31 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onNow(c); });
     add({"repo"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onRepo(c); });
+    // Step 5: Compass (Parlay companion command).
+    add({"compass"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onCompass(c); });
     add({"download-settings"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onDownloadSettings(c); });
+    // ML companion (step 6): recommendations + taste prefs. Any
+    // scope: DM recs render the same card; Play needs a group.
+    add({"mood", "recs"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onMood(c); });
+    add({"never"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onNever(c); });
+    add({"anchor"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onAnchor(c); });
+    add({"adventurous"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onAdventurous(c); });
+    add({"why"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onWhy(c); });
+    add({"digest"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onDigest(c); });
+    add({"journal"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onJournal(c); });
+    add({"feellike"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onFeelLike(c); });
+    add({"listen"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onListenTo(c); });
     // Settings / chat settings / autoplay / channel play.
     add({"start"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStart(c); });
@@ -461,8 +500,18 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onChannelplay(c); });
     add({"userbot"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onUserbot(c); });
+    // Assistant pool fleet commands (TODO1-B, TgMusicBot devs.go).
+    add({"clearass", "clearassistants"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onClearAss(c); });
+    add({"leaveall"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onLeaveAll(c); });
     add({"join"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onJoin(c); });
+    // Live voice (unification step 3): Gemini Live in the VC.
+    add({"live"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onLive(c); });
+    add({"tem"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onTem(c); });
     // Admin / sudo / broadcast / tools.
     add({"auth", "unauth"}, Scope::Group, Perm::Everyone,
         [this](const CommandContext& c) { onAuth(c); });
@@ -482,6 +531,10 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onActiveVc(c); });
     add({"broadcast"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onBroadcast(c); });
+    // TgMusicBot load.go stop_gcast/stop_broadcast: stop a running
+    // broadcast by command, not only by its cancel button.
+    add({"stop_gcast", "stop_broadcast"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onStopBroadcast(c); });
     add({"maintenance"}, Scope::Any, Perm::Owner,
         [this](const CommandContext& c) { onMaintenance(c); });
     add({"autoleave"}, Scope::Any, Perm::Sudo,
@@ -498,6 +551,8 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onPing(c); });
     add({"stats"}, Scope::Any, Perm::Everyone,
         [this](const CommandContext& c) { onStats(c); });
+    add({"streamstats"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onStreamStats(c); });
     add({"eval", "ev", "sh", "exec"}, Scope::Any, Perm::Owner,
         [this](const CommandContext& c) { onEval(c); });
     add({"logs"}, Scope::Any, Perm::Sudo,
@@ -514,6 +569,64 @@ void Dispatcher::registerCommands() {
         [this](const CommandContext& c) { onScan(c); });
     add({"sharescan"}, Scope::Any, Perm::Sudo,
         [this](const CommandContext& c) { onShareScan(c); });
+    // Step 7: idle-download cleanup (TgMusicBot/Navidrome-bot).
+    add({"cleanup"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onCleanup(c); });
+    // Soulseek PM forwarding (music-bot soulseek_chat.py):
+    // operator-only, DM surface.
+    add({"chat"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onSoulseekChat(c); });
+    // Port group B (items 11-16): NetEase QR login, cache chat,
+    // library browse/maintain/retag, cross-service resolve,
+    // upload/import intake.
+    add({"nelogin"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onNelogin(c); });
+    add({"setcachechat"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onSetCacheChat(c); });
+    add({"library"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onLibrary(c); });
+    add({"maintain"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onMaintain(c); });
+    add({"retag"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onRetag(c); });
+    add({"resolve"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onResolve(c); });
+    add({"upload"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onUpload(c); });
+    add({"import"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onImport(c); });
+    // TODO1 group D: moderation, welcome/notes/filters, chatbot,
+    // inbox, thread voting, anti-spam, companion, programme, guest.
+    add({"warn", "warnings", "resetwarn", "ban", "unban", "kick",
+         "promote", "demote", "pin", "unpin", "purge"},
+        Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onModeration(c); });
+    add({"welcome"}, Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onWelcome(c); });
+    add({"save", "get", "notes", "clearnote"}, Scope::Group,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onNotes(c); });
+    add({"filter", "filters", "stopfilter", "clearfilters"},
+        Scope::Group, Perm::Everyone,
+        [this](const CommandContext& c) { onFilters(c); });
+    add({"chatbot", "gchatbot", "resetbot", "clearchat"}, Scope::Any,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onChatbot(c); });
+    add({"inbox", "myinbox"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onInbox(c); });
+    add({"votechat"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onVoteChat(c); });
+    add({"antispam"}, Scope::Any, Perm::Sudo,
+        [this](const CommandContext& c) { onAntispam(c); });
+    add({"skippage", "magic", "profanity", "addwhitelist",
+         "rmwhitelist", "listwhitelist"},
+        Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onCompanion(c); });
+    add({"programme", "program", "podcast"}, Scope::Any,
+        Perm::Everyone,
+        [this](const CommandContext& c) { onProgramme(c); });
+    add({"guest"}, Scope::Any, Perm::Everyone,
+        [this](const CommandContext& c) { onGuest(c); });
     // RTMP.
     add({"setrtmp"}, Scope::Private, Perm::Everyone,
         [this](const CommandContext& c) { onSetRtmp(c); });
@@ -564,8 +677,22 @@ void Dispatcher::registerCommands() {
         // success message suppressed (see silent_aliases_).
         {"splay", "play"}, {"sskip", "skip"}, {"sstop", "stop"},
         {"spause", "pause"}, {"sresume", "resume"},
+        {"sp", "play"}, {"sfplay", "playforce"}, {"sfp", "playforce"},
+        {"svplay", "vplay"}, {"sv", "vplay"}, {"sfvplay", "vplayforce"},
+        {"sfvp", "vplayforce"}, {"smute", "mute"}, {"sunmute", "unmute"},
+        {"send", "stop"}, {"sseek", "seek"}, {"sloop", "loop"},
+        {"sremove", "remove"}, {"smix", "mix"}, {"squeue", "queue"},
+        {"fp", "playforce"}, {"fvp", "vplayforce"}, {"v", "vplay"},
+        {"av", "activevc"}, {"active_vc", "activevc"},
+        {"auths", "authlist"}, {"rmauth", "unauth"},
+        {"authorize", "auth"}, {"authusers", "authlist"},
+        {"delauthuser", "unauth"}, {"setting", "settings"},
+        {"plistinfo", "playlistinfo"}, {"source", "repo"},
     };
-    silent_aliases_ = {"splay", "sskip", "sstop", "spause", "sresume"};
+    silent_aliases_ = {"splay", "sskip", "sstop", "spause", "sresume",
+                       "sp", "sfplay", "sfp", "svplay", "sv", "sfvplay",
+                       "sfvp", "smute", "sunmute", "send", "sseek",
+                       "sloop", "sremove", "smix", "squeue"};
     // c-commands (NoxBeats channel_commands()): name -> (base, is_play).
     channel_cmds_ = {
         {"cplay", {"play", true}}, {"vcplay", {"vplay", true}},
@@ -594,7 +721,7 @@ void Dispatcher::registerCommands() {
 
 bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
     if (!msg.has_media || msg.chat.type != "private") return false;
-    auto target = store_.get("sharetarget:" + std::to_string(msg.from.id));
+    auto target = store_.getExpiring("sharetarget:" + std::to_string(msg.from.id));
     if (!target) return false;
     int64_t target_id = 0;
     try {
@@ -606,7 +733,14 @@ bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
     CommandContext ctx;
     ctx.message = msg;
     ctx.command = "share";
-    if (store_.sismember("shareblocked", std::to_string(msg.from.id))) {
+    // Block store (feel-me blacklist, audit 2026-12-13 item 26):
+    // a report blocks the (reporter, reported) pair; the legacy
+    // global shareblocked set is still honoured for blocks
+    // recorded before the pair store existed.
+    if (store_.sismember("shareblocked", std::to_string(msg.from.id)) ||
+        store_.sismember("shareblockpair",
+                         std::to_string(target_id) + ":" +
+                             std::to_string(msg.from.id))) {
         replyHtml(ctx, ui_texts::fmt(
                            ui_texts::kShareBlocked,
                            {{"name", ui_texts::htmlEscape(
@@ -631,6 +765,12 @@ bool Dispatcher::forwardShareMedia(const TgMessage& msg) {
         ok = tg_.forwardMessage(target_id, msg.chat.id, msg.message_id);
     }
     if (ok) {
+        // feel-me LOG history row (item 26).
+        store_.sadd("sharehist",
+                    "log:" + std::to_string(msg.from.id) + ":" +
+                        std::to_string(target_id) + ":" +
+                        std::to_string(msg.message_id) + ":" +
+                        msg.media_file_unique_id);
         store_.del("sharetarget:" + std::to_string(msg.from.id));
         replyHtml(ctx, ui_texts::kShareSent);
     } else {
@@ -672,6 +812,27 @@ static void emitDispatchToIpc(int64_t total_us, int64_t dispatch_to_post_us,
     telemetry::emit("t_dispatch_to_ipc", total_us, f);
 }
 
+// Template substitution for the start/help/stopped cards. These were
+// sent raw, so "{user}"/"{support}" rendered literally on the phone.
+std::string Dispatcher::startPmText(const TgUser& user) const {
+    std::string name = user.first_name.empty() ? "there" : user.first_name;
+    return ui_texts::fmt(ui_texts::kStartPm,
+                         {{"user", ui_texts::htmlEscape(name)},
+                          {"bot", ui_texts::htmlEscape(bot_username_)}});
+}
+std::string Dispatcher::helpMenuText() const {
+    std::string support = cfg_.support_url.empty()
+                              ? "https://t.me/" + bot_username_
+                              : cfg_.support_url;
+    return ui_texts::fmt(ui_texts::kHelpMenu, {{"support", support}});
+}
+std::string Dispatcher::stoppedCardText(const TgCallbackQuery& cq) const {
+    std::string name = displayName(cq.from);
+    if (name.empty() || name == "0") name = "you";
+    return ui_texts::fmt(ui_texts::kStoppedCard,
+                         {{"user", ui_texts::htmlEscape(name)}});
+}
+
 void Dispatcher::handleMessage(const TgMessage& msg) {
     // Phase 1 telemetry: command receipt. The routing CommandContext
     // below carries this into the handlers; t_dispatch_to_ipc
@@ -697,18 +858,37 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 replyKb(ctx, ui_texts::kBotAdded,
                         ui_texts::startGroupKeyboard(cfg_.updates_url,
                                                      cfg_.support_url));
-            } else if (u.id == cfg_.owner_id) {
+            } else if (isOwner(u.id)) {
                 CommandContext ctx;
                 ctx.message = msg;
                 ctx.message.message_id = 0;
                 ctx.command = "start";
-                replyHtml(ctx, ui_texts::kOwnerJoined);
+                replyHtml(ctx, ui_texts::fmt(ui_texts::kOwnerJoined, {{"user", ui_texts::htmlEscape(u.first_name)}}));
             } else if (isSudo(u.id)) {
                 CommandContext ctx;
                 ctx.message = msg;
                 ctx.message.message_id = 0;
                 ctx.command = "start";
-                replyHtml(ctx, ui_texts::kSudoJoined);
+                replyHtml(ctx, ui_texts::fmt(ui_texts::kSudoJoined, {{"user", ui_texts::htmlEscape(u.first_name)}}));
+            } else if (!u.is_bot) {
+                // TODO1-D welcome (Parvati): per-chat on/off/custom.
+                auto w = store_.get("welcome:" +
+                                    std::to_string(msg.chat.id));
+                if (w && *w != "off") {
+                    CommandContext ctx;
+                    ctx.message = msg;
+                    ctx.message.message_id = 0;
+                    ctx.command = "welcome";
+                    std::string text = *w == "on"
+                                           ? trChat(msg.chat.id, "welcome")
+                                           : *w;
+                    size_t pos = text.find("{user}");
+                    if (pos != std::string::npos)
+                        text.replace(pos, 6, u.first_name.empty()
+                                                 ? "there"
+                                                 : u.first_name);
+                    reply(ctx, text);
+                }
             }
         }
     }
@@ -774,7 +954,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         CommandContext ctx;
         ctx.message = msg;
         // 1. Download-settings template prompt (§9).
-        if (store_.get("dlset_tpl_pending:" + std::to_string(user))) {
+        if (store_.getExpiring("dlset_tpl_pending:" + std::to_string(user))) {
             store_.del("dlset_tpl_pending:" + std::to_string(user));
             auto cur = store_.get("dlset:" + std::to_string(user));
             std::string fmt_v = "mp3", yt_v = "0", tpl_v = text0;
@@ -782,6 +962,13 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 std::istringstream in(*cur);
                 std::getline(in, fmt_v);
                 std::getline(in, yt_v);
+            }
+            std::string prefs_err;
+            if (!syncDownloadPrefs(user, fmt_v, yt_v == "1", tpl_v,
+                                   prefs_err)) {
+                ctx.command = "download-settings";
+                reply(ctx, "Could not save the template — " + prefs_err);
+                return;
             }
             store_.set("dlset:" + std::to_string(user),
                        fmt_v + "\n" + yt_v + "\n" + tpl_v);
@@ -794,7 +981,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         }
         // 2. Share feedback text (§22): forward to the original
         // sender as a reply to the shared audio.
-        auto fb = store_.get("sharefb:" + std::to_string(user));
+        auto fb = store_.getExpiring("sharefb:" + std::to_string(user));
         if (fb) {
             std::string sender, msg_id, fuid;
             {
@@ -824,10 +1011,23 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 replyHtml(ctx, ui_texts::kShareFeedbackSent);
                 return;
             }
-            // No dedup (ruling 8): no feedback store/endpoint exists,
-            // so feedback is sent every time — never "already sent".
-            // Dedup is future work; kShareFeedbackAlready is kept in
-            // ui_texts.hpp for it.
+            // Dedup + block (feel-me history/blacklist, item 26):
+            // one feedback per (recipient, sender, message, file);
+            // a sender who reported/blocked this recipient gets
+            // no feedback from them.
+            std::string hist = "feedback:" + std::to_string(user) +
+                               ":" + sender + ":" + msg_id + ":" + fuid;
+            if (store_.sismember("sharehist", hist)) {
+                replyHtml(ctx, ui_texts::kShareFeedbackAlready);
+                return;
+            }
+            if (store_.sismember("shareblocked",
+                                 std::to_string(user)) ||
+                store_.sismember("shareblockpair",
+                                 sender + ":" + std::to_string(user))) {
+                replyHtml(ctx, ui_texts::kShareFeedbackBlocked);
+                return;
+            }
             std::string err;
             std::string fwd = "Feedback from " +
                               ui_texts::htmlEscape(
@@ -838,11 +1038,15 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 reply(ctx, "Could not send the feedback: " + err);
                 return;
             }
+            // Record only after a successful send, so a failed
+            // delivery can be retried (feel-me set_history after
+            // the relay).
+            store_.sadd("sharehist", hist);
             replyHtml(ctx, ui_texts::kShareFeedbackSent);
             return;
         }
         // 3. A pending share target that got text instead of music.
-        if (store_.get("sharetarget:" + std::to_string(user))) {
+        if (store_.getExpiring("sharetarget:" + std::to_string(user))) {
             if (lowerStr(trim(text0)) == "cancel") {
                 store_.del("sharetarget:" + std::to_string(user));
                 reply(ctx, "Sharing cancelled.");
@@ -875,13 +1079,110 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
                 ui_texts::deleteConfirmKeyboard(path));
         return;
     }
+    // Soulseek PM reply: a DM reply to a forwarded Soulseek
+    // message goes back to that peer. handled=false (not a
+    // forwarded message) falls through to the start card.
+    if (msg.chat.type == "private" && msg.has_reply_to &&
+        msg.reply_to_message_id != 0 && !trim(text0).empty() &&
+        text0.front() != '/') {
+        IpcResult r = ipc_.post(
+            "soulseek.chat.reply",
+            Json::objectOf(
+                {{"user_id", Json(msg.from.id)},
+                 {"reply_to_message_id",
+                  Json(msg.reply_to_message_id)},
+                 {"text", Json(text0)}}),
+            15);
+        const Json* handled =
+            r.ok ? r.data.find("handled") : nullptr;
+        if (handled && handled->asBool()) {
+            CommandContext ctx;
+            ctx.message = msg;
+            ctx.command = "chat";
+            const Json* sent = r.data.find("sent");
+            if (sent && sent->asBool()) {
+                const Json* un = r.data.find("username");
+                replyHtml(ctx, "Sent to <b>" +
+                                   ui_texts::htmlEscape(
+                                       un ? un->asString() : "") +
+                                   "</b> on Soulseek.");
+            } else {
+                const Json* e = r.data.find("error");
+                replyHtml(ctx,
+                          "<b>Could not send that Soulseek "
+                          "message.</b>\n" +
+                              ui_texts::htmlEscape(
+                                  e ? e->asString()
+                                    : "unknown error"));
+            }
+            return;
+        }
+    }
+    // TODO1-D DM plain text: daslui vote submission (Spotify link
+    // -> voting chat/thread card) and the AI chatbot, before the
+    // start-card fallback.
+    if (msg.chat.type == "private" && !text0.empty() &&
+        text0.front() != '/') {
+        if (auto vc = store_.get("votechat");
+            vc && text0.find("open.spotify.com/track/") !=
+                      std::string::npos) {
+            size_t a = text0.find("open.spotify.com/track/") + 23;
+            std::string tid;
+            for (size_t i = a; i < text0.size() &&
+                               (std::isalnum((unsigned char)text0[i]));
+                 ++i)
+                tid += text0[i];
+            int64_t vchat = 0, vthread = 0;
+            size_t colon = vc->find(':');
+            try {
+                vchat = std::stoll(vc->substr(0, colon));
+                if (colon != std::string::npos)
+                    vthread = std::stoll(vc->substr(colon + 1));
+            } catch (...) {
+            }
+            if (!tid.empty() && vchat != 0) {
+                store_.set("vote:spotify:" + tid, std::to_string(vchat));
+                InlineKeyboard kb = {{
+                    InlineButton::callback(
+                        "Accept", "pl:vote:approve:spotify:" + tid,
+                        ButtonStyle::Success),
+                    InlineButton::callback(
+                        "Decline", "pl:vote:decline:spotify:" + tid,
+                        ButtonStyle::Danger),
+                }};
+                std::string err;
+                int64_t sent = tg_.sendMessageHtmlThread(
+                    vchat,
+                    "Vote: queue this track?\nhttps://open.spotify.com/track/" +
+                        tid + "\nRequested by " +
+                        ui_texts::htmlEscape(displayName(msg.from)),
+                    kb, vthread, &err);
+                CommandContext ctx;
+                ctx.message = msg;
+                ctx.command = "votechat";
+                reply(ctx, sent > 0
+                               ? "Sent to the voting chat — first "
+                                 "voter decides."
+                               : "Could not post to the voting chat: " +
+                                     err);
+                return;
+            }
+        }
+        if (handleChatbotText(msg)) return;
+    }
+    // TODO1-D plain group text: #notes, keyword filters, addressed
+    // chatbot (needs admin/privacy-off for plain text to arrive).
+    if ((msg.chat.type == "group" || msg.chat.type == "supergroup") &&
+        !text0.empty() && text0.front() != '/') {
+        if (handlePlainGroupText(msg)) return;
+    }
     // In a DM, any non-command text gets the start card (§2, Tina).
     if (msg.chat.type == "private" &&
         (text0.empty() || text0.front() != '/')) {
         CommandContext ctx;
         ctx.message = msg;
         ctx.command = "start";
-        replyKb(ctx, ui_texts::kStartPm,
+        replyKb(ctx, startPmText(msg.from),
                 ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                           cfg_.support_url,
                                           cfg_.source_url));
@@ -916,7 +1217,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
             ctx.message = msg;
             if (label == "Music") {
                 ctx.command = "start";
-                replyKb(ctx, ui_texts::kStartPm,
+                replyKb(ctx, startPmText(msg.from),
                         ui_texts::startPmKeyboard(
                             bot_username_, cfg_.updates_url,
                             cfg_.support_url, cfg_.source_url));
@@ -963,18 +1264,34 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         ctx.silent_success = silent_aliases_.count(cmd) > 0;
     }
 
-    if (!chatAllowed(msg.chat.id)) {
-        reply(ctx, "This chat is not allowed to use Parlay.");
-        return;
-    }
-    if (!checkRateLimit(ctx)) return;
-
     for (const auto& r : routes_) {
         if (std::find(r.cmds.begin(), r.cmds.end(), ctx.command) ==
             r.cmds.end())
             continue;
-        if (r.scope == Scope::Group && !isGroup(ctx)) continue;
-        if (r.scope == Scope::Private && !isPrivate(ctx)) continue;
+        // Served chats/users (port group A item 7 — Yukki stats.go
+        // ServedChats/ServedUsers, recorded on served interactions in
+        // start.go/ping.go/helpers.go): every dispatched command marks
+        // its chat and user as served, not only /start. Private chats
+        // count as users, group/supergroup/channel as chats.
+        if (msg.chat.type == "private") {
+            if (msg.from.id != 0)
+                store_.sadd("users", std::to_string(msg.from.id));
+        } else {
+            store_.sadd("chats", std::to_string(msg.chat.id));
+            if (msg.from.id != 0)
+                store_.sadd("users", std::to_string(msg.from.id));
+        }
+        if (!chatAllowed(msg.chat.id)) {
+            reply(ctx, "This chat is not allowed to use Parlay.");
+            return;
+        }
+        if (!checkRateLimit(ctx)) return;
+        // All commands everywhere (user order 2026-12-11): no
+        // DM-only or group-only scopes. Every registered command
+        // dispatches in DM and group alike; handlers that need a
+        // voice chat answer honestly at that point, never silent,
+        // never a DM-pointer refusal. r.scope is kept as metadata
+        // for help text only.
         // Perm gates fail silently (NoxBeats dispatch_message).
         if (r.perm == Perm::Sudo && !isSudo(msg.from.id)) return;
         if (r.perm == Perm::Owner && !isOwner(msg.from.id)) return;
@@ -996,7 +1313,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         // Maintenance: only sudo passes.
         if (maintenanceOn() && !isSudo(msg.from.id)) {
             auto reason = store_.get("maint_reason");
-            std::string text = ui_texts::kMaintUser;
+            std::string text = ui_texts::fmt(ui_texts::kMaintUser, {{"reason", ""}});
             if (reason && !reason->empty())
                 text += "\n" +
                         ui_texts::fmt(ui_texts::kMaintReasonLine,
@@ -1029,13 +1346,7 @@ void Dispatcher::handleMessage(const TgMessage& msg) {
         }
         return;  // first match wins
     }
-    // Unknown command: the refined §3 reply (row C92) — the command
-    // doesn't exist, use /help. Never silent, never a crash. The
-    // typed command is user input: escape it so a '<' in it cannot
-    // become a tag the Rich validator rejects.
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kUnknownCommand,
-                                 {{"command", ui_texts::htmlEscape(
-                                                 "/" + ctx.command)}}));
+    // No registered route: an unknown slash command receives no response.
 }
 
 // --- permissions -----------------------------------------------------------
@@ -1147,6 +1458,7 @@ bool Dispatcher::checkRateLimit(const CommandContext& ctx) {
                              ? "Rate limit exceeded, try again shortly."
                              : d.reason;
     reply(ctx, reason);
+    noteRateDenial(ctx);  // TODO1-D anti-spam escalation
     return false;
 }
 
@@ -1199,6 +1511,12 @@ ui_texts::ChatSettings parseSettingsJson(const Json& settings) {
         s.paginate_purge_old = v->asBool(s.paginate_purge_old);
     if ((v = settings.find("chat_music_download")) != nullptr)
         s.chat_music_download = v->asBool(s.chat_music_download);
+    if ((v = settings.find("transport")) != nullptr && v->isString())
+        s.transport = v->asString();
+    if ((v = settings.find("autoplay_source")) != nullptr && v->isString())
+        s.autoplay_source = v->asString();
+    if ((v = settings.find("hourly_picks")) != nullptr)
+        s.hourly_picks = v->asBool(s.hourly_picks);
     return s;
 }
 
@@ -1220,6 +1538,9 @@ void applySettingKey(ui_texts::ChatSettings& s, const std::string& key,
     else if (key == "language" && value.isString()) s.language = value.asString();
     else if (key == "paginate_purge_old") s.paginate_purge_old = value.asBool(s.paginate_purge_old);
     else if (key == "chat_music_download") s.chat_music_download = value.asBool(s.chat_music_download);
+    else if (key == "transport" && value.isString()) s.transport = value.asString();
+    else if (key == "autoplay_source" && value.isString()) s.autoplay_source = value.asString();
+    else if (key == "hourly_picks") s.hourly_picks = value.asBool(s.hourly_picks);
     // clean_mode has no field: it is derived from clean_delay_min > 0.
 }
 
@@ -1393,15 +1714,37 @@ bool Dispatcher::fetchQuality(int64_t chat_id,
 // before calling this. On a backend failure the screen is the
 // honest load-failure text with a Back button — never a silent
 // no-op, never a dead end.
-void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq) {
+bool Dispatcher::applyQualityLive(int64_t chat_id) {
+    if (!callActive(chat_id)) return true;
+    CommandContext fake;
+    fake.message.chat.id = chat_id;
+    IpcResult r = vcCall(fake, "quality_live",
+                         Json::objectOf({{"chat_id", Json(chat_id)}}));
+    if (!r.ok)
+        std::cerr << "[quality] live apply failed in chat " << chat_id
+                  << ": " << r.error_message << "\n";
+    return r.ok;
+}
+
+void Dispatcher::renderQualityScreen(const TgCallbackQuery& cq,
+                                     int from_page) {
     ui_texts::QualityInfo q;
     if (!fetchQuality(cq.chat_id, q)) {
         editCbCard(cq, ui_texts::kQualityLoadFailed,
-                   ui_texts::qualityBackKeyboard());
+                   ui_texts::qualityBackKeyboard(from_page));
         return;
     }
+    auto card = rich_ui::qualityCard(
+        q, ui_texts::settingsQualityKeyboard(q, from_page),
+        ui_texts::qualityCardText(q));
+    if (card.ok) {
+        std::string err;
+        if (tg_.editRichMessage(cq.chat_id, cq.message_id,
+                                card.message, card.keyboard, &err))
+            return;
+    }
     editCbCard(cq, ui_texts::qualityCardText(q),
-               ui_texts::settingsQualityKeyboard(q));
+               ui_texts::settingsQualityKeyboard(q, from_page));
 }
 
 // --- per-chat runtime fields (NOT settings) ------------------------------
@@ -1470,13 +1813,16 @@ int64_t Dispatcher::vcTarget(const CommandContext& ctx) const {
 // can send built RichMessages through tg_ without downcasting.
 int64_t TelegramSender::sendRichMessage(int64_t chat_id,
                                         const rich::RichMessage& msg,
-                                        const Json& reply_markup,
+                                        const InlineKeyboard& kb,
                                         int64_t reply_to,
-                                        std::string* error_out) {
-    (void)chat_id;
+                                        std::string* error_out,
+                                        const std::string& classic_fallback) {
     (void)msg;
-    (void)reply_markup;
-    (void)reply_to;
+    // Non-production senders (test fakes) record the classic
+    // equivalent; the production sender overrides with the rich path.
+    if (!classic_fallback.empty())
+        return sendMessageHtml(chat_id, classic_fallback, kb, reply_to,
+                               error_out);
     if (error_out)
         *error_out = "rich messages are not supported by this sender";
     return -1;
@@ -1495,8 +1841,76 @@ int64_t Dispatcher::reply(const CommandContext& ctx, const std::string& text) {
     return id;
 }
 
+namespace {
+// Clean error card parts shared by replyError (fresh reply) and
+// editPlayStatusError (edit the /play emoji ack in place).
+void errorCardParts(const IpcResult& r, std::string& title,
+                    std::string& reason) {
+    // Clean user-facing card; raw engine text lives in Details.
+    std::string msg = r.error_message;
+    std::transform(msg.begin(), msg.end(), msg.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    title = "Something went wrong";
+    reason = "That did not work just now. Try again in a moment.";
+    if (msg.find("resolve") != std::string::npos ||
+        msg.find("youtube") != std::string::npos ||
+        msg.find("metadata only") != std::string::npos ||
+        msg.find("no verified audio") != std::string::npos ||
+        msg.find("not playable") != std::string::npos) {
+        title = "Could not play that";
+        reason =
+            "I could not get a playable stream for that track. "
+            "Try another song, or send a direct link.";
+    } else if (msg.find("not in call") != std::string::npos ||
+               msg.find("no active") != std::string::npos ||
+               msg.find("nothing playing") != std::string::npos) {
+        title = "Nothing playing";
+        reason = "Start a voice chat and send /play <song> first.";
+    } else if (msg.find("deadline") != std::string::npos ||
+               msg.find("timed out") != std::string::npos ||
+               msg.find("timeout") != std::string::npos) {
+        title = "Taking too long";
+        reason = "That took too long to start. Try /play again.";
+    } else if (msg.find("unavailable") != std::string::npos ||
+               msg.find("not configured") != std::string::npos) {
+        title = "Not available";
+        reason = "That source is not available right now. "
+                 "Try another song or source.";
+    }
+}
+}  // namespace
+
 void Dispatcher::replyError(const CommandContext& ctx, const IpcResult& r) {
-    reply(ctx, "Service error (" + r.error_code + "): " + r.error_message);
+    std::string title, reason;
+    errorCardParts(r, title, reason);
+    std::string classic = "<b>" + title + "</b>\n\n" + reason;
+    replyRich(ctx, rich_ui::errorCard(title, reason, "", classic));
+}
+
+bool Dispatcher::editPlayStatusError(int64_t chat, int64_t status_id,
+                                     const IpcResult& r) {
+    last_voice_error_[chat] = {r.error_message,
+                               (int64_t)std::time(nullptr)};
+    std::string title, reason;
+    errorCardParts(r, title, reason);
+    std::string classic = "<b>" + title + "</b>\n\n" + reason;
+    rich_ui::RichCard card = rich_ui::errorCard(
+        title, reason, "Code: " + r.error_code + "\n" + r.error_message,
+        classic);
+    if (card.ok) {
+        std::string err;
+        if (tg_.editRichMessage(chat, status_id, card.message,
+                                card.keyboard, &err)) {
+            clearPlayStatus(chat, status_id);
+            return true;
+        }
+    }
+    if (editPlayStatus(chat, status_id, classic, InlineKeyboard{},
+                       true)) {
+        clearPlayStatus(chat, status_id);
+        return true;
+    }
+    return false;
 }
 
 // --- Phase 9 reply helpers (Rich Messages + keyboards) ------------------
@@ -1523,6 +1937,26 @@ int64_t Dispatcher::replyKb(const CommandContext& ctx, const std::string& text,
                                      ctx.message.message_id, &err);
     if (id < 0) {
         reportOwnerError("replyKb", ctx.message.chat.id, err);
+        return -1;
+    }
+    int mins = settingsFor(ctx.message.chat.id).clean_delay_min;
+    if (mins > 0) scheduleDelete(ctx.message.chat.id, id, mins);
+    return id;
+}
+
+int64_t Dispatcher::replyRich(const CommandContext& ctx,
+                              const rich_ui::RichCard& card) {
+    if (!card.ok) {
+        std::cerr << "[rich] card build failed (" << card.error
+                  << "); sending classic equivalent\n";
+        return replyKb(ctx, card.classic_html, card.keyboard);
+    }
+    std::string err;
+    int64_t id = tg_.sendRichMessage(ctx.message.chat.id, card.message,
+                                     card.keyboard, ctx.message.message_id,
+                                     &err, card.classic_html);
+    if (id < 0) {
+        reportOwnerError("replyRich", ctx.message.chat.id, err);
         return -1;
     }
     int mins = settingsFor(ctx.message.chat.id).clean_delay_min;
@@ -1681,7 +2115,13 @@ bool Dispatcher::editCbKeyboard(const TgCallbackQuery& cq,
 
 // --- Phase 9 card rendering -------------------------------------------------
 std::string Dispatcher::displayName(const TgUser& u) {
+    // Full name: first + last (the card showed a broken
+    // username-only fragment when only first_name was read).
     std::string name = u.first_name;
+    if (!u.last_name.empty()) {
+        if (!name.empty()) name += " ";
+        name += u.last_name;
+    }
     if (name.empty()) name = std::to_string(u.id);
     if (!u.username.empty()) name += " (@" + u.username + ")";
     // Display names come from user-controlled profile data: strip
@@ -1724,27 +2164,54 @@ static std::string normalizeThumbUrl(const std::string& url) {
     return scheme + id + "/hqdefault.jpg";
 }
 
+std::string Dispatcher::qualityLine(int64_t chat_id) {
+    ui_texts::QualityInfo q;
+    if (!fetchQuality(chat_id, q)) return "";
+    return std::to_string(q.effective.bitrate_bps / 1000) +
+           "k \u00B7 " + std::to_string(q.effective.frame_ms) +
+           "ms \u00B7 DSP " + (q.dsp_enabled ? "on" : "off");
+}
+
 ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
                                          const std::string& requester) {
     ui_texts::CardTrack t;
     std::string title =
         track.find("title") ? track.find("title")->asString() : "?";
-    t.title = ui_texts::truncUtf8(ui_texts::htmlEscape(title), 25);
+    t.title = ui_texts::truncUtf8(
+        ui_texts::htmlEscape(rich::htmlUnescape(title)), 25);
     t.url = track.find("url") ? track.find("url")->asString() : "";
     int64_t dur =
         track.find("duration_sec") ? track.find("duration_sec")->asInt() : 0;
     t.duration = ui_texts::durationStr(dur);
     t.requester = requester;
+    t.artist = track.find("artist")
+                   ? ui_texts::htmlEscape(rich::htmlUnescape(
+                         track.find("artist")->asString()))
+                   : "";
+    t.source = track.find("source") ? track.find("source")->asString()
+                                    : "";
     std::string id = track.find("id") ? track.find("id")->asString() : "";
     t.token = ui_texts::trackToken(id);
     t.thumb_url =
         track.find("thumbnail") ? normalizeThumbUrl(track.find("thumbnail")->asString()) : "";
+    t.from_autoplay = track.find("from_autoplay")
+                          ? track.find("from_autoplay")->asBool()
+                          : false;
     return t;
 }
 
 ui_texts::CardTrack Dispatcher::cardTrack(const Json& track,
                                          int64_t requested_by) {
-    return cardTrack(track, std::to_string(requested_by));
+    // Real display name, never the bare UID (queue card showed
+    // 6802929470, 2026-12-12). getUserMention falls back to the
+    // id only when TDLib cannot resolve the user.
+    std::string name = requested_by != 0
+                           ? tg_.getUserMention(requested_by)
+                           : "";
+    ui_texts::CardTrack t =
+        cardTrack(track, ui_texts::htmlEscape(name));
+    t.requester_id = requested_by;
+    return t;
 }
 
 ui_texts::ChatSettings Dispatcher::chatSettings(int64_t chat_id) {
@@ -1797,6 +2264,9 @@ bool Dispatcher::saveChatSettings(int64_t chat_id,
                   s.paginate_purge_old != cur.paginate_purge_old);
     postIfChanged("chat_music_download", Json(s.chat_music_download),
                   s.chat_music_download != cur.chat_music_download);
+    postIfChanged("transport", Json(s.transport), s.transport != cur.transport);
+    postIfChanged("autoplay_source", Json(s.autoplay_source), s.autoplay_source != cur.autoplay_source);
+    postIfChanged("hourly_picks", Json(s.hourly_picks), s.hourly_picks != cur.hourly_picks);
     return ok;
 }
 
@@ -1820,6 +2290,41 @@ bool Dispatcher::cardInfo(int64_t chat_id, int64_t& message_id,
         return false;
     }
     return message_id != 0;
+}
+
+void Dispatcher::recordQueueCard(int64_t chat_id,
+                                 const std::string& token,
+                                 int64_t message_id,
+                                 const std::string& title) {
+    if (token.empty() || message_id <= 0) return;
+    store_.set("qcard:" + std::to_string(chat_id) + ":" + token,
+               std::to_string(message_id) + "|" + title);
+}
+
+void Dispatcher::settleQueueCard(int64_t chat_id,
+                                 const std::string& token,
+                                 const std::string& state) {
+    std::string key =
+        "qcard:" + std::to_string(chat_id) + ":" + token;
+    auto v = store_.get(key);
+    if (!v) return;
+    store_.del(key);
+    size_t bar = v->find('|');
+    if (bar == std::string::npos) return;
+    int64_t msg = 0;
+    try { msg = std::stoll(v->substr(0, bar)); } catch (...) { return; }
+    std::string title = v->substr(bar + 1);
+    std::string err;
+    tg_.editMessageText(chat_id, msg,
+                        "<b>" + state + "</b>\n" + title,
+                        InlineKeyboard{}, &err);
+}
+
+void Dispatcher::settleAllQueueCards(int64_t chat_id,
+                                     const std::string& state) {
+    std::string prefix = "qcard:" + std::to_string(chat_id) + ":";
+    for (const std::string& key : store_.keys(prefix))
+        settleQueueCard(chat_id, key.substr(prefix.size()), state);
 }
 
 // Report a now-playing card's message id back to the backend
@@ -1865,6 +2370,10 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    ct.quality_line = qualityLine(chat_id);
+    if (auto rid = store_.get("last_requester_id:" +
+                              std::to_string(chat_id)))
+        try { ct.requester_id = std::stoll(*rid); } catch (...) {}
     int64_t pos = np.find("position_sec") ? np.find("position_sec")->asInt()
                                           : 0;
     int64_t dur =
@@ -1886,7 +2395,7 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     bool paused = false;
     if (const Json* p = np.find("paused")) paused = p->asBool();
     if (const Json* p = np.find("is_paused")) paused = p->asBool();
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (2026-12-12)
     if (const Json* a = np.find("autoplay")) autoplay = a->asBool();
     if (const Json* a = np.find("autoplay_enabled")) autoplay = a->asBool();
     int loop = 0;
@@ -1894,6 +2403,14 @@ bool Dispatcher::nowPlayingCardParts(int64_t chat_id, const Json& np,
     if (const Json* l = np.find("loop_count"))
         loop = static_cast<int>(l->asInt());
     if (loop == 0) loop = chatRtIntField(chat_id, "loop", 0);
+    // Up next: the waiting queue's front, else the autoplay note.
+    if (const Json* q = np.find("queue"); q && q->size() > 0) {
+        const Json& item = q->asArray()[0];
+        const Json* qt = item.find("track");
+        if (qt && qt->find("title"))
+            ct.next_title = ui_texts::htmlEscape(
+                rich::htmlUnescape(qt->find("title")->asString()));
+    }
     std::string text = ui_texts::nowPlayingText(ct);
     if (!state_line.empty()) text = state_line + "\n\n" + text;
     InlineKeyboard kb = ui_texts::playerKeyboard(
@@ -1928,49 +2445,29 @@ int64_t Dispatcher::sendNowPlayingCard(int64_t chat_id, const Json& np,
     int64_t id = -1;
     bool is_photo = false;
     std::string last_err;
-    if (!thumb.empty() && rich::isUsableInputFile(thumb)) {
-        // Rich card with the thumbnail as a photo block: a real
-        // Rich Message (photo + heading + track lines), not a
-        // classic photo caption — captions cannot carry <h2>. The
-        // keyboard stays a reply_markup, so button routing is
-        // unchanged. A rich card is edited via editMessageText, so
-        // it records as a text card (is_photo=false).
-        rich::RichMessage card = rich::RichMessage::fromBlocks();
+    if (thumb.empty() || rich::isUsableInputFile(thumb)) {
+        // Rich card (rich_ui::nowPlayingCard): photo block when a
+        // usable thumb exists, LIVE badge, facts table. Controls
+        // stay on the styled reply-markup keyboard, so routing and
+        // edit-in-place are unchanged; records as a text card.
+        // No thumb: the same card without the media block. A URL
+        // thumb is not a valid inputFile, so it keeps the old
+        // sendPhoto attempt below (honest failure -> text card).
+        bool paused = false;
+        if (const Json* pp = np.find("paused")) paused = pp->asBool();
+        if (const Json* pp = np.find("is_paused")) paused = pp->asBool();
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        rich_ui::RichCard card = rich_ui::nowPlayingCard(
+            rct, state_line,
+            thumbnailsOn(chat_id) ? thumb : std::string(), paused, kb,
+            text);
         std::string err;
-        std::string title_raw =
-            track->find("title") ? track->find("title")->asString() : "?";
-        title_raw = ui_texts::truncUtf8(title_raw, 25);
-        Json title_rt = ct.url.empty()
-                            ? rich::rtPlain(title_raw)
-                            : rich::rtUrl(rich::rtPlain(title_raw), ct.url);
-        bool built = card.photoBlock(thumb, rich::rtPlain(""), Json(),
-                                     false, &err);
-        if (built && !state_line.empty())
-            built = card.paragraph(rich::rtPlain(state_line), &err);
-        if (built)
-            built = card.heading(2, rich::rtPlain("Now Playing"), &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts({rich::rtBold(rich::rtPlain("▫ Track: ")),
-                               title_rt}),
-                &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts(
-                    {rich::rtBold(rich::rtPlain("▫ Duration: ")),
-                     rich::rtPlain(ct.duration)}),
-                &err);
-        if (built)
-            built = card.paragraph(
-                rich::rtTexts(
-                    {rich::rtBold(rich::rtPlain("▫ Requested by: ")),
-                     rich::rtPlain(requester)}),
-                &err);
-        if (built) {
-            id = tg_.sendRichMessage(
-                chat_id, card, TdLibTelegramSender::inlineMarkup(kb), 0,
-                &err);
-        }
+        if (card.ok)
+            id = tg_.sendRichMessage(chat_id, card.message, card.keyboard, 0, &err,
+                                     card.classic_html);
+        else
+            err = card.error;
         if (id < 0) last_err = err;
     }
     if (id < 0 && !thumb.empty()) {
@@ -1999,7 +2496,10 @@ int64_t Dispatcher::sendNowPlayingCard(int64_t chat_id, const Json& np,
 
 bool Dispatcher::buildQueueCard(int64_t chat_id, bool show_all,
                                 std::string& text_out, InlineKeyboard& kb_out,
-                                std::string& thumb_out) {
+                                std::string& thumb_out,
+                                ui_texts::CardTrack* now_out,
+                                std::vector<ui_texts::CardTrack>* up_out,
+                                std::size_t* total_out) {
     Json np, track;
     if (!nowPlaying(chat_id, np, track)) return false;
     std::string requester;
@@ -2041,8 +2541,11 @@ bool Dispatcher::buildQueueCard(int64_t chat_id, bool show_all,
     bool has_more = !show_all && total > up.size();
     text_out = ui_texts::queueText(now, up, total);
     kb_out = ui_texts::queueKeyboard(chat_id, up, has_more,
-                                     total - up.size());
+                                     total - up.size(), show_all);
     thumb_out = effectiveThumb(chat_id, trackThumb(&track));
+    if (now_out) *now_out = now;
+    if (up_out) *up_out = up;
+    if (total_out) *total_out = total;
     return true;
 }
 
@@ -2051,10 +2554,18 @@ void Dispatcher::renderQueueCard(const CommandContext& ctx, bool show_all) {
     std::string text;
     InlineKeyboard kb;
     std::string thumb;
-    if (!buildQueueCard(chat, show_all, text, kb, thumb)) {
+    ui_texts::CardTrack now;
+    std::vector<ui_texts::CardTrack> up;
+    std::size_t total = 0;
+    if (!buildQueueCard(chat, show_all, text, kb, thumb, &now, &up,
+                        &total)) {
         replyHtml(ctx, ui_texts::kQueueEmpty);
         return;
     }
+    // Rich queue card: QUEUED badge + up-next table, styled delete
+    // keyboard, classic queue text as fallback.
+    if (replyRich(ctx, rich_ui::queueCard(now, up, total, kb, text, chat, store_.get("queue_shuffled:"+std::to_string(chat))==std::optional<std::string>("1"))) > 0)
+        return;
     if (!thumb.empty() && thumbnailsOn(chat)) {
         if (replyPhoto(ctx, thumb, text, kb, false) > 0) return;
     }
@@ -2278,6 +2789,15 @@ void Dispatcher::scheduleDelete(int64_t chat_id, int64_t message_id,
          std::chrono::steady_clock::now() + std::chrono::minutes(minutes)});
 }
 
+void Dispatcher::scheduleDeleteAfter(int64_t chat_id, int64_t message_id,
+                                     int seconds) {
+    std::lock_guard<std::mutex> lk(clean_mu_);
+    clean_queue_.push_back(
+        {chat_id, message_id,
+         std::chrono::steady_clock::now() +
+             std::chrono::seconds(seconds)});
+}
+
 void Dispatcher::deleteCommandMessage(const CommandContext& ctx) {
     if (settingsFor(ctx.message.chat.id).cmd_delete)
         tg_.deleteMessage(ctx.message.chat.id, ctx.message.message_id);
@@ -2487,23 +3007,32 @@ std::string Dispatcher::fmtSeconds(int64_t sec) {
 // core-follow pass are DELETED (Phase 2): track transitions are
 // backend-driven events (onBackendEvent), and autoplay is the
 // backend's job — the core no longer polls engine state on a timer.
+Dispatcher::~Dispatcher() { stopBackground(); }
+
 void Dispatcher::startBackground() {
+    if (bg_thread_.joinable()) return;
     bg_stop_ = false;
+    workers_.reopen();
     bg_thread_ = std::thread([this] { backgroundLoop(); });
 }
 
 void Dispatcher::stopBackground() {
-    bg_stop_ = true;
+    {
+        std::lock_guard<std::mutex> lock(worker_wait_mu_);
+        bg_stop_ = true;
+    }
+    worker_wait_cv_.notify_all();
     if (bg_thread_.joinable()) bg_thread_.join();
+    workers_.stop();
+}
+
+bool Dispatcher::waitForShutdown(std::chrono::seconds duration) {
+    std::unique_lock<std::mutex> lock(worker_wait_mu_);
+    return worker_wait_cv_.wait_for(lock, duration, [this] { return bg_stop_.load(); });
 }
 
 void Dispatcher::backgroundLoop() {
-    while (!bg_stop_) {
-        for (int i = 0; i < 5 && !bg_stop_; ++i)
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (bg_stop_) break;
-        sweepClean();
-    }
+    while (!waitForShutdown(std::chrono::seconds(5))) sweepClean();
 }
 
 void Dispatcher::sweepClean() {
@@ -2547,6 +3076,66 @@ void Dispatcher::onBackendEvent(const std::string& event, const Json& data) {
 // Previously enqueued to main thread, which caused a distributed deadlock
 // when main thread was blocked inside vcCall("play").
 Json Dispatcher::onJoinRequest(const Json& request) {
+    const Json* rtype = request.find("type");
+    if (rtype && rtype->asString() == "leave_request") {
+        const Json* chat = request.find("chat_id");
+        const Json* gcid_j = request.find("group_call_id");
+        int64_t chat_id = chat ? chat->asInt() : 0;
+        int32_t gcid = gcid_j ? static_cast<int32_t>(gcid_j->asInt(0)) : 0;
+        const Json* aid = request.find("assistant_id");
+        TdLibClient* leave_client =
+            assistantClientFor(aid ? aid->asString() : "");
+        if (!leave_client) leave_client = &assistant_;
+        std::string err;
+        // Always resolve the CURRENT group call id from the chat:
+        // the backend-cached id can be stale (2026-12-13:
+        // leaveGroupCall on stale id returned GROUPCALL_JOIN_MISSING
+        // while assistant was still joined in the live call).
+        int32_t fresh = chat_id != 0 ? groupCallId(*leave_client, chat_id, err) : 0;
+        bool left = false;
+        if (leave_client->available()) {
+            // Try fresh id first, then the passed id if different.
+            int32_t ids[2] = {fresh, gcid};
+            for (int i = 0; i < 2 && !left; ++i) {
+                int32_t id = ids[i];
+                if (id <= 0 || (i == 1 && id == fresh)) continue;
+                Json req = Json::objectOf({
+                    {"@type", Json("leaveGroupCall")},
+                    {"group_call_id", Json(static_cast<int64_t>(id))},
+                });
+                Json resp = leave_client->call(req, 15.0);
+                const Json* type = resp.find("@type");
+                if (!resp.isNull() &&
+                    !(type && type->asString() == "error")) {
+                    left = true;
+                    gcid = id;
+                } else {
+                    const Json* msg = resp.find("message");
+                    err = msg ? msg->asString()
+                              : "leaveGroupCall timed out";
+                }
+            }
+            // No live group call on the chat = already left.
+            if (!left && fresh == 0) left = true;
+        }
+        if (chat_id != 0) {
+            setCallActive(chat_id, false);
+            if (gcid != 0) group_call_chats_.erase(gcid);
+        }
+        std::cerr << "[voice] leaveGroupCall chat " << chat_id
+                  << " group_call_id " << gcid << " left=" << left
+                  << (err.empty() ? "" : " err=" + err) << "\n";
+        if (!left) {
+            return Json::objectOf(
+                {{"ok", Json(false)},
+                 {"error", Json::objectOf(
+                               {{"code", Json("internal")},
+                                {"message", Json(err.empty() ? "leave failed" : err)}})}});
+        }
+        return Json::objectOf(
+            {{"ok", Json(true)},
+             {"data", Json::objectOf({{"left", Json(true)}})}});
+    }
     const Json* chat = request.find("chat_id");
     const Json* sdp = request.find("local_sdp");
     if (!chat || !sdp || sdp->asString().empty()) {
@@ -2560,7 +3149,11 @@ Json Dispatcher::onJoinRequest(const Json& request) {
     }
     Json resp;
     std::string err;
-    if (doJoinVideoChat(chat->asInt(), sdp->asString(), resp, err)) {
+    const Json* aid = request.find("assistant_id");
+    const Json* video_j = request.find("video");
+    bool video = video_j && video_j->asBool();
+    if (doJoinVideoChat(chat->asInt(), sdp->asString(),
+                        aid ? aid->asString() : "", resp, err, video)) {
         return Json::objectOf(
             {{"ok", Json(true)}, {"data", resp}});
     }
@@ -2572,7 +3165,32 @@ Json Dispatcher::onJoinRequest(const Json& request) {
 }
 
 // MAIN THREAD ONLY: run queued outbound work, then pending joins.
+void Dispatcher::tickProgressCards() {
+    return;  // no progress bar: no pointless edits while playing
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_progress_tick_ < std::chrono::seconds(15)) return;
+    last_progress_tick_ = now;
+    for (const std::string& key : store_.keys("card:")) {
+        int64_t chat_id = 0;
+        try {
+            chat_id = std::stoll(key.substr(5));
+        } catch (...) {
+            continue;
+        }
+        if (!callActive(chat_id)) continue;
+        if (play_status_.find(chat_id) != play_status_.end()) continue;
+        Json np, track;
+        if (!nowPlaying(chat_id, np, track)) continue;
+        bool paused = false;
+        if (const Json* pp = np.find("paused")) paused = pp->asBool();
+        if (const Json* pp = np.find("is_paused")) paused = pp->asBool();
+        if (paused) continue;
+        editNowPlayingCard(chat_id, np);
+    }
+}
+
 void Dispatcher::processPendingWork() {
+    tickReverts();  // TODO1-D timed pause/mute
     std::vector<std::function<void()>> work;
     {
         std::lock_guard<std::mutex> lk(work_mu_);
@@ -2588,6 +3206,7 @@ void Dispatcher::processPendingWork() {
     }
     // Throttled /play status edits whose window has elapsed.
     flushPlayStatusEdits();
+    tickProgressCards();
     std::vector<PendingJoin> joins;
     {
         std::lock_guard<std::mutex> lk(joins_mu_);
@@ -2596,7 +3215,8 @@ void Dispatcher::processPendingWork() {
     for (auto& j : joins) {
         Json resp;
         std::string err;
-        if (doJoinVideoChat(j.chat_id, j.local_sdp, resp, err)) {
+        if (doJoinVideoChat(j.chat_id, j.local_sdp, resp, err,
+                            j.video)) {
             j.done->set_value(Json::objectOf(
                 {{"ok", Json(true)}, {"data", resp}}));
         } else {
@@ -2611,17 +3231,147 @@ void Dispatcher::processPendingWork() {
 
 // Main-thread handling of one dequeued backend event.
 void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
+    if (event == "ListenRoomReentry") {
+        // Backend asks the room owner to approve a kicked member's
+        // re-entry: DM with the owner-bound approve button.
+        const Json* owner = data.find("owner_id");
+        const Json* user = data.find("user_id");
+        const Json* cb = data.find("callback_data");
+        const Json* url = data.find("room_url");
+        int64_t owner_id = owner ? owner->asInt() : 0;
+        if (owner_id == 0) return;
+        std::string text = "User " +
+            std::to_string(user ? user->asInt() : 0) +
+            " requests re-entry to your room.";
+        InlineKeyboard kb;
+        if (cb && !cb->asString().empty())
+            kb.push_back({InlineButton::callback("Approve re-entry",
+                                                 cb->asString(),
+                                                 ButtonStyle::Success)});
+        if (url && !url->asString().empty())
+            kb.push_back({InlineButton::link("Open room", url->asString(),
+                                             ButtonStyle::Primary)});
+        std::string err;
+        tg_.sendMessageHtml(owner_id, text, kb, 0, &err);
+        return;
+    }
+    // ML pushes (step 6) may target a user DM (chat_id 0, user_id set).
+    if (event == "RecReady" || event == "CompanionMessage" ||
+        event == "MlListenDone") {
+        onMlEvent(event, data);
+        return;
+    }
+    if (event == "SoulseekPM") {
+        const Json* uid = data.find("user_id");
+        const Json* un = data.find("username");
+        const Json* tx = data.find("text");
+        int64_t user_id = uid ? uid->asInt() : 0;
+        if (user_id == 0) return;
+        std::string username = un ? un->asString() : "";
+        std::string err;
+        int64_t sent = tg_.sendMessageHtml(
+            user_id,
+            "<b>Soulseek — " + ui_texts::htmlEscape(username) +
+                "</b>\n" +
+                ui_texts::htmlEscape(tx ? tx->asString() : "") +
+                "\n\n<i>Reply to this message to answer.</i>",
+            InlineKeyboard{}, 0, &err);
+        if (sent > 0) {
+            ipc_.post("soulseek.chat.delivered",
+                      Json::objectOf(
+                          {{"user_id", Json(user_id)},
+                           {"message_id", Json(sent)},
+                           {"username", Json(username)}}),
+                      10);
+        }
+        return;
+    }
+    // Port group B admin events (items 11/16): no chat_id, DM sudoers.
+    if (event == "NetEaseCookie") {
+        std::string text = data.find("text")
+                               ? data.find("text")->asString()
+                               : "NetEase cookie state changed.";
+        dmSudoers("<b>NetEase</b>\n" + ui_texts::htmlEscape(text),
+                  InlineKeyboard{});
+        return;
+    }
+    if (event == "UploadPending") {
+        std::string id = data.find("id") ? data.find("id")->asString() : "";
+        std::string name =
+            data.find("name") ? data.find("name")->asString() : id;
+        int64_t audio = data.find("audio") ? data.find("audio")->asInt() : 0;
+        InlineKeyboard kb;
+        if (!id.empty()) {
+            kb.push_back(
+                {InlineButton::callback("Keep original",
+                                        "pl:up:keep:" + id,
+                                        ButtonStyle::Primary),
+                 InlineButton::callback("Identify & tag",
+                                        "pl:up:identify:" + id,
+                                        ButtonStyle::Success)});
+            kb.push_back({InlineButton::callback("Reject",
+                                                 "pl:up:reject:" + id,
+                                                 ButtonStyle::Danger)});
+        }
+        dmSudoers("<b>Upload pending</b>\n" +
+                      ui_texts::htmlEscape(name) + " — " +
+                      std::to_string(audio) +
+                      " audio file(s).\nManual match: <code>/import " +
+                      ui_texts::htmlEscape(id) +
+                      " &lt;streaming-url|deezer-album-id&gt;</code>",
+                  kb);
+        return;
+    }
+    if (event == "UploadRejected") {
+        std::string name =
+            data.find("name") ? data.find("name")->asString() : "";
+        std::string err =
+            data.find("error") ? data.find("error")->asString() : "";
+        dmSudoers("<b>Upload rejected</b>\n" +
+                      ui_texts::htmlEscape(name) + "\n" +
+                      ui_texts::htmlEscape(err),
+                  InlineKeyboard{});
+        return;
+    }
     const Json* chat = data.find("chat_id");
     int64_t chat_id = chat ? chat->asInt() : 0;
     if (chat_id == 0) return;
+    if (event == "CompassDelivery") {
+        onCompassDelivery(data);
+        return;
+    }
     if (event == "PlayProgress") {
         // Progress for an in-flight /play (resolved / thumbnail /
         // joining): edit that play's status message in place.
         onPlayProgress(data);
         return;
     }
-    if (event == "TrackStarted" || event == "TrackAdvanced" ||
-        event == "TrackChanged") {
+    if (event == "TrackAdvanced") return; // TrackStarted renders card once
+    if (event == "TrackStarted" || event == "TrackChanged") {
+        {
+            auto hit = playnow_handled_.find(chat_id);
+            if (hit != playnow_handled_.end()) {
+                Json np0, track0;
+                if (nowPlaying(chat_id, np0, track0)) {
+                    std::string tid = track0.find("id") ? track0.find("id")->asString() : "";
+                    if (tid == hit->second) { playnow_handled_.erase(hit); return; }
+                }
+            }
+        }
+        // The track that just started may have a queued card:
+        // settle it to Now Playing, Play Now button gone.
+        {
+            Json np0, track0;
+            if (nowPlaying(chat_id, np0, track0)) {
+                std::string tid = track0.find("id")
+                                      ? track0.find("id")->asString()
+                                      : "";
+                if (!tid.empty())
+                    settleQueueCard(chat_id,
+                                    ui_texts::trackToken(tid),
+                                    "Now Playing");
+            }
+        }
         // A /play is in flight for this chat: it owns the card
         // transition, and its completion renders the card. Refreshing
         // here would send a SECOND card — the TrackStarted for the
@@ -2633,10 +3383,27 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
         // the backend is the source of truth for the track).
         Json np, track;
         if (!nowPlaying(chat_id, np, track)) return;
-        editNowPlayingCard(chat_id, np);
+        // Every new song: send new Now Playing, delete previous.
+        int64_t old_id = 0; bool old_photo = false;
+        bool had_old = cardInfo(chat_id, old_id, old_photo);
+        int64_t new_id = sendNowPlayingCard(chat_id, np, "");
+        if (had_old && new_id > 0 && old_id != new_id)
+            tg_.deleteMessage(chat_id, old_id);
         return;
     }
+    if (event == "TrackEnded") {
+        Json npq, tq;
+        if (nowPlaying(chat_id, npq, tq)) {
+            const Json* q = npq.find("queue");
+            if (q && q->size() > 0) {
+                int64_t cid=0; bool ph=false;
+                if (cardInfo(chat_id,cid,ph)) { std::string e; InlineKeyboard empty; editCard(chat_id,cid,ph,"<b>Preparing next song\u2026</b>",empty,&e); }
+                return;
+            }
+        }
+    }
     if (event == "TrackEnded" || event == "QueueEmpty") {
+        settleAllQueueCards(chat_id, "Removed from queue");
         // Nothing follows this track: the backend stopped, so the call
         // is inactive, and the recorded card goes idle instead of
         // showing a stale track.
@@ -2650,20 +3417,127 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
                  &err);
         return;
     }
+    if (event == "LiveVoiceState") {
+        // A running live session means the call is joined even
+        // when the music queue drained (QueueEmpty marks it
+        // inactive; the AI keeps the call).
+        const Json* running = data.find("running");
+        if (running && running->asBool()) setCallActive(chat_id, true);
+        // Join/leave already rendered their card from the
+        // command/callback response; only an unrecoverable loss
+        // (state=failed) needs a fresh notice here.
+        const Json* state = data.find("state");
+        if (state && state->asString() == "failed") {
+            const Json* reason = data.find("last_error");
+            std::string err;
+            tg_.sendMessageHtml(
+                chat_id,
+                "<b>Live Voice stopped</b>\n" +
+                    ui_texts::htmlEscape(reason ? reason->asString()
+                                                : "provider session lost"),
+                liveStatusKeyboard(chat_id, false), 0, &err);
+        }
+        return;
+    }
+    if (event == "LiveVoiceParticipant") {
+        const Json* action = data.find("action");
+        const Json* name = data.find("name");
+        std::string err;
+        tg_.sendMessageHtml(
+            chat_id,
+            ui_texts::htmlEscape(name ? name->asString() : "Someone") +
+                (action && action->asString() == "left"
+                     ? " left the voice chat."
+                     : " joined the voice chat."),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    if (event == "LiveVoiceSpeaking") {
+        // In-call speaking notes stay in the call; the group
+        // chat is not spammed per reply turn.
+        return;
+    }
     if (event == "VoiceError") {
         const Json* msg = data.find("message");
         std::string text = msg ? msg->asString() : "voice error";
+        // One failure, one bubble: if a /play is in flight its IPC
+        // result renders the error on the ack message; if the same
+        // error was just rendered, this event is its duplicate.
+        if (play_status_.count(chat_id)) return;
+        // Playback still running (e.g. a failed seek kept the
+        // current feed): no error bubble alongside the Playing
+        // card (user order 2026-12-12).
+        if (callActive(chat_id)) {
+            Json np, track;
+            if (nowPlaying(chat_id, np, track)) return;
+        }
+        auto dup = last_voice_error_.find(chat_id);
+        if (dup != last_voice_error_.end() &&
+            std::time(nullptr) - dup->second.second < 60 &&
+            (dup->second.first.find(text) != std::string::npos ||
+             text.find(dup->second.first) != std::string::npos))
+            return;
+        last_voice_error_[chat_id] = {text, (int64_t)std::time(nullptr)};
         const Json* code = data.find("code");
         std::string err;
-        tg_.sendMessage(chat_id,
-                        "Voice error" +
-                            (code ? " (" + code->asString() + ")" : "") +
-                            ": " + text,
-                        err);
+        tg_.sendMessageHtml(
+            chat_id,
+            "<b>Could not play that</b>\n"
+            "Try again in a moment, or play another song.\n"
+            "<details><summary>Details</summary>" +
+                ui_texts::htmlEscape(
+                    (code ? code->asString() + ": " : "") + text) +
+                "</details>",
+            InlineKeyboard{}, 0, &err);
         return;
     }
-    // DownloadReady and unknown events: no UI action (forward
-    // compatibility — unknown names are ignored per the protocol).
+    if (event == "DownloadReady") {
+        // Async/resumed download outcome (crash journal): the
+        // sync path already delivered, so this fires only for
+        // jobs whose POST response never reached the user.
+        const Json* fp = data.find("file_path");
+        const Json* ti = data.find("title");
+        std::string file_path = fp ? fp->asString() : "";
+        std::string title = ti ? ti->asString() : "";
+        std::string err;
+        if (!file_path.empty() &&
+            std::filesystem::exists(file_path) &&
+            tg_.sendAudioFile(chat_id, file_path,
+                              title.empty()
+                                  ? ""
+                                  : "<b>" +
+                                        ui_texts::htmlEscape(title) +
+                                        "</b>",
+                              &err) >= 0)
+            return;
+        tg_.sendMessageHtml(
+            chat_id,
+            "<b>Download finished</b>" +
+                (title.empty()
+                     ? ""
+                     : ": " + ui_texts::htmlEscape(title)) +
+                (file_path.empty()
+                     ? ""
+                     : "\nFile: " +
+                           ui_texts::htmlEscape(file_path)),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    if (event == "DownloadFailed") {
+        const Json* ti = data.find("title");
+        const Json* er = data.find("error");
+        std::string err;
+        tg_.sendMessageHtml(
+            chat_id,
+            ui_texts::dlFailedText(
+                (ti && !ti->asString().empty()
+                     ? ti->asString() + ": "
+                     : "") +
+                (er ? er->asString() : "download failed")),
+            InlineKeyboard{}, 0, &err);
+        return;
+    }
+    // Unknown events: no UI action (forward compatibility).
 }
 
 // --- /play async status flow (NoxBeats/TgMusicBot/Parvati) -------------
@@ -2675,7 +3549,10 @@ void Dispatcher::onTrackEvent(const std::string& event, const Json& data) {
 int64_t Dispatcher::sendPlayStatus(const CommandContext& ctx, int64_t chat,
                                    const std::string& text) {
     std::string err;
-    int64_t id = tg_.sendMessageHtml(chat, text, InlineKeyboard{},
+    // Plain single-emoji message ONLY: no rich wrapper, no
+    // entities, nothing extra — otherwise Telegram does not
+    // animate the ack emoji (user order 2026-12-12).
+    int64_t id = tg_.sendPlainTextId(chat, text,
                                      ctx.message.message_id, &err);
     if (id <= 0) return -1;
     PlayStatus st;
@@ -2747,43 +3624,10 @@ void Dispatcher::flushPlayStatusEdits() {
 }
 
 void Dispatcher::onPlayProgress(const Json& data) {
-    const Json* chat = data.find("chat_id");
-    int64_t chat_id = chat ? chat->asInt() : 0;
-    if (chat_id == 0) return;
-    auto it = play_status_.find(chat_id);
-    if (it == play_status_.end()) return;  // no in-flight /play here
-    const Json* sid = data.find("play_status_id");
-    if (sid && sid->asInt() != it->second.message_id) return;  // stale play
-    const Json* stage = data.find("stage");
-    std::string st = stage ? stage->asString() : "";
-    if (st == "resolved") {
-        const Json* t = data.find("title");
-        const Json* a = data.find("artist");
-        const Json* d = data.find("duration_str");
-        std::string found = ui_texts::playFoundText(
-            t ? t->asString() : "", a ? a->asString() : "",
-            d ? d->asString() : "");
-        it->second.found_line = found;
-        editPlayStatus(chat_id, it->second.message_id, found,
-                       InlineKeyboard{}, false);
-    } else if (st == "thumbnail") {
-        // Thumbnail cached (or skipped on failure — the card falls
-        // back to text): keep the Found line, note the step. Usually
-        // coalesced away by the edit throttle; the final card
-        // follows within a moment either way.
-        std::string line = it->second.found_line;
-        if (!line.empty()) line += "\n<i>Fetching thumbnail…</i>";
-        if (!line.empty())
-            editPlayStatus(chat_id, it->second.message_id, line,
-                           InlineKeyboard{}, false);
-    } else if (st == "joining") {
-        std::string line = it->second.found_line;
-        if (!line.empty()) line += "\n<i>Joining voice chat…</i>";
-        else line = ui_texts::kPlayJoining;
-        editPlayStatus(chat_id, it->second.message_id, line,
-                       InlineKeyboard{}, false);
-    }
-    // Unknown stages are ignored (forward compatibility).
+    // No next-action narration (user order 2026-12-12): resolved /
+    // thumbnail / joining stages stay in the background. The emoji
+    // ack is edited exactly once, into the final card or error.
+    (void)data;
 }
 
 // Edit the recorded now-playing card for a chat in place; send a fresh
@@ -2846,6 +3690,17 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     auto rn = store_.get("last_requester_name:" + std::to_string(chat_id));
     requester = rn ? *rn : "";
     ui_texts::CardTrack ct = cardTrack(*track, requester);
+    ct.quality_line = qualityLine(chat_id);
+    if (const Json* q = np.find("queue"); q && q->size() > 0) {
+        const Json& item = q->asArray()[0];
+        const Json* qt = item.find("track");
+        if (qt && qt->find("title"))
+            ct.next_title = ui_texts::htmlEscape(
+                rich::htmlUnescape(qt->find("title")->asString()));
+    }
+    if (auto rid = store_.get("last_requester_id:" +
+                              std::to_string(chat_id)))
+        try { ct.requester_id = std::stoll(*rid); } catch (...) {}
     // Same thumbnail-as-hyperlink fallback as nowPlayingCardParts
     // (item 27), for the text-card refresh: a photo card keeps
     // the watch URL (the photo is already showing), a text card
@@ -2862,7 +3717,7 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     bool paused = false;
     if (const Json* p = np.find("paused")) paused = p->asBool();
     if (const Json* p = np.find("is_paused")) paused = p->asBool();
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (2026-12-12)
     if (const Json* a = np.find("autoplay")) autoplay = a->asBool();
     if (const Json* a = np.find("autoplay_enabled")) autoplay = a->asBool();
     int loop = 0;
@@ -2874,6 +3729,31 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
     InlineKeyboard kb = ui_texts::playerKeyboard(
         chat_id, paused, autoplay, loop, ct.token, true, pos, dur,
         settingsFor(chat_id).thumbnails);
+    // Rich edit with the photo block: a plain text edit strips the
+    // thumbnail the send put there (seek tap ate it, 2026-12-11).
+    std::string thumb = effectiveThumb(chat_id, trackThumb(track));
+    if (!is_photo) {
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        rich_ui::RichCard card = rich_ui::nowPlayingCard(
+            rct, "", thumbnailsOn(chat_id) ? thumb : std::string(),
+            paused, kb, text);
+        std::string rerr;
+        if (card.ok &&
+            tg_.editRichMessage(chat_id, message_id, card.message,
+                                card.keyboard,
+                                &rerr))
+            return;
+        // MESSAGE_NOT_MODIFIED: card already shows exactly this
+        // (progress ticker with nothing changed). That is success
+        // — falling through to a classic text edit strips the
+        // thumbnail and nested Now/source/profile buttons
+        // (user report 2026-12-12, log-proven).
+        if (rerr.find("MESSAGE_NOT_MODIFIED") != std::string::npos)
+            return;
+        std::cerr << "[card] rich refresh edit failed in chat "
+                  << chat_id << ": " << rerr << "; text edit\n";
+    }
     std::string err;
     editCard(chat_id, message_id, is_photo, text, kb, &err);
 }
@@ -2884,11 +3764,16 @@ void Dispatcher::refreshCardText(int64_t chat_id, int64_t message_id,
 // only runs getChat / createVideoChat / joinVideoChat and hands the
 // remote transport payload back.
 int32_t Dispatcher::groupCallId(int64_t chat_id, std::string& error) {
+    return groupCallId(assistant_, chat_id, error);
+}
+
+int32_t Dispatcher::groupCallId(TdLibClient& client, int64_t chat_id,
+                                std::string& error) {
     Json req = Json::objectOf({
         {"@type", Json("getChat")},
         {"chat_id", Json(chat_id)},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "getChat timed out for chat " + std::to_string(chat_id);
         return -1;
@@ -2911,6 +3796,12 @@ int32_t Dispatcher::groupCallId(int64_t chat_id, std::string& error) {
 
 int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
                                     std::string& error) {
+    return createVideoChat(assistant_, chat_id, title, error);
+}
+
+int32_t Dispatcher::createVideoChat(TdLibClient& client, int64_t chat_id,
+                                    const std::string& title,
+                                    std::string& error) {
     Json req = Json::objectOf({
         {"@type", Json("createVideoChat")},
         {"chat_id", Json(chat_id)},
@@ -2918,7 +3809,7 @@ int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
         {"start_date", Json(0)},
         {"is_rtmp_stream", Json(false)},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "createVideoChat timed out for chat " +
                 std::to_string(chat_id);
@@ -2936,6 +3827,14 @@ int32_t Dispatcher::createVideoChat(int64_t chat_id, const std::string& title,
 }
 
 std::string Dispatcher::joinVideoChat(int32_t group_call_id,
+                                      const std::string& local_sdp,
+                                      bool video, std::string& error) {
+    return joinVideoChat(assistant_, group_call_id, local_sdp, video,
+                         error);
+}
+
+std::string Dispatcher::joinVideoChat(TdLibClient& client,
+                                      int32_t group_call_id,
                                       const std::string& local_sdp,
                                       bool video, std::string& error) {
     int32_t audio_source_id = 0;
@@ -2964,7 +3863,7 @@ std::string Dispatcher::joinVideoChat(int32_t group_call_id,
         {"join_parameters", join_params},
         {"invite_hash", Json("")},
     });
-    Json resp = assistant_.call(req, 30.0);
+    Json resp = client.call(req, 30.0);
     if (resp.isNull()) {
         error = "joinVideoChat timed out for group call " +
                 std::to_string(group_call_id);
@@ -2988,31 +3887,89 @@ std::string Dispatcher::joinVideoChat(int32_t group_call_id,
     return text->asString();
 }
 
+TdLibClient* Dispatcher::assistantClientFor(
+    const std::string& assistant_id) {
+    if (assistant_id.empty() || assistant_id == "assistant")
+        return &assistant_;
+    if (pool_) return pool_->assistantById(assistant_id);
+    return nullptr;
+}
+
+int Dispatcher::assistantIndexFor(const std::string& assistant_id) const {
+    if (assistant_id.empty() || assistant_id == "assistant") return 0;
+    const std::string prefix = "assistant-";
+    if (assistant_id.rfind(prefix, 0) == 0) {
+        try {
+            int n = std::stoi(assistant_id.substr(prefix.size()));
+            if (n >= 2 && n <= 10) return n - 1;
+        } catch (...) {
+        }
+    }
+    return -1;
+}
+
 bool Dispatcher::doJoinVideoChat(int64_t chat_id,
                                  const std::string& local_sdp,
-                                 Json& response_out, std::string& error) {
-    if (!assistant_.available()) {
-        error = "assistant session unavailable: " +
-                assistant_.lastError();
+                                 Json& response_out, std::string& error,
+                                 bool video) {
+    return doJoinVideoChat(chat_id, local_sdp, "", response_out, error,
+                           video);
+}
+
+bool Dispatcher::doJoinVideoChat(int64_t chat_id,
+                                 const std::string& local_sdp,
+                                 const std::string& assistant_id,
+                                 Json& response_out, std::string& error,
+                                 bool video) {
+    TdLibClient* client = assistantClientFor(assistant_id);
+    if (!client) {
+        error = "unknown assistant_id " + assistant_id +
+                " (pool not configured for it)";
         return false;
     }
-    if (!assistant_.authorized()) {
-        error = "assistant session not authorized: " +
-                assistant_.lastError();
+    if (!client->available()) {
+        error = "assistant session unavailable: " + client->lastError();
         return false;
+    }
+    if (!client->authorized()) {
+        error = "assistant session not authorized: " +
+                client->lastError();
+        return false;
+    }
+    // Membership first (with join recovery): joining a VC in a
+    // chat this assistant is not in is the common failure, and
+    // the recovery (invite refetch / approve / leave-inactive /
+    // flood handling) belongs here, not in a backend retry loop.
+    int index = assistantIndexFor(assistant_id);
+    int64_t account = index >= 0 ? assistantAccountId(index) : 0;
+    if (account == 0 && index == 0) account = assistant_id_;
+    if (account != 0) {
+        std::string ensure_err;
+        if (!ensureAssistantClient(*client, account, chat_id,
+                                   ensure_err)) {
+            error = ensure_err;
+            return false;
+        }
     }
     // Resolve the chat's video chat; create one when none exists.
-    int32_t gcid = groupCallId(chat_id, error);
+    int32_t gcid = groupCallId(*client, chat_id, error);
     if (gcid < 0) return false;
     if (gcid == 0) {
-        gcid = createVideoChat(chat_id, "Parlay", error);
+        gcid = createVideoChat(*client, chat_id, "Parlay", error);
         if (gcid == 0) return false;
     }
-    std::string remote = joinVideoChat(gcid, local_sdp, false, error);
+    std::string remote =
+        joinVideoChat(*client, gcid, local_sdp, video, error);
     if (remote.empty()) return false;
     response_out = Json::objectOf(
         {{"remote_sdp", Json(remote)},
-         {"group_call_id", Json(static_cast<int64_t>(gcid))}});
+         {"group_call_id", Json(static_cast<int64_t>(gcid))},
+         {"assistant_id",
+          Json(assistant_id.empty() ? std::string("assistant")
+                                    : assistant_id)}});
+    // Route assistant participant updates for this call to the
+    // chat (live-voice speaker detection).
+    group_call_chats_[gcid] = chat_id;
     setCallActive(chat_id, true);
     return true;
 }
@@ -3027,6 +3984,19 @@ void Dispatcher::onStart(const CommandContext& ctx) {
         return;
     }
     if (isPrivate(ctx)) {
+        // Step 5: /start in DM is private-delivery consent for
+        // Compass (Parlay bot_dm_consent). Best-effort: a down
+        // backend must not break /start; /compass on re-checks.
+        vcCall(ctx, "compass.consent",
+               Json::objectOf({{"user_id", Json(uid)},
+                               {"eligible", Json(true)}}));
+        // Step 4: starting the bot in DM is also consent for room
+        // companion DMs (re-entry approvals); failure never breaks
+        // /start.
+        ipc_.post("listenroom.dm_consent",
+                  Json::objectOf({{"user_id", Json(uid)},
+                                  {"eligible", Json(true)}}),
+                  10);
         if (!store_.sismember("users", std::to_string(uid))) {
             store_.sadd("users", std::to_string(uid));
             logToLogger("New user: " + std::to_string(uid));
@@ -3053,12 +4023,31 @@ void Dispatcher::onStart(const CommandContext& ctx) {
     }
     // Deep links: /start help | /start pm_help -> the help menu.
     if (arg == "help" || arg == "pm_help") {
-        if (isPrivate(ctx)) {
-            replyKb(ctx, ui_texts::kHelpMenu,
-                    ui_texts::helpMenuKeyboard());
-        } else {
-            replyHtml(ctx, ui_texts::kHelpGroup);
+        replyKb(ctx, isPrivate(ctx) ? helpMenuText()
+                                     : std::string(ui_texts::kHelpGroup),
+                ui_texts::helpMenuKeyboard());
+        return;
+    }
+    // feel-me inbox deep link: /start inbox_<nick> (TODO1-D).
+    if (arg.rfind("inbox_", 0) == 0) {
+        auto target = store_.get("inboxtok:" + arg.substr(6));
+        if (target) {
+            int64_t target_id = 0;
+            try { target_id = std::stoll(*target); } catch (...) {}
+            if (target_id == uid) {
+                reply(ctx, "That is your own inbox link.");
+                return;
+            }
+            if (target_id != 0) {
+                store_.set("sharetarget:" + std::to_string(uid),
+                           std::to_string(target_id));
+                reply(ctx, "Send one song (audio/voice) and it will "
+                           "reach this person anonymously. Send "
+                           "\"cancel\" to stop.");
+                return;
+            }
         }
+        reply(ctx, "That inbox link is off or expired.");
         return;
     }
     // Share deep link: /start share_<token> (share-rust mints
@@ -3080,8 +4069,8 @@ void Dispatcher::onStart(const CommandContext& ctx) {
                         replyHtml(ctx, ui_texts::kShareSelf);
                         return;
                     }
-                    store_.set("sharetarget:" + std::to_string(uid),
-                               std::to_string(target_id));
+                    store_.setExpiring("sharetarget:" + std::to_string(uid),
+                               std::to_string(target_id), 900);
                     InlineKeyboard kb = {{InlineButton::callback(
                         ui_texts::kShareCancel, ui_texts::kCbClose)}};
                     replyKb(ctx,
@@ -3121,13 +4110,23 @@ void Dispatcher::onStart(const CommandContext& ctx) {
         // runs in private mode; there is no such config yet, so the
         // normal start card is shown (kPrivateBotNotice is kept in
         // ui_texts.hpp for that mode — see phase9/port-core.md).
-        if (!cfg_.start_img.empty()) {
-            replyPhoto(ctx, cfg_.start_img, ui_texts::kStartPm,
+        if (!cfg_.start_img.empty() &&
+            rich::isUsableInputFile(cfg_.start_img)) {
+            // Rich HTML + declared media (addMedia); classic start
+            // text + styled keyboard as fallback.
+            replyRich(ctx, rich_ui::htmlPhotoCard(
+                               startPmText(ctx.message.from), cfg_.start_img,
+                               ui_texts::startPmKeyboard(
+                                   bot_username_, cfg_.updates_url,
+                                   cfg_.support_url, cfg_.source_url),
+                               startPmText(ctx.message.from)));
+        } else if (!cfg_.start_img.empty()) {
+            replyPhoto(ctx, cfg_.start_img, startPmText(ctx.message.from),
                        ui_texts::startPmKeyboard(
                            bot_username_, cfg_.updates_url, cfg_.support_url,
                            cfg_.source_url));
         } else {
-            replyKb(ctx, ui_texts::kStartPm,
+            replyKb(ctx, startPmText(ctx.message.from),
                     ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                               cfg_.support_url,
                                               cfg_.source_url));
@@ -3139,20 +4138,18 @@ void Dispatcher::onStart(const CommandContext& ctx) {
 }
 
 void Dispatcher::onHelp(const CommandContext& ctx) {
-    // In a group, /help points at the DM (all four refs agree).
-    if (isGroup(ctx)) {
-        std::string url = "https://t.me/" + bot_username_ +
-                          "?start=pm_help";
-        InlineKeyboard kb = {
-            {InlineButton::link("Commands", url)}};
-        replyKb(ctx, ui_texts::kHelpGroup, kb);
+    // /help works in group and DM alike: same rich sections card.
+    if (isGroup(ctx) && trim(ctx.args).empty()) {
+        replyKb(ctx, ui_texts::kHelpGroup, ui_texts::helpMenuKeyboard());
         return;
     }
     std::string arg = lowerStr(trim(ctx.args));
     if (!arg.empty()) {
         // /help <topic> or /help <command>: topic pages first, then
         // the per-command table (§3).
-        std::string topic_text = ui_texts::helpTopicText(arg);
+        std::string topic_text = ui_texts::fmt(
+            ui_texts::helpTopicText(arg),
+            {{"bot", ui_texts::htmlEscape(bot_username_)}});
         if (!topic_text.empty()) {
             replyKb(ctx, topic_text, ui_texts::helpTopicKeyboard());
             return;
@@ -3166,25 +4163,51 @@ void Dispatcher::onHelp(const CommandContext& ctx) {
                                      {{"cmd", ui_texts::htmlEscape(arg)}}));
         return;
     }
-    replyKb(ctx, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+    replyKb(ctx, helpMenuText(), ui_texts::helpMenuKeyboard());
 }
 
 // --- handlers: playback ------------------------------------------------------
 void Dispatcher::onPlay(const CommandContext& ctx) {
+    bool cmd_video = ctx.command == "vplay" ||
+                     ctx.command == "vplayforce";
     if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
+        if (cmd_video) {
+            // Video playback needs a group voice chat; never
+            // silently downgrade /vplay to an audio search.
+            replyHtml(ctx,
+                      "<b>Video needs a group voice chat.</b>\n"
+                      "Use <code>/vplay</code> in a group with an "
+                      "active voice chat — it streams the exact "
+                      "video at up to 720p.");
+            return;
+        }
+        // DM /play: search + preview here; playback itself needs a
+        // group voice chat (or a room). Never a bare refusal.
+        std::string q = trim(ctx.args);
+        if (q.empty()) {
+            replyKb(ctx,
+                    "<h2>Play</h2>\n\nSend <code>/play &lt;song&gt;</code> "
+                    "and I will find it here. To hear it, add me to a "
+                    "group voice chat or open a listening room.",
+                    {{InlineButton::callback("Help & Commands",
+                                             ui_texts::kCbHelpMain,
+                                             ButtonStyle::Primary)}});
+            return;
+        }
+        onSearch(ctx);
         return;
     }
     // Flags: -f (force) -v (video) -s (shuffle, playplaylist only).
-    // -v is accepted and ignored: the backend plays audio in Phase 3
-    // (no video stream), so no `video` field is sent (§10-D13).
+    // -v / vplay: exact-id 720p video in the VC (backend
+    // vc.play video=true); failure is honest, never audio.
     auto words = splitArgs(ctx.args);
     bool flag_f = false;
+    bool flag_v = false;
     std::string query;
     for (const auto& w : words) {
         if (w == "-f") flag_f = true;
-        else if (w == "-v") { /* video: no backend effect */
-        } else if (w == "-s") { /* shuffle: only for /playplaylist */
+        else if (w == "-v") flag_v = true;
+        else if (w == "-s") { /* shuffle: only for /playplaylist */
         } else {
             if (!query.empty()) query += " ";
             query += w;
@@ -3195,6 +4218,20 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // `force` field, and the backend ignores unknown fields).
     bool force = flag_f ||
                  ctx.command == "playforce" || ctx.command == "vplayforce";
+    bool play_next = ctx.command == "playnext";
+    // Index form: /playnext 3 or /playforce 3 (unquoted number = pending position)
+    if((play_next||force)&&query.size()>=1&&query.find_first_not_of("0123456789")==std::string::npos){
+        if(!playAllowed(ctx,force)) return;
+        int64_t pos=std::stoll(query)-1; int64_t chat=vcTarget(ctx);
+        Json qb=Json::objectOf({{"chat_id",Json(chat)},{"action",Json("list")}});
+        IpcResult qr=vcCall(ctx,"queue",qb); const Json* items=qr.ok?qr.data.find("queue"):nullptr;
+        if(!items||pos<0||pos>=(int64_t)items->size()){reply(ctx,"No song at position "+query+" in pending.");return;}
+        const Json& item=items->asArray()[(size_t)pos]; const Json* tr=item.find("track"); std::string tid=tr&&tr->find("id")?tr->find("id")->asString():""; std::string title=tr&&tr->find("title")?tr->find("title")->asString():"";
+        if(force){ if(!ensureAssistant(ctx,chat))return; IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat)},{"action",Json("force")},{"position",Json(pos)},{"track_id",Json(tid)}})); if(!r.ok){replyError(ctx,r);return;} setCallActive(chat,true); reply(ctx,"Playing "+title); return; }
+        IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat)},{"action",Json("move_to_front")},{"position",Json(pos)},{"track_id",Json(tid)}})); if(!r.ok){replyError(ctx,r);return;} store_.del("queue_shuffled:"+std::to_string(chat)); reply(ctx,title+" will play next."); return;
+    }
+    if(query.size()>=2&&query.front()=='"'&&query.back()=='"') query=query.substr(1,query.size()-2);
+    bool video = flag_v || cmd_video;
     // Reply-to media (or media sent with the command as its caption):
     // /play on a replied audio/video/voice/video_note/document plays
     // that Telegram file (source "file"). The core downloads it via
@@ -3213,12 +4250,29 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
             kind = ctx.message.media_kind;
         }
         if (!file_id.empty()) {
+            if (video) {
+                // Replied-file video streaming is not wired;
+                // refuse honestly instead of playing audio only.
+                replyHtml(ctx,
+                          "<b>Replied-file video is not supported "
+                          "yet.</b>\nUse <code>/vplay &lt;YouTube "
+                          "link or name&gt;</code> for 720p video, "
+                          "or <code>/play</code> on the reply for "
+                          "audio.");
+                return;
+            }
             if (!playAllowed(ctx, force)) return;
+            if (!ensureAssistant(ctx, vcTarget(ctx))) return;
             // The replied-file path issues its own backend IPC
             // (vc.play_file) and its own telemetry line.
-            playRepliedFile(ctx, file_id, title, kind);
+            playRepliedFile(ctx, file_id, title, kind, force);
             return;
         }
+        // Bare /play (item 9, TgMusicBot play.go:138): an admin in
+        // an idle group plays their profile audios. Any miss
+        // (non-admin, call active, no profile tracks) falls
+        // through to the usage reply below.
+        if (playProfileAudios(ctx, force)) return;
         emitDispatchToIpc(telemetry::nowUs() - receiptUs(ctx), -1, -1,
                           vcTarget(ctx), false, "no_query");
         replyHtml(ctx, ui_texts::fmt(ui_texts::kNoSongQuery,
@@ -3230,15 +4284,12 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         reply(ctx, "No channel linked. Use /channelplay first.");
         return;
     }
+    if (!ensureAssistant(ctx, vcTarget(ctx))) return;
     // Duration limit (NoxBeats DURATION_LIMIT, default 60 min): enforced
     // on the resolved track after the play call when the engine reports
     // duration_sec; a too-long track is stopped right away.
-    if (force) {
-        // playforce: replace the current track (queue().force_add shape).
-        Json stop_body =
-            Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
-        vcCall(ctx, "stop", stop_body);
-    }
+    // playforce: backend ForcePlay replaces current only, pending preserved.
+    // Never vc.stop here (stop clears whole queue).
     // What was playing before this call: a play that lands while
     // something is already playing queues the new track instead, and
     // the reply is the queued card (§4), not the now-playing card.
@@ -3255,10 +4306,12 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
     // success outcome, and a status message would be visible output.
     if (!ctx.silent_success) {
         int64_t status_id = sendPlayStatus(
-            ctx, vcTarget(ctx), ui_texts::playSearchingText(query));
+            ctx, vcTarget(ctx),
+            ui_texts::nextPlayAckEmoji(vcTarget(ctx)));
         if (status_id > 0) {
             Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                                   ctx.message.from.id, status_id);
+                                   ctx.message.from.id, status_id,
+                                   video, force, play_next);
             startPlayWorker(ctx, std::move(body), vcTarget(ctx),
                             status_id, query, was_active, old_id);
             return;
@@ -3267,7 +4320,7 @@ void Dispatcher::onPlay(const CommandContext& ctx) {
         // below (its own replies surface errors as before).
     }
     Json body = vcPlayBody(vcTarget(ctx), trim(query),
-                           ctx.message.from.id);
+                           ctx.message.from.id, 0, video, force, play_next);
     // Phase 1 telemetry: dispatch -> IPC POST issued, and POST
     // issued -> response received. "POST issued" is measured at the
     // vcCall entry (the core handing the play to the IPC layer); the
@@ -3300,7 +4353,7 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                                  std::string query, bool was_active,
                                  std::string old_id) {
     int64_t receipt = receiptUs(ctx);
-    std::thread([this, ctx, body, chat, status_id, query, was_active,
+    workers_.launch([this, ctx, body, chat, status_id, query, was_active,
                  old_id, receipt] {
         const int64_t t_post = telemetry::nowUs();
         IpcResult r = vcCall(ctx, "play", body);
@@ -3318,22 +4371,19 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
                     // (no owner DM: the failure is already shown to
                     // the user). If the edit fails (message gone),
                     // reply separately — never a silent drop.
-                    std::string err_text = ui_texts::htmlEscape(
-                        "Service error (" + r.error_code +
-                        "): " + r.error_message);
-                    if (!editPlayStatus(chat, status_id, err_text,
-                                        InlineKeyboard{}, true)) {
+                    // Clean user-facing card; raw engine text only
+                    // inside Details (replyError). Never edit the
+                    // status into a raw "Service error (...)" dump.
+                    if (!editPlayStatusError(chat, status_id, r)) {
                         dropPlayStatus(chat, status_id);
                         replyError(ctx, r);
-                    } else {
-                        clearPlayStatus(chat, status_id);
                     }
                     return;
                 }
                 finishPlay(ctx, chat, r, query, was_active, old_id,
                            status_id);
             });
-    }).detach();
+    });
 }
 
 // --- shared vc.play / vc.play_file rendering -------------------------------
@@ -3343,10 +4393,11 @@ void Dispatcher::startPlayWorker(CommandContext ctx, Json body,
 // error itself.
 Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
                             int64_t requested_by,
-                            int64_t play_status_id) {
+                            int64_t play_status_id, bool video, bool force, bool play_next) {
     // §4.4: the room carries the chat's stored speed/bass on every
     // play (record-only until the Phase 5 DSP); the backend reads
-    // them off this body. No `video` / `force` fields (§10-D13).
+    // them off this body. No `force` field (§10-D13); `video`
+    // rides only for /vplay (exact-id 720p, never audio).
     // `play_status_id` (when > 0) is echoed by the backend in its
     // PlayProgress events so the core can route them to the right
     // in-flight /play status message; the backend ignores unknown
@@ -3360,6 +4411,9 @@ Json Dispatcher::vcPlayBody(int64_t chat, const std::string& query,
     });
     if (play_status_id > 0)
         body.set("play_status_id", Json(play_status_id));
+    if (video) body.set("video", Json(true));
+    if (force) body.set("force", Json(true));
+    if (play_next) body.set("play_next", Json(true));
     return body;
 }
 
@@ -3374,7 +4428,7 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
         int64_t dur =
             track->find("duration_sec") ? track->find("duration_sec")->asInt() : 0;
         if (dur > 0 && dur > cfg_.duration_limit_min * 60) {
-            vcCall(ctx, "stop",
+            vcCall(ctx, "skip",
                    Json::objectOf({{"chat_id", Json(chat)}}));
             if (status_msg_id > 0) {
                 // Too long: the status message becomes the refusal.
@@ -3441,7 +4495,9 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
         IpcResult qr = vcCall(ctx, "queue", qbody);
         const Json* items = qr.ok ? qr.data.find("queue") : nullptr;
         if (items && items->size() > 0) {
-            const Json& last = items->asArray()[items->size() - 1];
+            size_t qidx=items->size()-1; std::string qid=r.data.find("queued_track_id")?r.data.find("queued_track_id")->asString():"";
+            for(size_t i=0;i<items->size();++i){const Json* tt=items->asArray()[i].find("track"); if(tt&&tt->find("id")&&tt->find("id")->asString()==qid){qidx=i;break;}}
+            const Json& last = items->asArray()[qidx];
             const Json* lt = last.find("track");
             if (lt) {
                 int64_t by = last.find("requested_by")
@@ -3449,14 +4505,14 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                                  : ctx.message.from.id;
                 ui_texts::CardTrack ct = cardTrack(*lt, by);
                 std::string text = ui_texts::queuedText(
-                    static_cast<int>(items->size()), ct);
+                    static_cast<int>(qidx+1), ct);
                 std::string thumb = effectiveThumb(chat, trackThumb(lt));
                 InlineKeyboard kb = ui_texts::queuedKeyboard(chat, ct.token);
                 // s-alias: the queueing itself still happens (the
                 // backend accepted it); only the success card is
                 // suppressed. Errors above stay visible.
                 if (!ctx.silent_success) {
-                    if (status_msg_id > 0 && thumb.empty()) {
+                    if (status_msg_id > 0) {
                         // Text card: the status message BECOMES the
                         // queued card (same text + keyboard, no
                         // second message). A photo card cannot be
@@ -3471,21 +4527,26 @@ void Dispatcher::finishPlay(const CommandContext& ctx, int64_t chat,
                         // refreshes the right message.
                         if (editPlayStatus(chat, status_msg_id, text, kb,
                                            true)) {
+                            recordQueueCard(chat, ct.token,
+                                            status_msg_id, ct.title);
                             clearPlayStatus(chat, status_msg_id);
                             deleteCommandMessage(ctx);
                             return;
                         }
                         dropPlayStatus(chat, status_msg_id);
-                    } else if (status_msg_id > 0) {
-                        dropPlayStatus(chat, status_msg_id);
                     }
                     if (!thumb.empty() && thumbnailsOn(chat)) {
-                        if (replyPhoto(ctx, thumb, text, kb, false) > 0) {
+                        int64_t pid =
+                            replyPhoto(ctx, thumb, text, kb, false);
+                        if (pid > 0) {
+                            recordQueueCard(chat, ct.token, pid,
+                                            ct.title);
                             deleteCommandMessage(ctx);
                             return;
                         }
                     }
-                    replyKb(ctx, text, kb);
+                    recordQueueCard(chat, ct.token,
+                                    replyKb(ctx, text, kb), ct.title);
                 } else if (status_msg_id > 0) {
                     // Silent success: no card at all — drop the status.
                     dropPlayStatus(chat, status_msg_id);
@@ -3530,25 +4591,53 @@ void Dispatcher::finishNowPlayingCard(const CommandContext& ctx,
         sendNowPlayingCard(chat, now, state_line);
         return;
     }
+    // Edit the emoji ack into the Now Playing card in place —
+    // rich edit carries the thumbnail block, so no second bubble
+    // and no delete+send (user order 2026-12-12). Fall back to a
+    // text edit, and only then to drop+send.
     const Json* track = now.find("track");
-    std::string thumb =
-        track ? effectiveThumb(chat, trackThumb(track)) : "";
-    if (thumb.empty()) {
-        std::string text;
-        InlineKeyboard kb;
-        ui_texts::CardTrack ct;
-        std::string norm;
-        if (nowPlayingCardParts(chat, now, state_line, text, kb, ct,
-                                norm) &&
-            editPlayStatus(chat, status_msg_id, text, kb, true)) {
+    std::string text;
+    InlineKeyboard kb;
+    ui_texts::CardTrack ct;
+    std::string norm;
+    if (track && nowPlayingCardParts(chat, now, state_line, text, kb,
+                                     ct, norm)) {
+        std::string thumb = effectiveThumb(chat, trackThumb(track));
+        std::string requester;
+        auto rn = store_.get("last_requester_name:" +
+                             std::to_string(chat));
+        requester = rn ? *rn : "";
+        ui_texts::CardTrack rct = ct;
+        if (!requester.empty()) rct.requester = requester;
+        bool paused = false;
+        if (const Json* pp = now.find("paused")) paused = pp->asBool();
+        if (const Json* pp = now.find("is_paused")) paused = pp->asBool();
+        if (thumb.empty() || rich::isUsableInputFile(thumb)) {
+            rich_ui::RichCard card = rich_ui::nowPlayingCard(
+                rct, norm, thumbnailsOn(chat) ? thumb : std::string(),
+                paused, kb, text);
+            std::string err;
+            if (card.ok &&
+                tg_.editRichMessage(chat, status_msg_id, card.message,
+                                    card.keyboard, &err)) {
+                recordCard(chat, status_msg_id, false);
+                std::string track_id =
+                    track->find("id") ? track->find("id")->asString()
+                                      : "";
+                reportCardId(chat, track_id, status_msg_id);
+                clearPlayStatus(chat, status_msg_id);
+                return;
+            }
+            std::cerr << "[play] rich ack edit failed in chat " << chat
+                      << ": " << err << "; text edit\n";
+        }
+        if (editPlayStatus(chat, status_msg_id, text, kb, true)) {
             recordCard(chat, status_msg_id, false);
             clearPlayStatus(chat, status_msg_id);
             return;
         }
-        dropPlayStatus(chat, status_msg_id);
-    } else {
-        dropPlayStatus(chat, status_msg_id);
     }
+    dropPlayStatus(chat, status_msg_id);
     sendNowPlayingCard(chat, now, state_line);
 }
 
@@ -3562,7 +4651,7 @@ void Dispatcher::finishNowPlayingCard(const CommandContext& ctx,
 bool Dispatcher::playRepliedFile(const CommandContext& ctx,
                                  const std::string& file_id,
                                  const std::string& title,
-                                 const std::string& kind) {
+                                 const std::string& kind, bool force) {
     int64_t chat = vcTarget(ctx);
     // Status first, as for a query play: the download is the slow
     // step, and it must run on the main thread (TDLib calls are
@@ -3570,15 +4659,18 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
     // wait visible. Silent plays skip the status (legacy path).
     int64_t status_id = 0;
     if (!ctx.silent_success)
-        status_id = sendPlayStatus(ctx, chat, ui_texts::kPlayFetchingFile);
+        status_id = sendPlayStatus(ctx, chat,
+                                   ui_texts::nextPlayAckEmoji(chat));
     std::string saved, err;
     if (!tg_.downloadFile(file_id, cfg_.data_dir + "/replied", saved, err)) {
         if (status_id > 0) {
-            if (!editPlayStatus(chat, status_id,
-                                ui_texts::htmlEscape(
-                                    "Could not fetch the replied file: " +
-                                    err),
-                                InlineKeyboard{}, true)) {
+            if (!editPlayStatus(
+                    chat, status_id,
+                    "<b>Could not play that</b>\nTry again in a "
+                    "moment, or play another song.\n<details>"
+                    "<summary>Details</summary>" +
+                        ui_texts::htmlEscape(err) + "</details>",
+                    InlineKeyboard{}, true)) {
                 dropPlayStatus(chat, status_id);
                 reply(ctx, "Could not fetch the replied file: " + err);
             } else {
@@ -3605,14 +4697,12 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
         {"title", Json(track_title)},
         {"kind", Json(kind)},
         {"requested_by", Json(ctx.message.from.id)},
+        {"force", Json(force)},
     });
     // The file is local now; the remaining work is the voice join.
     // (vc.play_file stays synchronous: it is record + join, no
     // resolve, and the JoinRequest handshake already runs on its own
     // worker thread — a status edit here is visible before the call.)
-    if (status_id > 0)
-        editPlayStatus(chat, status_id, ui_texts::kPlayJoining,
-                       InlineKeyboard{}, true);
     const int64_t t_post = telemetry::nowUs();
     IpcResult r = vcCall(ctx, "vc.play_file", body);
     const int64_t t_resp = telemetry::nowUs();
@@ -3622,15 +4712,9 @@ bool Dispatcher::playRepliedFile(const CommandContext& ctx,
                            : r.error_code + ": " + r.error_message);
     if (!r.ok) {
         if (status_id > 0) {
-            std::string err_text = ui_texts::htmlEscape(
-                "Service error (" + r.error_code +
-                "): " + r.error_message);
-            if (!editPlayStatus(chat, status_id, err_text,
-                                InlineKeyboard{}, true)) {
+            if (!editPlayStatusError(chat, status_id, r)) {
                 dropPlayStatus(chat, status_id);
                 replyError(ctx, r);
-            } else {
-                clearPlayStatus(chat, status_id);
             }
         } else {
             replyError(ctx, r);
@@ -3660,13 +4744,20 @@ void Dispatcher::onPause(const CommandContext& ctx) {
     // pause. No core-side voice step remains.
     if (!ctx.silent_success) {
         if (state.find("track"))
-            sendNowPlayingCard(vcTarget(ctx), state, state_line);
+            editNowPlayingCard(vcTarget(ctx), state);
         else
             replyHtml(ctx, state_line);
+    }
+    // TODO1-D timed pause: /pause 5m auto-resumes (Arc room_state).
+    int secs = parseDurationSec(trim(ctx.args));
+    if (secs > 0) {
+        scheduleRevert(vcTarget(ctx), "pause", secs);
+        reply(ctx, "Auto-resume in " + trim(ctx.args) + ".");
     }
 }
 
 void Dispatcher::onResume(const CommandContext& ctx) {
+    reverts_.erase(vcTarget(ctx));  // manual resume cancels auto-revert
     if (!canManageVc(ctx)) return;
     if (!callActive(vcTarget(ctx))) {
         reply(ctx, "Nothing is playing.");
@@ -3684,13 +4775,17 @@ void Dispatcher::onResume(const CommandContext& ctx) {
     // Mirror of onPause: the backend's resume is the resume.
     if (!ctx.silent_success) {
         if (state.find("track"))
-            sendNowPlayingCard(vcTarget(ctx), state, state_line);
+            editNowPlayingCard(vcTarget(ctx), state);
         else
             replyHtml(ctx, state_line);
     }
 }
 
 void Dispatcher::onSkip(const CommandContext& ctx) {
+    static std::map<int64_t,int64_t> last_skip;
+    int64_t now_s = (int64_t)std::time(nullptr);
+    if (now_s - last_skip[vcTarget(ctx)] < 3) return;
+    last_skip[vcTarget(ctx)] = now_s;
     if (!canManageVc(ctx)) return;
     if (!callActive(vcTarget(ctx))) {
         reply(ctx, "Nothing is playing.");
@@ -3709,13 +4804,33 @@ void Dispatcher::onSkip(const CommandContext& ctx) {
         // the new card. A backend failure would already have been
         // reported above via replyError.
         if (!ctx.silent_success)
-            sendNowPlayingCard(vcTarget(ctx), *np, ui_texts::kCtlSkipped);
+            editNowPlayingCard(vcTarget(ctx), *np);
     } else {
         // Queue empty: the backend stopped, so the call is inactive.
         setCallActive(vcTarget(ctx), false);
         if (!ctx.silent_success)
             reply(ctx, "Skipped — the queue is now empty.");
     }
+}
+
+// /previous, /prev, /back: walk back to the previous track.
+// The backend owns the play-history stack (vc.previous) and
+// joins the call itself, so this works after /end too — no
+// callActive gate here.
+void Dispatcher::onPrevious(const CommandContext& ctx) {
+    if (!canManageVc(ctx)) return;
+    Json body = Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
+    IpcResult r = vcCall(ctx, "previous", body);
+    if (!r.ok) {
+        if (r.error_message.find("no previous") != std::string::npos)
+            reply(ctx, "No previous track in this chat.");
+        else
+            replyError(ctx, r);
+        return;
+    }
+    setCallActive(vcTarget(ctx), true);
+    const Json* np = r.data.find("now_playing");
+    if (np && !ctx.silent_success) editNowPlayingCard(vcTarget(ctx), *np);
 }
 
 // /autoplay-skip, /askip (Phase 6): force an autoplay mix pick now.
@@ -3738,8 +4853,7 @@ void Dispatcher::onAutoplaySkip(const CommandContext& ctx) {
     const Json* np = r.data.find("now_playing");
     const Json* track = np ? np->find("track") : nullptr;
     if (np && track && !track->isNull()) {
-        sendNowPlayingCard(vcTarget(ctx), *np,
-                           "Autoplay skipped — now playing");
+        editNowPlayingCard(vcTarget(ctx), *np);
     } else {
         setCallActive(vcTarget(ctx), false);
         reply(ctx, "Autoplay skipped — the queue is now empty.");
@@ -3747,7 +4861,12 @@ void Dispatcher::onAutoplaySkip(const CommandContext& ctx) {
 }
 
 void Dispatcher::onStop(const CommandContext& ctx) {
+    static std::map<int64_t,int64_t> last_stop;
+    int64_t now_s = (int64_t)std::time(nullptr);
+    if (now_s - last_stop[vcTarget(ctx)] < 5) return;
+    last_stop[vcTarget(ctx)] = now_s;
     if (!canManageVc(ctx)) return;
+    settleAllQueueCards(vcTarget(ctx), "Queue cleared");
     bool was_active = callActive(vcTarget(ctx));
     Json body = Json::objectOf({{"chat_id", Json(vcTarget(ctx))}});
     IpcResult r = vcCall(ctx, "stop", body);
@@ -3763,12 +4882,23 @@ void Dispatcher::onStop(const CommandContext& ctx) {
         return;
     }
     if (!ctx.silent_success) {
-        if (was_active)
-            replyHtml(ctx, ui_texts::fmt(ui_texts::kStoppedCard,
-                                         {{"user", ui_texts::htmlEscape(
-                                                       userLabel(ctx))}}));
-        else
-            replyHtml(ctx, ui_texts::kCtlNotStreaming);
+        // One "Playback stopped" reply; leave/queue-clear already
+        // done above in background, and the message deletes itself
+        // after 10s (user order 2026-12-12).
+        std::string stop_user = userLabel(ctx);
+        if (stop_user.empty() || stop_user == "0") {
+            auto rn = store_.get("last_requester_name:" +
+                                 std::to_string(vcTarget(ctx)));
+            stop_user = rn && !rn->empty() ? *rn : "you";
+        }
+        int64_t id = was_active
+            ? replyHtml(ctx, ui_texts::fmt(
+                                 ui_texts::kStoppedCard,
+                                 {{"user", ui_texts::htmlEscape(
+                                               stop_user)}}))
+            : -1;
+        if (id > 0)
+            scheduleDeleteAfter(ctx.message.chat.id, id, 10);
     }
 }
 
@@ -3802,10 +4932,6 @@ bool Dispatcher::applyVolume(const CommandContext& ctx, int64_t chat_id,
 // out-of-range inputs are refused honestly before any backend call;
 // with nothing in the call the answer is "Not in call."
 void Dispatcher::onVolume(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
     if (!canManageVc(ctx)) return;
     std::string arg = trim(ctx.args);
     if (arg.empty()) {
@@ -3858,10 +4984,7 @@ void Dispatcher::onVolume(const CommandContext& ctx) {
 // queued card, with the Play Now button). The fetching message is
 // edited in place with the outcome, so the chat sees one message.
 void Dispatcher::onMix(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
+    if (!isGroup(ctx)) { onSearch(ctx); return; }
     if (!playAllowed(ctx, false)) return;
     int64_t chat = vcTarget(ctx);
     std::string query = trim(ctx.args);
@@ -3872,7 +4995,10 @@ void Dispatcher::onMix(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kMixUsage);
         return;
     }
-    int64_t fetching = reply(ctx, ui_texts::kMixFetching);
+    std::string ack_err;
+    int64_t fetching = tg_.sendPlainTextId(
+        chat, ui_texts::nextPlayAckEmoji(chat), ctx.message.message_id,
+        &ack_err);
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
         {"query", Json(query)},
@@ -4030,11 +5156,29 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
     int64_t chat = vcTarget(ctx);
     if (args.empty()) {
         int n = chatRtIntField(chat, "loop", 0);
-        replyHtml(ctx, n > 0 ? ui_texts::kCtlLoopOn
-                             : "Usage: /loop <1-10|off>");
+        bool lq = chatRtIntField(chat, "loop_queue", 0) != 0;
+        replyHtml(ctx, lq ? ui_texts::kCtlLoopQueueOn
+                    : n > 0 ? ui_texts::kCtlLoopOn
+                            : "Usage: /loop <1-10|queue|off>");
         return;
     }
     std::string a = lowerStr(args[0]);
+    if (a == "queue") {
+        // Loop-queue mode (openradiobot /loop queue, audit
+        // 2026-12-13 item 25): ended track re-queues at the end.
+        Json body = Json::objectOf({
+            {"chat_id", Json(chat)},
+            {"loop_queue", Json(true)},
+        });
+        IpcResult r = vcCall(ctx, "loop", body);
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        setChatRtField(chat, "loop_queue", "1");
+        replyHtml(ctx, ui_texts::kCtlLoopQueueOn);
+        return;
+    }
     int64_t count = -1;
     if (a == "off" || a == "disable") {
         count = 0;
@@ -4044,7 +5188,7 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
         if (n > 10) n = 10;
         count = n;
     } else {
-        reply(ctx, "Usage: /loop <1-10|off>");
+        reply(ctx, "Usage: /loop <1-10|queue|off>");
         return;
     }
     // Native vc.loop (§1.8, §10-D3): the backend replays the current
@@ -4061,6 +5205,7 @@ void Dispatcher::onLoop(const CommandContext& ctx) {
         return;
     }
     setChatRtField(chat, "loop", std::to_string(count));
+    if (count == 0) setChatRtField(chat, "loop_queue", "0");
     replyHtml(ctx, count > 0 ? ui_texts::kCtlLoopOn
                              : ui_texts::kCtlLoopOff);
 }
@@ -4144,6 +5289,7 @@ void Dispatcher::onClear(const CommandContext& ctx) {
         {"action", Json("clear")},
     });
     IpcResult r = vcCall(ctx, "queue", body);
+    if (r.ok) settleAllQueueCards(vcTarget(ctx), "Queue cleared");
     if (!r.ok) {
         replyError(ctx, r);
         return;
@@ -4197,7 +5343,14 @@ void Dispatcher::onRestore(const CommandContext& ctx) {
             {"requested_by", Json(ctx.message.from.id)},
         });
         IpcResult r = vcCall(ctx, "queue", body);
-        if (!r.ok) break;
+        if (!r.ok) {
+            // Duplicate admission: a track already playing/queued
+            // is skipped, the rest still restores.
+            if (r.error_message.find("already in the queue") !=
+                std::string::npos)
+                continue;
+            break;
+        }
         ++added;
     }
     if (added) {
@@ -4332,62 +5485,31 @@ void Dispatcher::onMove(const CommandContext& ctx) {
     }
     int64_t from = std::stoll(args[0]);
     int64_t to = std::stoll(args[1]);
-    // The vc queue contract has no move: implement it as list -> remove
-    // -> re-add at the target position (real IPC calls, same effect).
-    // Positions are the 1-based up-next numbers from /queue; the
-    // backend list is waiting-only and 0-based (§1.7, §10-D4), so
-    // display N is waiting index N−1. Display 1 is the first waiting
-    // track — the current track is never in the list and can never be
-    // moved (the old "Cannot move the currently playing track" guard
-    // for from==1 was the index-0 bug).
-    Json list_body = Json::objectOf({
-        {"chat_id", Json(vcTarget(ctx))},
-        {"action", Json("list")},
-    });
-    IpcResult q = vcCall(ctx, "queue", list_body);
-    if (!q.ok) {
-        replyError(ctx, q);
-        return;
-    }
-    const Json* items = q.data.find("queue");
-    if (!items || from < 1 || to < 1 ||
-        from > static_cast<int64_t>(items->size()) ||
-        to > static_cast<int64_t>(items->size())) {
+    if (from < 1 || to < 1) {
         replyHtml(ctx, ui_texts::kRemoveBadPos);
         return;
-    }
-    std::vector<Json> tracks;
-    for (const auto& item : items->asArray()) {
-        const Json* t = item.find("track");
-        if (t) tracks.push_back(*t);
     }
     if (from == to) {
         reply(ctx, "Already at position " + std::to_string(to) + ".");
         return;
     }
-    Json moved = tracks[static_cast<size_t>(from) - 1];
-    tracks.erase(tracks.begin() + (from - 1));
-    tracks.insert(tracks.begin() + (to - 1), moved);
-    // Rebuild the whole waiting queue: remove every waiting item
-    // (0-based positions, from the end so positions stay valid),
-    // then re-add in the new order.
-    for (int64_t pos = static_cast<int64_t>(items->size()) - 1; pos >= 0;
-         --pos) {
-        Json rm = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("remove")},
-            {"position", Json(pos)},
-        });
-        vcCall(ctx, "queue", rm);
-    }
-    for (const auto& t : tracks) {
-        Json add = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("add")},
-            {"track", t},
-            {"requested_by", Json(ctx.message.from.id)},
-        });
-        vcCall(ctx, "queue", add);
+    // One atomic backend move (vc.queue action=move, 0-based
+    // waiting positions). The old list -> remove-all -> re-add
+    // rebuild lost requesters and broke under duplicate
+    // admission.
+    Json body = Json::objectOf({
+        {"chat_id", Json(vcTarget(ctx))},
+        {"action", Json("move")},
+        {"from", Json(from - 1)},
+        {"to", Json(to - 1)},
+    });
+    IpcResult r = vcCall(ctx, "queue", body);
+    if (!r.ok) {
+        if (r.error_message.find("out of range") != std::string::npos)
+            replyHtml(ctx, ui_texts::kRemoveBadPos);
+        else
+            replyError(ctx, r);
+        return;
     }
     replyHtml(ctx, ui_texts::queueMovedText(static_cast<int>(from),
                                               static_cast<int>(to),
@@ -4400,53 +5522,25 @@ void Dispatcher::onShuffle(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kCtlNotStreaming);
         return;
     }
-    Json list_body = Json::objectOf({
+    // One atomic backend shuffle of the waiting queue
+    // (vc.queue action=shuffle); the rebuild it replaces lost
+    // requesters and broke under duplicate admission.
+    Json body = Json::objectOf({
         {"chat_id", Json(vcTarget(ctx))},
-        {"action", Json("list")},
+        {"action", Json("shuffle")},
     });
-    IpcResult q = vcCall(ctx, "queue", list_body);
-    if (!q.ok) {
-        replyError(ctx, q);
+    IpcResult r = vcCall(ctx, "queue", body);
+    if (!r.ok) {
+        replyError(ctx, r);
         return;
     }
-    const Json* items = q.data.find("queue");
-    // Waiting-only list (§1.7): every item is a waiting track, so
-    // two waiting tracks are enough to shuffle.
+    const Json* items = r.data.find("queue");
     if (!items || items->size() < 2) {
         replyHtml(ctx, ui_texts::kShuffleFew);
         return;
     }
-    std::vector<Json> pending;
-    for (size_t i = 0; i < items->size(); ++i) {
-        const Json* t = items->asArray()[i].find("track");
-        if (t) pending.push_back(*t);
-    }
-    std::random_device rd;
-    std::mt19937 rng(rd());
-    std::shuffle(pending.begin(), pending.end(), rng);
-    // Rebuild the waiting queue in shuffled order: remove every
-    // waiting item (0-based positions, from the end so positions
-    // stay valid), then re-add.
-    for (int64_t pos = static_cast<int64_t>(pending.size()) - 1; pos >= 0;
-         --pos) {
-        Json rm = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("remove")},
-            {"position", Json(pos)},
-        });
-        vcCall(ctx, "queue", rm);
-    }
-    for (const auto& t : pending) {
-        Json add = Json::objectOf({
-            {"chat_id", Json(vcTarget(ctx))},
-            {"action", Json("add")},
-            {"track", t},
-            {"requested_by", Json(ctx.message.from.id)},
-        });
-        vcCall(ctx, "queue", add);
-    }
     replyHtml(ctx, ui_texts::queueShuffledText(
-                        static_cast<int>(pending.size()), userLabel(ctx)));
+                        static_cast<int>(items->size()), userLabel(ctx)));
 }
 
 void Dispatcher::onPos(const CommandContext& ctx) {
@@ -4525,56 +5619,48 @@ void Dispatcher::onSpeed(const CommandContext& ctx) {
     }
     if (!canManageVc(ctx)) return;
     std::string a = lowerStr(args[0]);
-    double s = 0;
+    double sp = 0;
     if (a == "normal" || a == "reset" || a == "off") {
-        s = 1.0;
+        sp = 1.0;
     } else {
         if (!a.empty() && a.back() == 'x') a.pop_back();
         char* end = nullptr;
-        s = std::strtod(a.c_str(), &end);
+        sp = std::strtod(a.c_str(), &end);
         if (a.empty() || end == a.c_str() || *end != '\0' ||
-            !std::isfinite(s))
-            s = 0;
+            !std::isfinite(sp))
+            sp = 0;
     }
-    // atempo accepts 0.5–100.0 in a single filter (§9: 0.50x–4.00x),
-    // so no chaining is needed for the widened range.
-    if (s < 0.5 || s > 4.0) {
+    if (sp < 0.5 || sp > 4.0) {
         reply(ctx, "Speed must be 0.5x to 4.0x.");
         return;
     }
-    setChatRtField(chat, "speed", std::to_string(s));
-    // The backend owns the audio pipeline: live speed filtering is a
-    // backend DSP job (Phase 5). The value is stored (what /pos and
-    // /speed report) and the stream is restarted at the current
-    // position; the reply says plainly that the speed did not change.
-    char b[16];
-    std::snprintf(b, sizeof b, "%.2g", s);
-    Json np, track;
-    if (!nowPlaying(chat, np, track)) {
-        reply(ctx, "Nothing is playing.");
-        return;
-    }
-    const Json* paused = np.find("paused");
-    if (paused && paused->asBool()) {
-        reply(ctx, "Playback is paused.");
-        return;
-    }
-    int64_t pos =
-        np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+    // Applied speed (port group A item 1 — NoxBeats atempo /
+    // Parvati restart-at-position): vc.speed stores the value on
+    // the room AND pushes it to the running DSP stream as a
+    // zero-restart parameter change. live_applied in the response
+    // is the backend's confirmation; the reply never claims the
+    // speed changed when it was only recorded for the next track.
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
-        {"position_sec", Json(std::max<int64_t>(1, pos))},
+        {"speed", Json(sp)},
     });
-    IpcResult r = vcCall(ctx, "seek", body);
+    IpcResult r = vcCall(ctx, "speed", body);
     if (!r.ok) {
         replyError(ctx, r);
         return;
     }
-    reply(ctx, std::string("Speed ") + b +
-                   "x saved, but the backend cannot apply audio filters "
-                   "yet — the stream restarted at the current position "
-                   "at the old speed. Live filtering lands with the "
-                   "Phase 5 backend DSP.");
+    setChatRtField(chat, "speed", std::to_string(sp));
+    char b[16];
+    std::snprintf(b, sizeof b, "%.2g", sp);
+    bool live = false;
+    if (const Json* la = r.data.find("live_applied")) live = la->asBool();
+    if (live) {
+        reply(ctx, std::string("Speed set to ") + b + "x.");
+    } else {
+        reply(ctx, std::string("Speed ") + b +
+                       "x saved — it applies from the next track "
+                       "(nothing is playing right now).");
+    }
 }
 
 void Dispatcher::onBass(const CommandContext& ctx) {
@@ -4596,37 +5682,29 @@ void Dispatcher::onBass(const CommandContext& ctx) {
         reply(ctx, "Bass must be 0-100.");
         return;
     }
-    setChatRtField(chat, "bass", std::to_string(lvl));
-    // Same honest limit as /speed: live bass filtering is a backend
-    // DSP job (Phase 5). The value is stored and the stream is
-    // restarted at the current position; the reply says plainly that
-    // the bass did not change.
-    Json np, track;
-    if (!nowPlaying(chat, np, track)) {
-        reply(ctx, "Nothing is playing.");
-        return;
-    }
-    const Json* paused = np.find("paused");
-    if (paused && paused->asBool()) {
-        reply(ctx, "Playback is paused.");
-        return;
-    }
-    int64_t pos =
-        np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+    // Applied bass (port group A item 1 — NoxBeats bass/equalizer/
+    // alimiter chain): vc.bass stores the level on the room AND
+    // pushes it to the running DSP stream live. Same honest
+    // live_applied reporting as /speed.
     Json body = Json::objectOf({
         {"chat_id", Json(chat)},
-        {"position_sec", Json(std::max<int64_t>(1, pos))},
+        {"bass", Json(static_cast<int64_t>(lvl))},
     });
-    IpcResult r = vcCall(ctx, "seek", body);
+    IpcResult r = vcCall(ctx, "bass", body);
     if (!r.ok) {
         replyError(ctx, r);
         return;
     }
-    reply(ctx, "Bass " + std::to_string(lvl) +
-                   " saved, but the backend cannot apply audio filters "
-                   "yet — the stream restarted at the current position "
-                   "unchanged. Live filtering lands with the Phase 5 "
-                   "backend DSP.");
+    setChatRtField(chat, "bass", std::to_string(lvl));
+    bool live = false;
+    if (const Json* la = r.data.find("live_applied")) live = la->asBool();
+    if (live) {
+        reply(ctx, "Bass set to " + std::to_string(lvl) + ".");
+    } else {
+        reply(ctx, "Bass " + std::to_string(lvl) +
+                       " saved — it applies from the next track "
+                       "(nothing is playing right now).");
+    }
 }
 
 void Dispatcher::onMute(const CommandContext& ctx) {
@@ -4653,6 +5731,16 @@ void Dispatcher::onMute(const CommandContext& ctx) {
         return;
     }
     replyHtml(ctx, mute ? ui_texts::kCtlMuted : ui_texts::kCtlUnmuted);
+    // TODO1-D timed mute: /mute 30s auto-unmutes.
+    if (mute) {
+        int secs = parseDurationSec(trim(ctx.args));
+        if (secs > 0) {
+            scheduleRevert(chat, "mute", secs);
+            reply(ctx, "Auto-unmute in " + trim(ctx.args) + ".");
+        }
+    } else {
+        reverts_.erase(chat);
+    }
 }
 
 void Dispatcher::onJoin(const CommandContext& ctx) {
@@ -4828,9 +5916,12 @@ void Dispatcher::onLyrics(const CommandContext& ctx) {
     size_t first_room = 4096 > header.size() ? 4096 - header.size() : 0;
     std::string first_chunk = ui_texts::truncUtf8(
         ui_texts::htmlEscape(text), static_cast<int>(first_room));
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kLyricsCard,
-                                 {{"title", ui_texts::htmlEscape(card_title)},
-                                  {"lyrics", first_chunk}}));
+    replyRich(ctx, rich_ui::lyricsCard(
+                       card_title, rich::htmlUnescape(first_chunk),
+                       ui_texts::fmt(ui_texts::kLyricsCard,
+                                     {{"title",
+                                       ui_texts::htmlEscape(card_title)},
+                                      {"lyrics", first_chunk}})));
     // Remaining chunks (plain text, 4096 chars each). The first chunk
     // is a prefix of the escaped text, so its byte size is the exact
     // offset to resume from.
@@ -4899,6 +5990,34 @@ std::string Dispatcher::searchResultsText(const std::string& query,
     return text;
 }
 
+std::vector<rich_ui::SearchRow> Dispatcher::searchResultRows(
+    const Json& results, int page) {
+    std::vector<rich_ui::SearchRow> rows;
+    size_t start = static_cast<size_t>((page - 1) * 10);
+    size_t end = std::min(results.size(), start + 10);
+    for (size_t i = start; i < end; ++i) {
+        const Json& t = results.asArray()[i];
+        auto str_field = [&t](const char* key) {
+            const Json* f = t.find(key);
+            return f ? f->asString() : std::string();
+        };
+        rich_ui::SearchRow r;
+        r.n = static_cast<int>(i + 1);
+        r.title = str_field("title");
+        r.url = str_field("url");
+        r.artists = str_field("artist");
+        if (r.artists.empty()) r.artists = str_field("uploader");
+        r.duration = str_field("duration_str");
+        if (r.duration.empty()) {
+            const Json* ds = t.find("duration_sec");
+            if (ds && ds->asInt() > 0) r.duration = ui_texts::mmss(ds->asInt());
+        }
+        if (const Json* l = t.find("is_live")) r.is_live = l->asBool();
+        rows.push_back(std::move(r));
+    }
+    return rows;
+}
+
 InlineKeyboard Dispatcher::searchResultsKeyboard(int64_t user_id,
                                                  const std::string& query,
                                                  const Json& results,
@@ -4952,6 +6071,67 @@ void Dispatcher::onSearch(const CommandContext& ctx) {
     }
     store_.set("searchcool:" + std::to_string(ctx.message.from.id),
                std::to_string(now_s));
+    // Typed search (lemonic createSearchResults): /search album|
+    // playlist|artist <query> lists Deezer collections; tapping one
+    // opens its tracklist card (pl:search:col:...).
+    {
+        std::string first = lowerStr(query.substr(0, query.find(' ')));
+        if ((first == "album" || first == "playlist" ||
+             first == "artist") &&
+            query.size() > first.size()) {
+            std::string rest = trim(query.substr(first.size()));
+            if (!rest.empty()) {
+                Json tbody = Json::objectOf({
+                    {"query", Json(rest)},
+                    {"type", Json(first)},
+                    {"limit", Json(static_cast<int64_t>(10))},
+                });
+                IpcResult tr = ipc_.post("search", tbody, 20);
+                if (!tr.ok) {
+                    replyError(ctx, tr);
+                    return;
+                }
+                const Json* cols = tr.data.find("collections");
+                if (!cols || cols->size() == 0) {
+                    replyHtml(ctx, ui_texts::kSearchNoResults);
+                    return;
+                }
+                std::string text = "<b>" + first + " results for " +
+                                   ui_texts::htmlEscape(rest) +
+                                   "</b> (Deezer)\n";
+                InlineKeyboard kb;
+                int i = 0;
+                for (const auto& c : cols->asArray()) {
+                    ++i;
+                    std::string title = c.find("title")
+                                            ? c.find("title")->asString()
+                                            : "";
+                    std::string artist = c.find("artist")
+                                             ? c.find("artist")->asString()
+                                             : "";
+                    std::string cid =
+                        c.find("id") ? c.find("id")->asString() : "";
+                    text += std::to_string(i) + ". <b>" +
+                            ui_texts::htmlEscape(title) + "</b>";
+                    if (!artist.empty())
+                        text += " — " + ui_texts::htmlEscape(artist);
+                    if (const Json* tc = c.find("track_count");
+                        tc && tc->asInt() > 0)
+                        text += " (" + std::to_string(tc->asInt()) +
+                                " tracks)";
+                    text += "\n";
+                    std::string label = std::to_string(i) + ". " + title;
+                    if (label.size() > 48) label = label.substr(0, 48);
+                    kb.push_back({InlineButton::callback(
+                        label,
+                        "pl:search:col:" + first + ":" + cid + ":" +
+                            std::to_string(ctx.message.from.id))});
+                }
+                replyKb(ctx, text, kb);
+                return;
+            }
+        }
+    }
     // Optional source prefix: ne: -> NetEase, else vc-ts (all sources).
     bool netease = query.rfind("ne:", 0) == 0 ||
                    query.rfind("netease:", 0) == 0;
@@ -4986,11 +6166,209 @@ void Dispatcher::onSearch(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kSearchNoResults);
         return;
     }
-    int64_t msg = replyKb(ctx, searchResultsText(q, *results, 1),
-                          searchResultsKeyboard(ctx.message.from.id, q,
-                                                *results, 1));
+    int total_pages = static_cast<int>((results->size() + 9) / 10);
+    int64_t msg = replyRich(
+        ctx, rich_ui::searchCard(
+                 q, searchResultRows(*results, 1), 1, total_pages,
+                 searchResultsKeyboard(ctx.message.from.id, q, *results, 1),
+                 searchResultsText(q, *results, 1)));
     if (msg > 0)
         storeSearchSession(ctx.message.from.id, q, *results, msg);
+}
+
+
+// --- /genre + typed collections (port group C, items 19/24) --------
+// beetube genre/latest browse + lemonic typed album/playlist search,
+// over the backend's Deezer-backed search.query typed modes.
+
+void Dispatcher::onGenre(const CommandContext& ctx) {
+    std::string arg = trim(ctx.args);
+    IpcResult r = ipc_.post(
+        "search",
+        Json::objectOf({{"type", Json("genres")},
+                        {"query", Json("")}}),
+        20);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* genres = r.data.find("genres");
+    if (!genres || genres->size() == 0) {
+        replyHtml(ctx, ui_texts::kSearchNoResults);
+        return;
+    }
+    if (!arg.empty()) {
+        // /genre <name|id>: straight to that genre's chart tracks.
+        std::string want = lowerStr(arg);
+        for (const auto& g : genres->asArray()) {
+            std::string name =
+                g.find("name") ? g.find("name")->asString() : "";
+            int64_t gid = g.find("id") ? g.find("id")->asInt() : 0;
+            if (lowerStr(name) == want ||
+                std::to_string(gid) == arg) {
+                TgCallbackQuery cq;
+                cq.chat_id = ctx.message.chat.id;
+                cq.from = ctx.message.from;
+                cq.has_message = false;
+                cbSearch(cq, {"pl", "search", "genre",
+                              std::to_string(gid),
+                              std::to_string(ctx.message.from.id)});
+                return;
+            }
+        }
+        replyHtml(ctx, "Unknown genre. Send /genre for the list.");
+        return;
+    }
+    std::string text = "<b>Genres</b> (Deezer charts)\nTap one for its top tracks.";
+    InlineKeyboard kb;
+    std::vector<InlineButton> row;
+    for (const auto& g : genres->asArray()) {
+        std::string name =
+            g.find("name") ? g.find("name")->asString() : "";
+        int64_t gid = g.find("id") ? g.find("id")->asInt() : 0;
+        if (name.empty() || gid == 0) continue;
+        row.push_back(InlineButton::callback(
+            name, "pl:search:genre:" + std::to_string(gid) + ":" +
+                      std::to_string(ctx.message.from.id)));
+        if (row.size() == 2) {
+            kb.push_back(row);
+            row.clear();
+        }
+    }
+    if (!row.empty()) kb.push_back(row);
+    replyKb(ctx, text, kb);
+}
+
+bool Dispatcher::renderCollectionCard(const TgCallbackQuery& cq,
+                                      const std::string& kind,
+                                      const std::string& id) {
+    Json body = Json::objectOf({
+        {"type", Json("collection")},
+        {"kind", Json(kind)},
+        {"id", Json(id)},
+        {"query", Json("")},
+        {"limit", Json(static_cast<int64_t>(50))},
+    });
+    IpcResult r = ipc_.post("search", body, 20);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return false;
+    }
+    const Json* col = r.data.find("collection");
+    const Json* results = r.data.find("results");
+    std::string title = col && col->find("title")
+                            ? col->find("title")->asString()
+                            : kind;
+    std::string artist = col && col->find("artist")
+                             ? col->find("artist")->asString()
+                             : "";
+    if (!results || results->size() == 0) {
+        answerCb(cq, ui_texts::kSearchNoResults, true);
+        return false;
+    }
+    std::string text = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+    if (!artist.empty())
+        text += " — " + ui_texts::htmlEscape(artist);
+    text += "\n" + kind + " · " +
+            std::to_string(results->size()) + " tracks (Deezer)\n";
+    int i = 0;
+    for (const auto& t : results->asArray()) {
+        ++i;
+        if (i > 20) {
+            text += "… and " +
+                    std::to_string(results->size() - 20) + " more\n";
+            break;
+        }
+        std::string tt =
+            t.find("title") ? t.find("title")->asString() : "";
+        std::string ta =
+            t.find("artist") ? t.find("artist")->asString() : "";
+        text += std::to_string(i) + ". " + ui_texts::htmlEscape(tt);
+        if (!ta.empty()) text += " — " + ui_texts::htmlEscape(ta);
+        text += "\n";
+    }
+    std::string uid = std::to_string(cq.from.id);
+    InlineKeyboard kb = {
+        {InlineButton::callback(
+             "Play all",
+             "pl:search:playall:" + kind + ":" + id + ":" + uid,
+             ButtonStyle::Primary),
+         InlineButton::callback(
+             "Download all",
+             "pl:search:dlall:" + kind + ":" + id + ":" + uid)}};
+    InlineKeyboard nums =
+        searchResultsKeyboard(cq.from.id, title, *results, 1);
+    for (auto& row : nums) kb.push_back(row);
+    // Number picks resolve through the search session.
+    storeSearchSession(cq.from.id, title, *results, cq.message_id);
+    if (cq.has_message) {
+        editCbCard(cq, text, kb);
+    } else {
+        CommandContext ctx;
+        ctx.message.chat.id = cq.chat_id;
+        ctx.message.from = cq.from;
+        replyKb(ctx, text, kb);
+    }
+    answerCb(cq, "");
+    return true;
+}
+
+// Download-all for a Deezer album/playlist/artist (lemonic
+// spotifyHandlers download-all shape): one ZIP, honest failures.
+void Dispatcher::deliverDeezerCollection(const TgCallbackQuery& cq,
+                                         const std::string& kind,
+                                         const std::string& id,
+                                         const std::string& mode) {
+    Json body = Json::objectOf({
+        {"kind", Json(kind)},
+        {"id", Json(id)},
+        {"mode", Json(mode)},
+        {"requested_by", Json(cq.from.id)},
+        {"chat_id", Json(cq.chat_id)},
+    });
+    IpcResult r = ipc_.post("download/deezer", body, 300);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return;
+    }
+    const Json* count = r.data.find("count");
+    int total = count ? static_cast<int>(count->asInt()) : 0;
+    const Json* failed = r.data.find("failed");
+    int nfailed = failed ? static_cast<int>(failed->size()) : 0;
+    std::string note = std::to_string(total) + " tracks";
+    if (nfailed > 0)
+        note += ", " + std::to_string(nfailed) + " failed";
+    if (const Json* tr = r.data.find("truncated");
+        tr && tr->asBool())
+        note += " (capped at 50)";
+    if (mode == "files") {
+        const Json* files = r.data.find("file_paths");
+        int sent = 0;
+        if (files) {
+            for (const auto& f : files->asArray()) {
+                std::string fp = f.asString();
+                std::string err;
+                if (!fp.empty() && std::filesystem::exists(fp) &&
+                    tg_.sendAudioFile(cq.chat_id, fp, "", &err) >= 0)
+                    ++sent;
+            }
+        }
+        answerCb(cq, "Sent " + std::to_string(sent) + " of " + note +
+                         ".");
+        return;
+    }
+    const Json* path = r.data.find("file_path");
+    std::string zip = path ? path->asString() : "";
+    if (zip.empty() || !std::filesystem::exists(zip)) {
+        answerCb(cq, "The ZIP file is not available.", true);
+        return;
+    }
+    std::string err;
+    if (tg_.sendFile(cq.chat_id, zip, "", &err) < 0) {
+        answerCb(cq, err, true);
+        return;
+    }
+    answerCb(cq, "Downloaded " + note + ".");
 }
 
 void Dispatcher::onDownload(const CommandContext& ctx) {
@@ -5085,6 +6463,14 @@ void Dispatcher::onDownload(const CommandContext& ctx) {
     // sends chat_id so download.cancel_chat can cancel this run
     // without knowing its backend id.
     body.set("chat_id", Json(ctx.message.chat.id));
+    // The client_run_id is the id on the Cancel button: the
+    // backend records it as an alias for its run so the button
+    // cancels THIS download via download.cancel (port group A
+    // item 5, Yukki download.go per-session cancel) instead of
+    // every live download in the chat. Minted here, before the
+    // progress message, so body and button carry the same id.
+    std::string run_id = mintRunId();
+    body.set("client_run_id", Json(run_id));
     // Progress message, edited in place (§8): the download POST
     // runs on a worker thread (startDownloadWorker), so the main
     // thread keeps pumping TDLib updates and the Cancel button on
@@ -5093,7 +6479,6 @@ void Dispatcher::onDownload(const CommandContext& ctx) {
     // in the POST response, by design (server.py). The message is
     // edited to the outcome, and the final IPC-4 snapshot is
     // fetched for the album checklist and the lossy prompt.
-    std::string run_id = mintRunId();
     store_.set("dlrun:" + run_id,
                "pending\n" + std::to_string(ctx.message.chat.id));
     InlineKeyboard cancel_kb = {{InlineButton::callback(
@@ -5115,22 +6500,28 @@ void Dispatcher::startDownloadWorker(CommandContext ctx,
                                      std::string action, Json body,
                                      std::string query, std::string run_id,
                                      int64_t progress_msg) {
-    std::thread([this, ctx, action, body, query, run_id, progress_msg] {
+    workers_.launch([this, ctx, action, body, query, run_id, progress_msg] {
         IpcResult r = ipc_.post(action, body, 120);
         // Final IPC-4 snapshot for the album checklist + lossy
         // prompt: the server run id rides in the POST response.
         IpcResult snap;
         bool have_snap = false;
-        if (r.ok) {
+        {
+            // Fetch the final snapshot on failure too: the
+            // lossy gate fails the run with lossy_available on
+            // the snapshot, and the error response carries no
+            // run_id — the client_run_id alias resolves it
+            // (backend retains the alias for finished runs).
             std::string server_run;
-            if (const Json* rid = r.data.find("run_id"))
-                server_run = rid->asString();
-            if (!server_run.empty()) {
-                snap = ipc_.get("/v1/download/progress?run_id=" +
-                                    server_run,
-                                10);
-                have_snap = snap.ok;
+            if (r.ok) {
+                if (const Json* rid = r.data.find("run_id"))
+                    server_run = rid->asString();
             }
+            if (server_run.empty()) server_run = run_id;
+            snap = ipc_.get("/v1/download/progress?run_id=" +
+                                server_run,
+                            10);
+            have_snap = snap.ok;
         }
         std::lock_guard<std::mutex> lk(work_mu_);
         pending_work_.push_back(
@@ -5139,7 +6530,7 @@ void Dispatcher::startDownloadWorker(CommandContext ctx,
                 finishDownload(ctx, action, query, run_id, progress_msg,
                                r, snap, have_snap);
             });
-    }).detach();
+    });
 }
 
 void Dispatcher::finishDownload(const CommandContext& ctx,
@@ -5156,6 +6547,32 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
                             kb.empty() ? InlineKeyboard{} : kb, &err);
     };
     if (!r.ok) {
+        // Lossy gate: no FLAC, acceptable lossy exists. Offer
+        // the prompt instead of a generic failure; Accept
+        // re-issues the Soulseek download with accept_lossy.
+        if (have_snap) {
+            const Json* la = snap.data.find("lossy_available");
+            if (la && la->asBool()) {
+                std::string summary;
+                if (const Json* ls = snap.data.find("lossy_summary"))
+                    summary = ls->asString();
+                store_.set("dllossy:" + run_id,
+                           query + "\n" +
+                               std::to_string(ctx.message.chat.id) +
+                               "\n" +
+                               std::to_string(ctx.message.from.id) +
+                               "\n" + summary);
+                edit_progress(
+                    ui_texts::fmt(
+                        ui_texts::kLossyPrompt,
+                        {{"artist", ""},
+                         {"title", ui_texts::htmlEscape(query)},
+                         {"summary",
+                          ui_texts::htmlEscape(summary)}}),
+                    ui_texts::lossyKeyboard(run_id, summary));
+                return;
+            }
+        }
         if (r.error_message == "cancelled by user") {
             // The Cancel button's download.cancel_chat landed: the
             // backend aborted the run (that exact string is the
@@ -5178,6 +6595,13 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
             return;
         }
         edit_progress(ui_texts::dlFailedText(r.error_message),
+                      InlineKeyboard{});
+        return;
+    }
+    const Json* already = r.data.find("already_queued");
+    if (already && already->asBool()) {
+        edit_progress("Already queued — that download is "
+                      "already running.",
                       InlineKeyboard{});
         return;
     }
@@ -5234,16 +6658,39 @@ void Dispatcher::finishDownload(const CommandContext& ctx,
         edit_progress(text, InlineKeyboard{});
         return;
     }
+    // beetube chat_music_download off (group chats): deliver a link
+    // card instead of the audio file. No URL = say so plainly,
+    // never silently send the file anyway.
+    if (ctx.message.chat.id < 0 &&
+        !settingsFor(ctx.message.chat.id).chat_music_download) {
+        std::string link =
+            track && track->find("url") ? track->find("url")->asString()
+                                        : "";
+        std::string text = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+        if (!artist.empty())
+            text += " — " + ui_texts::htmlEscape(artist);
+        text += "\nMusic download in chat is off for this chat.";
+        if (!link.empty())
+            text += "\n<a href=\"" + link + "\">Open track</a>";
+        else
+            text += "\nNo external link is available for this track.";
+        edit_progress(text, InlineKeyboard{});
+        return;
+    }
     // Deliver the file with the Music163bot caption (§8), then offer
     // the FX picker on its own message.
     std::string caption =
         audioCaption(track, file_path, title, artist, bot_username_);
     std::string err;
-    if (tg_.sendAudioFile(ctx.message.chat.id, file_path, caption, &err) <
-        0) {
+    int64_t sent_id =
+        tg_.sendAudioFile(ctx.message.chat.id, file_path, caption, &err);
+    if (sent_id < 0) {
         edit_progress(ui_texts::dlFailedText(err), InlineKeyboard{});
         return;
     }
+    if (track)
+        captureFileId(ctx.message.chat.id, sent_id, *track,
+                      ctx.message.from.id, file_path);
     edit_progress(ui_texts::kDlSuccess, InlineKeyboard{});
     replyKb(ctx,
             ui_texts::fmt(ui_texts::kDlFxPrompt,
@@ -5354,6 +6801,12 @@ void Dispatcher::deepLinkDownload(const CommandContext& ctx,
         edit_progress(ui_texts::dlFailedText(r.error_message));
         return;
     }
+    const Json* already = r.data.find("already_queued");
+    if (already && already->asBool()) {
+        edit_progress("Already queued — that download is "
+                      "already running.");
+        return;
+    }
     const Json* oversize = r.data.find("oversize");
     if (oversize && oversize->asBool()) {
         edit_progress("That file is over the 50 MB send cap — not "
@@ -5380,14 +6833,120 @@ void Dispatcher::deepLinkDownload(const CommandContext& ctx,
         return;
     }
     std::string err;
-    if (tg_.sendAudioFile(ctx.message.chat.id, file_path,
-                          audioCaption(resp_track, file_path, title, artist,
-                                       bot_username_),
-                          &err) < 0) {
+    int64_t sent_id = tg_.sendAudioFile(
+        ctx.message.chat.id, file_path,
+        audioCaption(resp_track, file_path, title, artist, bot_username_),
+        &err);
+    if (sent_id < 0) {
         edit_progress(ui_texts::dlFailedText(err));
         return;
     }
+    if (resp_track)
+        captureFileId(ctx.message.chat.id, sent_id, *resp_track,
+                      ctx.message.from.id, file_path);
     edit_progress(ui_texts::kDlSuccess);
+}
+
+// Chosen inline result upgrade (lemonic chosen_inline_result.ts):
+// the sent article (no stream URL at search time) is edited in
+// place into the real audio file once downloaded. Results that
+// already carried audio, results without an inline_message_id
+// (no keyboard), and unknown ids are left exactly as sent — the
+// article + deep-link button remain the honest fallback. The
+// download runs on a worker thread; the edit is queued onto the
+// pump thread like finishDownload.
+void Dispatcher::handleChosenInlineResult(
+    const TgChosenInlineResult& chosen) {
+    if (chosen.inline_message_id.empty() || chosen.result_id.empty())
+        return;
+    if (isBlUser(chosen.from.id) && !isOwner(chosen.from.id)) return;
+    Json track;
+    std::string url;
+    if (loadInlineTrack(chosen.from.id, chosen.result_id, track)) {
+        std::string stream = track.find("stream_url")
+                                 ? track.find("stream_url")->asString()
+                                 : "";
+        if (!stream.empty()) return;  // already sent as audio
+        url = track.find("url") ? track.find("url")->asString() : "";
+    }
+    if (url.empty()) {
+        if (chosen.result_id.rfind("spotify:", 0) == 0)
+            url = "https://open.spotify.com/track/" +
+                  chosen.result_id.substr(8);
+        else if (chosen.result_id.rfind("yt:", 0) == 0)
+            url = "https://www.youtube.com/watch?v=" +
+                  chosen.result_id.substr(3);
+    }
+    if (url.empty()) return;
+    std::string low = lowerStr(url);
+    bool is_spotify = low.find("spotify.com") != std::string::npos ||
+                      low.rfind("spotify:", 0) == 0;
+    std::string action =
+        is_spotify ? "download/spotify" : "download/youtube";
+    Json body = is_spotify
+                    ? Json::objectOf({
+                          {"url", Json(url)},
+                          {"requested_by", Json(chosen.from.id)},
+                      })
+                    : Json::objectOf({
+                          {"query", Json(url)},
+                          {"requested_by", Json(chosen.from.id)},
+                      });
+    std::string inline_id = chosen.inline_message_id;
+    std::string fallback_title =
+        track.find("title") ? track.find("title")->asString() : "";
+    std::string fallback_artist =
+        track.find("artist") ? track.find("artist")->asString() : "";
+    int64_t fallback_dur = track.find("duration_sec")
+                               ? track.find("duration_sec")->asInt()
+                               : 0;
+    workers_.launch([this, action, body, inline_id, fallback_title,
+                 fallback_artist, fallback_dur] {
+        IpcResult r = ipc_.post(action, body, 180);
+        std::lock_guard<std::mutex> lk(work_mu_);
+        pending_work_.push_back(
+            [this, r, inline_id, fallback_title, fallback_artist,
+             fallback_dur] {
+                if (!r.ok) {
+                    std::cerr << "[inline] chosen-result upgrade "
+                                 "download failed: "
+                              << r.error_message << "\n";
+                    return;
+                }
+                const Json* oversize = r.data.find("oversize");
+                if (oversize && oversize->asBool()) return;
+                const Json* resp_track = r.data.find("track");
+                const Json* path = r.data.find("file_path");
+                std::string file_path =
+                    path ? path->asString() : "";
+                if (file_path.empty() ||
+                    !std::filesystem::exists(file_path))
+                    return;
+                std::string title =
+                    resp_track && resp_track->find("title")
+                        ? resp_track->find("title")->asString()
+                        : fallback_title;
+                std::string artist =
+                    resp_track && resp_track->find("artist")
+                        ? resp_track->find("artist")->asString()
+                        : fallback_artist;
+                int64_t dur =
+                    resp_track && resp_track->find("duration_sec")
+                        ? resp_track->find("duration_sec")->asInt()
+                        : fallback_dur;
+                std::string caption =
+                    "<b>" + ui_texts::htmlEscape(title) + "</b>";
+                if (!artist.empty())
+                    caption += " - " + ui_texts::htmlEscape(artist);
+                std::string err;
+                if (!tg_.editInlineMessageAudio(
+                        inline_id, file_path, title, artist, dur,
+                        caption, InlineKeyboard{}, &err))
+                    std::cerr << "[inline] chosen-result edit "
+                                 "failed: "
+                              << err << "\n";
+            });
+    });
 }
 
 // Deliver one Spotify playlist/album pick (cbDl zip / 1by1, §8).
@@ -5901,10 +7460,6 @@ void Dispatcher::onRmPlaylist(const CommandContext& ctx) {
 }
 
 void Dispatcher::onPlayPlaylist(const CommandContext& ctx) {
-    if (!isGroup(ctx)) {
-        reply(ctx, "Music only plays in groups (supergroups).");
-        return;
-    }
     if (!playAllowed(ctx, false)) return;
     Json list = playlistOf(store_, ctx.message.from.id);
     if (list.size() == 0) {
@@ -5946,7 +7501,12 @@ void Dispatcher::onPlayPlaylist(const CommandContext& ctx) {
             {"requested_by", Json(ctx.message.from.id)},
         });
         IpcResult ar = vcCall(ctx, "queue", add);
-        if (!ar.ok) break;
+        if (!ar.ok) {
+            if (ar.error_message.find("already in the queue") !=
+                std::string::npos)
+                continue;  // duplicate admission: skip, keep going
+            break;
+        }
         ++queued;
         added.push_back(tracks[i]);
     }
@@ -6223,33 +7783,25 @@ void Dispatcher::onPlaymode(const CommandContext& ctx) {
 }
 
 void Dispatcher::onSettings(const CommandContext& ctx) {
-    // Group only (§9): the panel edits this chat's settings.
-    if (isPrivate(ctx)) {
-        replyHtml(ctx, ui_texts::kSettingsGroupOnly);
-        return;
-    }
+    // Works in DM and group: edits this chat's settings.
     if (!adminCheck(ctx)) return;
     int64_t chat = vcTarget(ctx);
     std::string title = ctx.message.chat.title;
-    if (title.empty()) title = std::to_string(chat);
+    if (title.empty())
+        title = isPrivate(ctx) ? displayName(ctx.message.from)
+                               : std::to_string(chat);
     store_.set("chat_title:" + std::to_string(chat), title);
     ui_texts::ChatSettings s = chatSettings(chat);
-    std::string text = ui_texts::fmt(ui_texts::kSettingsText,
-                                     {{"title", ui_texts::htmlEscape(title)},
-                                      {"id", std::to_string(chat)}});
+    std::string text = ui_texts::settingsPageText(title, chat, s, 0);
     if (!settingsLive(chat)) text += kSettingsDegradedSuffix;
-    replyKb(ctx, text, ui_texts::settingsKeyboard(s));
+    replyRich(ctx, rich_ui::settingsPageCard(
+                       title, s, 0, ui_texts::settingsKeyboard(s, 0),
+                       text));
 }
 
 void Dispatcher::onQuality(const CommandContext& ctx) {
-    // Group only (routing row C102): the quality card describes this
-    // chat's effective Opus config. Everyone may read it; changing a
-    // value goes through the menu buttons (admin-only callbacks) or
-    // /quality off|on (admin-only, below).
-    if (isPrivate(ctx)) {
-        replyHtml(ctx, ui_texts::kSettingsGroupOnly);
-        return;
-    }
+    // DM and group: the quality card describes this chat's
+    // effective Opus config.
     int64_t chat = vcTarget(ctx);
     auto args = splitArgs(ctx.args);
     if (!args.empty()) {
@@ -6270,6 +7822,7 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
             replyHtml(ctx, ui_texts::kSettingsSaveFailed);
             return;
         }
+        applyQualityLive(chat);
         replyHtml(ctx, enable ? ui_texts::kQualityDspOn
                               : ui_texts::kQualityDspOff);
         return;
@@ -6279,27 +7832,39 @@ void Dispatcher::onQuality(const CommandContext& ctx) {
         replyHtml(ctx, ui_texts::kQualityLoadFailed);
         return;
     }
+    auto card = rich_ui::qualityCard(
+        q, ui_texts::settingsQualityKeyboard(q, -1),
+        ui_texts::qualityCardText(q));
+    if (card.ok && replyRich(ctx, card) > 0) return;
     replyKb(ctx, ui_texts::qualityCardText(q),
-            ui_texts::settingsQualityKeyboard(q));
+            ui_texts::settingsQualityKeyboard(q, -1));
 }
 
 void Dispatcher::onLang(const CommandContext& ctx) {
+    // TODO1-D locales 13 (NoxBeats set). Core control strings are
+    // localized; untranslated card text falls back to English.
     auto args = splitArgs(ctx.args);
     int64_t chat = vcTarget(ctx);
     ui_texts::ChatSettings s = settingsFor(chat);
     std::string degraded = settingsLive(chat) ? "" : kSettingsDegradedSuffix;
     if (args.empty()) {
-        reply(ctx, "Current language: " + s.language +
-                       ". This build ships English only; /lang <code> "
-                       "stores your choice for when more locales land." +
+        std::string list;
+        for (auto& c : locales::codes())
+            list += (list.empty() ? "" : ", ") + c + " (" +
+                    locales::name(c) + ")";
+        reply(ctx, "Current language: " + s.language + " (" +
+                       locales::name(s.language) +
+                       ").\nAvailable: " + list +
+                       "\nUsage: /lang <code>. Core control replies "
+                       "use it; untranslated cards stay English." +
                        degraded);
         return;
     }
     std::string code = lowerStr(args[0]);
-    if (code != "en") {
+    if (!locales::supported(code)) {
         reply(ctx, "Language \"" + code +
-                       "\" is not shipped in this build (English only). "
-                       "Your choice was not stored.");
+                       "\" is not one of the 13 shipped locales. "
+                       "Run /lang for the list.");
         return;
     }
     if (!adminCheck(ctx)) return;
@@ -6308,7 +7873,11 @@ void Dispatcher::onLang(const CommandContext& ctx) {
                    "is unreachable. Your change was not stored.");
         return;
     }
-    reply(ctx, "Language set to " + code + ".");
+    std::string text = locales::tr(code, "lang_set");
+    size_t pos = text.find("{name}");
+    if (pos != std::string::npos)
+        text.replace(pos, 6, locales::name(code));
+    reply(ctx, text);
 }
 
 void Dispatcher::onAdminmode(const CommandContext& ctx) {
@@ -6569,6 +8138,216 @@ void Dispatcher::onChannelplay(const CommandContext& ctx) {
     replyHtml(ctx, ui_texts::cplayEnabledText(ch));
 }
 
+// Ported flow: NoxBeats Bad/cmd/play.cpp ensure_assistant +
+// TgMusicBot internal/calls/membership.go joinChatWithInvite.
+bool Dispatcher::ensureAssistant(const CommandContext& ctx, int64_t vc) {
+    int64_t ub = assistant_id_ ? assistant_id_
+                 : cfg_.assistant_ids.empty() ? 0 : *cfg_.assistant_ids.begin();
+    if (!ub) return true;
+    std::string error;
+    return ensureAssistantClient(assistant_, ub, vc, error, &ctx);
+}
+
+namespace {
+// FLOOD_WAIT_<n> / FLOOD_PREMIUM_WAIT_<n> seconds, -1 = none.
+int floodWaitSec(const std::string& msg) {
+    for (const char* key : {"FLOOD_PREMIUM_WAIT_", "FLOOD_WAIT_"}) {
+        size_t at = msg.find(key);
+        if (at != std::string::npos) {
+            try {
+                return std::stoi(msg.substr(at + std::string(key).size()));
+            } catch (...) {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+}  // namespace
+
+// Leave up to max_leave inactive group/channel chats for one
+// assistant (CHANNELS_TOO_MUCH recovery + /leaveall walk).
+// Skips chats with an active Parlay call and keep_chat. Paced
+// 1s between leaves (TgMusicBot leaveAll), flood waits slept
+// (capped 60s) and retried twice.
+int Dispatcher::leaveInactiveChats(TdLibClient& client,
+                                   int64_t keep_chat, int max_leave) {
+    Json list_req = Json::objectOf({
+        {"@type", Json("getChats")},
+        {"chat_list", Json::objectOf({{"@type", Json("chatListMain")}})},
+        {"limit", Json(1000)},
+    });
+    Json resp = client.call(list_req, 30.0);
+    const Json* ids = resp.find("chat_ids");
+    if (!ids || !ids->isArray()) return 0;
+    int left = 0;
+    for (const Json& idj : ids->asArray()) {
+        if (left >= max_leave) break;
+        int64_t chat_id = idj.asInt();
+        // Groups/supergroups/channels only: private/basic ids
+        // are positive small / negative; supergroup+channel ids
+        // are -100...; basic groups are negative. Skip private.
+        if (chat_id > 0 || chat_id == keep_chat) continue;
+        if (callActive(chat_id)) continue;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            Json req = Json::objectOf({
+                {"@type", Json("leaveChat")},
+                {"chat_id", Json(chat_id)},
+            });
+            Json r = client.call(req, 15.0);
+            if (!r.isNull() && !TdLibClient::isError(r)) {
+                ++left;
+                break;
+            }
+            std::string msg = TdLibClient::errorMessage(r);
+            if (msg.find("USER_NOT_PARTICIPANT") != std::string::npos ||
+                msg.find("CHANNEL_PRIVATE") != std::string::npos ||
+                msg.find("CHAT_ID_INVALID") != std::string::npos) {
+                break;  // already out
+            }
+            int wait = floodWaitSec(msg);
+            if (wait > 0 && attempt < 2) {
+                std::this_thread::sleep_for(
+                    std::chrono::seconds(wait > 60 ? 60 : wait));
+                continue;
+            }
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    return left;
+}
+
+bool Dispatcher::ensureAssistantClient(TdLibClient& client,
+                                       int64_t account_id, int64_t vc,
+                                       std::string& error,
+                                       const CommandContext* ctx) {
+    auto fail = [&](const std::string& msg) {
+        error = msg;
+        if (ctx) reply(*ctx, msg);
+        return false;
+    };
+    if (!account_id) return true;
+    std::string st = tg_.getChatMemberStatus(vc, account_id);
+    if (st == "member" || st == "administrator" || st == "creator" ||
+        st == "restricted_member")
+        return true;
+    if (st == "kicked" || st == "restricted") {
+        if (!tg_.unbanChatMember(vc, account_id)) {
+            return fail(
+                "The assistant is banned/restricted here and I could "
+                "not unban it. Make me admin with ban rights, then "
+                "try again. (USER_BANNED_IN_CHANNEL)");
+        }
+    }
+    if (!client.available() || !client.authorized()) {
+        return fail("The assistant session is not available: " +
+                    client.lastError());
+    }
+    // Join with recovery (Yukki chat_state.go): invite-hash
+    // expired -> refetch once; CHANNELS_TOO_MUCH -> leave 5
+    // inactive + retry once; flood <=10s sleep + retry same,
+    // >10s surface so the backend rotates assistants.
+    bool refetched = false, left_inactive = false, flood_retried = false;
+    for (;;) {
+        std::string err;
+        std::string invite = tg_.createChatInviteLink(vc, &err);
+        if (invite.empty()) {
+            return fail(
+                "The assistant is not in this group and I could not "
+                "create an invite link. Make me admin with invite "
+                "rights, then try again.");
+        }
+        if (ctx && !refetched && !left_inactive && !flood_retried)
+            reply(*ctx, "Assistant is not in this group. Inviting it now...");
+        Json req = Json::objectOf({
+            {"@type", Json("joinChatByInviteLink")},
+            {"invite_link", Json(invite)},
+        });
+        Json resp = client.call(req, 30.0);
+        if (!resp.isNull() && !TdLibClient::isError(resp)) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            return true;
+        }
+        std::string msg = TdLibClient::errorMessage(resp);
+        if (msg.find("USER_ALREADY_PARTICIPANT") != std::string::npos)
+            return true;
+        if (msg.find("INVITE_REQUEST_SENT") != std::string::npos) {
+            if (tg_.approveChatJoinRequest(vc, account_id)) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                return true;
+            }
+            return fail(
+                "Assistant sent a join request but I could not "
+                "approve it. Make me admin with approve rights, "
+                "then try again. (INVITE_REQUEST_SENT)");
+        }
+        if ((msg.find("INVITE_HASH_EXPIRED") != std::string::npos ||
+             msg.find("INVITE_HASH_INVALID") != std::string::npos) &&
+            !refetched) {
+            refetched = true;
+            continue;
+        }
+        if ((msg.find("CHANNELS_TOO_MUCH") != std::string::npos ||
+             msg.find("USER_CHANNELS_TOO_MUCH") != std::string::npos) &&
+            !left_inactive) {
+            left_inactive = true;
+            leaveInactiveChats(client, vc, 5);
+            continue;
+        }
+        int wait = floodWaitSec(msg);
+        if (wait > 0 && wait <= 10 && !flood_retried) {
+            flood_retried = true;
+            std::this_thread::sleep_for(std::chrono::seconds(wait));
+            continue;
+        }
+        return fail("Assistant could not join this group: " + msg);
+    }
+}
+
+// /clearass (TgMusicBot clearAssistants, sudo): drop every
+// per-chat assistant assignment + eviction in the backend.
+void Dispatcher::onClearAss(const CommandContext& ctx) {
+    IpcResult r = vcCall(ctx, "vc.clearass", Json::objectOf({}));
+    if (!r.ok) {
+        reply(ctx, "Could not clear assistant assignments: " +
+                       r.describe());
+        return;
+    }
+    int64_t cleared = r.data.find("cleared_assignments")
+                          ? r.data.find("cleared_assignments")->asInt()
+                          : 0;
+    reply(ctx, "Cleared " + std::to_string(cleared) +
+                   " assistant assignment(s). Chats will pick a "
+                   "healthy assistant on next join.");
+}
+
+// /leaveall (TgMusicBot leaveAll, sudo): stop live calls in the
+// backend, then every pool assistant leaves every group/channel
+// it is in (active-call chats skipped by the walk itself after
+// the backend stop; pacing/flood handling in leaveInactiveChats).
+void Dispatcher::onLeaveAll(const CommandContext& ctx) {
+    reply(ctx, "Assistants leaving all chats...");
+    IpcResult r = vcCall(ctx, "vc.leaveall", Json::objectOf({}));
+    int64_t stopped = 0;
+    if (r.ok && r.data.find("calls_stopped"))
+        stopped = r.data.find("calls_stopped")->asInt();
+    std::vector<TdLibClient*> clients;
+    if (pool_) {
+        clients = pool_->assistants();
+    } else {
+        clients.push_back(&assistant_);
+    }
+    int left = 0;
+    for (TdLibClient* client : clients) {
+        if (client->available() && client->authorized())
+            left += leaveInactiveChats(*client, 0, 100000);
+    }
+    reply(ctx, "Assistants left " + std::to_string(left) +
+                   " chat(s); " + std::to_string(stopped) +
+                   " live call(s) stopped.");
+}
+
 void Dispatcher::onUserbot(const CommandContext& ctx) {
     int64_t chat = ctx.message.chat.id;
     int64_t target = 0;
@@ -6591,12 +8370,7 @@ void Dispatcher::onUserbot(const CommandContext& ctx) {
     if (!cfg_.assistant_ids.empty()) {
         int64_t ub = *cfg_.assistant_ids.begin();
         std::string st = tg_.getChatMemberStatus(vc, ub);
-        if (st == "kicked" || st == "restricted") {
-            replyHtml(ctx, ui_texts::assistantRestrictedText("The assistant",
-                                                            ub));
-            return;
-        }
-        if (st == "member" || st == "administrator" || st == "creator") {
+        if (st == "member" || st == "administrator" || st == "creator" || st == "restricted_member") {
             reply(ctx, ui_texts::userbotAlreadyText("The assistant"));
             return;
         }
@@ -6609,12 +8383,8 @@ void Dispatcher::onUserbot(const CommandContext& ctx) {
                        "for the assistant TDLib session.");
         return;
     }
-    // The core cannot add the assistant account to a chat on its own
-    // — it must already be a member. /join (vc.join) puts the
-    // assistant's voice session into the call once it is a member.
-    reply(ctx, "The assistant is not in this chat yet. Add the assistant "
-               "user account to the chat manually, then use /join to put "
-               "it in the voice call.");
+    if (ensureAssistant(ctx, vc))
+        reply(ctx, ui_texts::userbotAlreadyText("The assistant"));
 }
 
 // --- handlers: admin / sudo / broadcast / tools --------------------------------
@@ -6979,6 +8749,10 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
     bcast_running_.store(true);
     bcast_cancel_.store(false);
     int count = 0, failed = 0;
+    // Delivered (chat, message) pairs for the cleanup button
+    // (item 6): only pairs with a known message id can be deleted
+    // later, so unknown-id deliveries count but are not recorded.
+    std::vector<std::pair<int64_t, int64_t>> delivered;
     // One id per line, after a header that says what the failure
     // was: the TDLib forward/copy calls return only
     // success/failure, so no per-chat error text exists to list —
@@ -6988,15 +8762,19 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
         "TDLib returns no per-chat error text)\n";
     for (int64_t target : targets) {
         if (bcast_cancel_.load()) break;
-        bool ok = false;
+        int64_t delivered_id = -1;
         if (copy)
-            ok = tg_.copyMessage(target, ctx.message.chat.id,
-                                 ctx.message.reply_to_message_id);
+            delivered_id = tg_.copyMessageId(
+                target, ctx.message.chat.id,
+                ctx.message.reply_to_message_id);
         else
-            ok = tg_.forwardMessage(target, ctx.message.chat.id,
-                                    ctx.message.reply_to_message_id);
-        if (ok) {
+            delivered_id = tg_.forwardMessageId(
+                target, ctx.message.chat.id,
+                ctx.message.reply_to_message_id);
+        if (delivered_id >= 0) {
             ++count;
+            if (delivered_id > 0)
+                delivered.emplace_back(target, delivered_id);
         } else {
             ++failed;
             failures += std::to_string(target) + "\n";
@@ -7032,10 +8810,41 @@ void Dispatcher::onBroadcast(const CommandContext& ctx) {
                     "):\n" + failures.substr(0, 3000);
         }
     }
-    if (sent_id > 0)
+    // Persist the delivered pairs so the cleanup button works
+    // after a core restart too (one "chat:message" per line).
+    {
+        std::string record;
+        for (const auto& d : delivered) {
+            record += std::to_string(d.first) + ":" +
+                      std::to_string(d.second) + "\n";
+        }
+        store_.set("bcast_sent", record);
+    }
+    if (!delivered.empty()) {
+        text += "\n" + std::to_string(delivered.size()) +
+                " delivered copies can be deleted with the button "
+                "below.";
+        std::string err;
+        if (tg_.sendMessageHtml(ctx.message.chat.id, text,
+                                ui_texts::bcastCleanupKeyboard(), 0,
+                                &err) < 0)
+            reply(ctx, text);
+    } else if (sent_id > 0) {
         tg_.sendMessageId(ctx.message.chat.id, text);
-    else
+    } else {
         reply(ctx, text);
+    }
+}
+
+void Dispatcher::onStopBroadcast(const CommandContext& ctx) {
+    // TgMusicBot cancelBroadcastHandler: same flag the cancel
+    // button sets; the fan-out loop stops at the next target.
+    if (!bcast_running_.load()) {
+        reply(ctx, "No broadcast in progress.");
+        return;
+    }
+    bcast_cancel_.store(true);
+    reply(ctx, "Broadcast stopped.");
 }
 
 void Dispatcher::onMaintenance(const CommandContext& ctx) {
@@ -7145,15 +8954,42 @@ std::string Dispatcher::formatSpeedtest(double down_mbps, bool up_ok,
 }
 
 void Dispatcher::onSpeedtest(const CommandContext& ctx) {
-    // HONEST GAP (Phase 2): the network probes are gone. They ran
-    // over HttpClient (deleted with telegram_api/http.cpp), and the
-    // core no longer ships an HTTPS client — spawning curl per call
-    // is prohibited (FINAL-ARCHITECTURE.md §1.2.3). The pure helpers
-    // speedMbps / formatSpeedtest stay (and stay tested); a live
-    // probe needs a backend action (Phase 3+).
-    reply(ctx, "Speed test is not available yet — the network probes "
-               "need a backend action that does not exist yet. "
-               "Run a speed test from the host shell instead.");
+    // Real /speedtest (port group A item 4 — NoxBeats
+    // bot_tools.cpp Cloudflare down/up/ping): the core has no HTTPS
+    // client and must not spawn curl (FINAL-ARCHITECTURE.md
+    // §1.2.3), so the probe runs in the backend as tools.speedtest
+    // and this renders its measured numbers. A failed probe is
+    // reported as failed — never invented figures.
+    int64_t sent_id = reply(ctx, "Running speed test...");
+    IpcResult r = ipc_.post("tools.speedtest",
+                            Json::objectOf({{"chat_id", Json(ctx.message.chat.id)}}),
+                            90);
+    if (!r.ok) {
+        std::string text = "Speed test failed: " + r.error_message;
+        if (sent_id > 0) {
+            std::string err;
+            tg_.editMessageText(ctx.message.chat.id, sent_id, text,
+                                InlineKeyboard{}, &err);
+        } else {
+            reply(ctx, text);
+        }
+        return;
+    }
+    double down = r.data.find("down_mbps") ? r.data.find("down_mbps")->asDouble() : 0;
+    double up = r.data.find("up_mbps") ? r.data.find("up_mbps")->asDouble() : 0;
+    bool up_ok = r.data.find("up_ok") && r.data.find("up_ok")->asBool();
+    double ping = r.data.find("ping_ms") ? r.data.find("ping_ms")->asDouble() : 0;
+    std::string text = formatSpeedtest(down, up_ok, up, 0, "");
+    char b[64];
+    std::snprintf(b, sizeof b, "%.2f", ping);
+    text += std::string("\nPing: ") + b + " ms";
+    if (sent_id > 0) {
+        std::string err;
+        tg_.editMessageText(ctx.message.chat.id, sent_id, text,
+                            InlineKeyboard{}, &err);
+    } else {
+        reply(ctx, text);
+    }
 }
 
 void Dispatcher::onBug(const CommandContext& ctx) {
@@ -7194,10 +9030,7 @@ void Dispatcher::onPing(const CommandContext& ctx) {
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - boot_time_)
             .count());
-    double latency =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    (void)t0;
     // /proc-based stats (NoxBeats tools.cpp: cpu_percent, mem_total_gb,
     // disk, rss_mb).
     double cpu = 0;
@@ -7253,8 +9086,30 @@ void Dispatcher::onPing(const CommandContext& ctx) {
     std::string up_str = std::to_string(up / 3600) + "h " +
                          std::to_string((up / 60) % 60) + "m " +
                          std::to_string(up % 60) + "s";
-    std::snprintf(b, sizeof b, "%.1f", latency);
-    std::string lat_str = b;
+    // Real measured legs, never a fake 0ms:
+    //  handler: message receipt -> here
+    //  backend: IPC healthz roundtrip
+    //  telegram: placeholder send -> edit roundtrip (below)
+    auto fmt_ms = [](double ms) {
+        char buf[64];
+        if (ms < 1.0)
+            std::snprintf(buf, sizeof buf, "<1ms (%.0f\u00b5s)", ms * 1000.0);
+        else
+            std::snprintf(buf, sizeof buf, "%.1fms", ms);
+        return std::string(buf);
+    };
+    double handler_ms =
+        static_cast<double>(telemetry::nowUs() - receiptUs(ctx)) / 1000.0;
+    auto ipc_t0 = std::chrono::steady_clock::now();
+    bool backend_ok = ipc_.healthz(5);
+    double ipc_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ipc_t0)
+                        .count();
+    std::string lat_str =
+        "<b>Backend IPC:</b> <code>" +
+        (backend_ok ? fmt_ms(ipc_ms) : std::string("unreachable")) +
+        "</code>\n<b>Handler:</b> <code>" + fmt_ms(handler_ms) +
+        "</code>";
     std::snprintf(b, sizeof b, "%.1f", cpu);
     std::string cpu_str = std::string(b) + "%";
     std::snprintf(b, sizeof b, "%.1f", mem_used_pct);
@@ -7270,11 +9125,66 @@ void Dispatcher::onPing(const CommandContext& ctx) {
         up_str, ram_str, cpu_str, disk_str, "");
     if (!cfg_.ping_img.empty()) {
         replyPhoto(ctx, cfg_.ping_img, card, InlineKeyboard{});
-    } else {
-        replyHtml(ctx, card);
+        return;
     }
+    // Telegram leg: time the placeholder send, then edit it into
+    // the final card carrying that measured roundtrip.
+    auto send_t0 = std::chrono::steady_clock::now();
+    int64_t msg_id = replyHtml(ctx, "<b>Pinging\u2026</b>");
+    double tg_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - send_t0)
+                       .count();
+    if (msg_id <= 0) {
+        replyHtml(ctx, card);
+        return;
+    }
+    std::string final_card = ui_texts::pingCardText(
+        bot_username_.empty() ? "Parlay" : "@" + bot_username_,
+        "<b>Telegram:</b> <code>" + fmt_ms(tg_ms) + "</code>\n" + lat_str,
+        up_str, ram_str, cpu_str, disk_str, "");
+    std::string err;
+    if (!tg_.editMessageText(ctx.message.chat.id, msg_id, final_card,
+                             InlineKeyboard{}, &err))
+        replyHtml(ctx, final_card);
 }
 
+void Dispatcher::onStreamStats(const CommandContext& ctx) {
+    const int64_t chat = vcTarget(ctx);
+    const auto sample = [this, chat] {
+        // Use the dotted UDS action: stream_stats is not a legacy IPC alias.
+        const auto r = ipc_.post("vc.stream_stats", Json::objectOf({{"chat_id", Json(chat)}}), 2);
+        return streamStatsCard(r.ok, r.data);
+    };
+    const auto card = sample();
+    if (!card.poll) { replyHtml(ctx, card.text); return; }
+    const InlineKeyboard kb = {{InlineButton::callback("Stop updates", "pl:stats:cancel")}};
+    const auto id = replyKb(ctx, card.text, kb);
+    if (id <= 0) return;
+    const auto key = std::make_pair(ctx.message.chat.id, id);
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    stats_views_[key] = {stop, card.text};
+    workers_.launch([this, sample, key, stop, kb, last = card.text]() mutable {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+        while (!waitForShutdown(std::chrono::seconds(3)) && !stop->load()) {
+            auto current = sample();
+            const bool done = !current.poll || std::chrono::steady_clock::now() >= until;
+            if (done && current.poll) current.text += "\n<i>Sampling finished.</i>";
+            if (done || current.text != last) {
+                last = current.text;
+                std::lock_guard<std::mutex> lk(work_mu_);
+                pending_work_.push_back([this, key, stop, kb, text=std::move(current.text), done] {
+                    auto it = stats_views_.find(key);
+                    if (it == stats_views_.end() || it->second.first != stop) return;
+                    std::string err;
+                    bool edited = tg_.editMessageText(key.first, key.second, text, done ? InlineKeyboard{} : kb, &err);
+                    if (done || !edited) { stop->store(true); stats_views_.erase(it); }
+                    else it->second.second = text;
+                });
+            }
+            if (done) return;
+        }
+    });
+}
 void Dispatcher::onStats(const CommandContext& ctx) {
     int64_t up = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(
@@ -7345,8 +9255,8 @@ void Dispatcher::onStats(const CommandContext& ctx) {
     // see store.hpp. There is no database backend to report.)
     std::string server_block = "Disk: " + std::string(b) + "%";
     std::string bot_block =
-        "Chats: " + std::to_string(store_.smembers("chats").size()) +
-        "\nUsers: " + std::to_string(store_.smembers("users").size()) +
+        "Served chats: " + std::to_string(store_.smembers("chats").size()) +
+        "\nServed users: " + std::to_string(store_.smembers("users").size()) +
         "\nSudoers: " +
         std::to_string(store_.smembers("sudoers").size() +
                        (cfg_.owner_id ? 1 : 0)) +
@@ -7362,13 +9272,21 @@ void Dispatcher::onStats(const CommandContext& ctx) {
         "Build: C++20, MTProto (TDLib) + UDS backend\nBackend: " +
         (ipc_.healthz("") ? std::string("reachable")
                           : std::string("unreachable"));
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kStatsCard,
-                                 {{"system", system_block},
-                                  {"memory", memory_block},
-                                  {"server", server_block},
-                                  {"bot", bot_block},
-                                  {"versions", versions_block},
-                                  {"library", ""}}));
+    std::string classic = ui_texts::fmt(ui_texts::kStatsCard,
+                                        {{"system", system_block},
+                                         {"memory", memory_block},
+                                         {"server", server_block},
+                                         {"bot", bot_block},
+                                         {"versions", versions_block},
+                                         {"library", ""}});
+    replyRich(ctx, rich_ui::chartCard(
+                       "Bot Statistics",
+                       {{"System", system_block},
+                        {"Memory", memory_block},
+                        {"Server", server_block},
+                        {"Bot", bot_block},
+                        {"Versions", versions_block}},
+                       classic));
 }
 
 void Dispatcher::onMenu(const CommandContext& ctx) {
@@ -7408,7 +9326,12 @@ void Dispatcher::onMenu(const CommandContext& ctx) {
 }
 
 void Dispatcher::onId(const CommandContext& ctx) {
-    replyHtml(ctx, ui_texts::idText(ctx.message.chat.id, 0));
+    // daslui /id incl. thread id (TODO1-D).
+    std::string text = ui_texts::idText(ctx.message.chat.id, 0);
+    text += "\nYour ID: " + std::to_string(ctx.message.from.id);
+    if (ctx.message.thread_id != 0)
+        text += "\nThread ID: " + std::to_string(ctx.message.thread_id);
+    replyHtml(ctx, text);
 }
 
 void Dispatcher::onKeyboard(const CommandContext& ctx) {
@@ -7431,14 +9354,127 @@ void Dispatcher::onAbout(const CommandContext& ctx) {
 }
 
 void Dispatcher::onStatus(const CommandContext& ctx) {
-    // Music163bot's /status counts cached songs; the core keeps no
-    // song cache, so the counts are honestly zero.
-    replyHtml(ctx, ui_texts::fmt(ui_texts::kStatusText,
-                                 {{"total", "0"},
-                                  {"chat", std::to_string(ctx.message.chat.id)},
-                                  {"chatCount", "0"},
-                                  {"userID", std::to_string(ctx.message.from.id)},
-                                  {"userCount", "0"}}));
+    // Music163bot's /status counts cached songs; step 7 wires the
+    // real library count (library.stats, Navidrome-bot /status
+    // idea). Per-chat/per-user cache counts do not exist in the
+    // backend index, so those stay honestly zero. Step 5 adds the
+    // VC activity line (Parlay _cmd_status -> activity.status_text)
+    // as a rich card in groups.
+    std::string total = "0", chat_count = "0", user_count = "0";
+    std::string providers_text;
+    {
+        // Real counts (item 12): library.stats with user/chat ids
+        // returns file-id cache total/by-user/by-chat.
+        IpcResult stats = ipc_.post(
+            "library.stats",
+            Json::objectOf({{"user_id", Json(ctx.message.from.id)},
+                            {"chat_id", Json(ctx.message.chat.id)}}),
+            10);
+        if (stats.ok) {
+            auto num = [&](const char* k) {
+                const Json* n = stats.data.find(k);
+                return std::to_string(n ? n->asInt() : 0);
+            };
+            total = num("file_id_songs");
+            if (total == "0") total = num("cached_songs");
+            chat_count = num("file_id_by_chat");
+            user_count = num("file_id_by_user");
+            // Real provider health (music-bot handlers.py /status):
+            // per-source state from the resolver ladder history +
+            // config checks. Absent = unknown, never "ok".
+            if (const Json* provs = stats.data.find("providers");
+                provs && provs->isArray() && provs->size() > 0) {
+                providers_text = "\n\n<b>Providers</b>";
+                for (const auto& pr : provs->asArray()) {
+                    auto pf = [&](const char* k) {
+                        const Json* v = pr.find(k);
+                        return v ? v->asString() : std::string();
+                    };
+                    std::string state = pf("state");
+                    std::string icon = state == "ok" ? "🟢"
+                                       : state == "degraded" ? "🟡"
+                                       : state == "unconfigured" ? "⚪"
+                                       : state == "unreachable" ? "🔴"
+                                                                : "⚪";
+                    providers_text += "\n" + icon + " <b>" +
+                                      ui_texts::htmlEscape(pf("source")) +
+                                      "</b>: " +
+                                      ui_texts::htmlEscape(state);
+                    if (!pf("detail").empty())
+                        providers_text +=
+                            " — " + ui_texts::htmlEscape(pf("detail"));
+                }
+            } else {
+                providers_text =
+                    "\n\n<b>Providers</b>: unknown (backend did not "
+                    "report health)";
+            }
+        } else {
+            providers_text =
+                "\n\n<b>Providers</b>: unknown (backend unreachable)";
+        }
+    }
+    std::string classic = ui_texts::fmt(
+        ui_texts::kStatusText,
+        {{"total", total},
+         {"chat", std::to_string(ctx.message.chat.id)},
+         {"chatCount", chat_count},
+         {"userID", std::to_string(ctx.message.from.id)},
+         {"userCount", user_count}}) + providers_text;
+    {
+        // NetEase provider health (item 11): auth mode + cookie.
+        IpcResult ne = ipc_.post("netease.login.status",
+                                 Json::objectOf({}), 10);
+        if (ne.ok) {
+            std::string auth = ne.data.find("auth")
+                                   ? ne.data.find("auth")->asString()
+                                   : "";
+            bool cookie_ok = ne.data.find("cookie_ok") &&
+                             ne.data.find("cookie_ok")->asBool();
+            std::string nick = ne.data.find("nickname")
+                                   ? ne.data.find("nickname")->asString()
+                                   : "";
+            classic += "\nNetEase: " + ui_texts::htmlEscape(auth);
+            if (!nick.empty())
+                classic += " (" + ui_texts::htmlEscape(nick) + ")";
+            classic += cookie_ok ? " — cookie OK"
+                                 : " — cookie needs /nelogin";
+        }
+    }
+    if (!isGroup(ctx) || assistant_id_ == 0) {
+        replyHtml(ctx, classic);
+        return;
+    }
+    IpcResult r = vcCall(ctx, "activity.get",
+                         Json::objectOf({{"account_id", Json(assistant_id_)},
+                                         {"chat_id", Json(ctx.message.chat.id)}}));
+    if (!r.ok) {
+        replyHtml(ctx, classic);
+        return;
+    }
+    std::string status_text = "No activity recorded for this chat.";
+    if (const Json* st = r.data.find("status_text"))
+        status_text = st->asString();
+    bool call_active = false;
+    std::vector<std::pair<std::string, std::string>> rows;
+    if (const Json* row = r.data.find("activity")) {
+        auto field = [&](const char* key) {
+            const Json* v = row->find(key);
+            return v ? v->asString() : std::string();
+        };
+        call_active = field("call_state") == "active";
+        rows.push_back({"Call", field("call_state")});
+        rows.push_back({"Account", field("membership")});
+        const Json* transport = row->find("transport");
+        rows.push_back({"Transport", transport && transport->asBool()
+                                         ? "connected"
+                                         : "disconnected"});
+        if (const Json* cid = row->find("call_id"); cid && cid->asInt() != 0)
+            rows.push_back({"Call id", std::to_string(cid->asInt())});
+    }
+    replyRich(ctx, rich_ui::activityCard(call_active, status_text, rows,
+                                         classic + "\n" +
+                                             ui_texts::htmlEscape(status_text)));
 }
 
 void Dispatcher::onNow(const CommandContext& ctx) {
@@ -7475,6 +9511,571 @@ void Dispatcher::onRepo(const CommandContext& ctx) {
 void Dispatcher::onDownloadSettings(const CommandContext& ctx) {
     replyKb(ctx, ui_texts::kDlSettingsIndex,
             ui_texts::dlSettingsIndexKeyboard());
+}
+
+bool Dispatcher::syncDownloadPrefs(int64_t user_id,
+                                   const std::string& format,
+                                   bool use_youtube,
+                                   const std::string& tpl,
+                                   std::string& error) {
+    Json body = Json::objectOf({
+        {"user_id", Json(user_id)},
+        {"format", Json(format)},
+        {"use_youtube", Json(use_youtube)},
+    });
+    // An empty template means "backend default"; sending "" would
+    // be refused (must contain {ext}), so omit it.
+    if (!tpl.empty()) body.set("path_template", Json(tpl));
+    IpcResult r = ipc_.post("download.prefs", body, 10);
+    if (!r.ok) {
+        error = r.error_message.empty()
+                    ? "the settings backend is unreachable."
+                    : r.error_message;
+        return false;
+    }
+    return true;
+}
+
+namespace {
+// Shared /cleanup + pl:cleanup rendering: rich table card with
+// styled Preview / Clean now buttons (step 7).
+rich_ui::RichCard cleanupCard(const Json& d, bool dry_run,
+                              bool audioless = false) {
+    auto num = [&](const char* k) {
+        const Json* v = d.find(k);
+        return std::to_string(v ? v->asInt() : 0);
+    };
+    std::string classic = "<b>Download Cleanup</b>\n";
+    classic += dry_run ? "Preview only — nothing deleted.\n" : "";
+    if (audioless) {
+        // music-bot audioless release cleanup: folders with no
+        // audio anywhere beneath them (sidecars only).
+        classic += "Audioless folders removed: " + num("dirs_removed") +
+                   "\nSidecar files: " + num("removed") + " (" +
+                   num("bytes") + " bytes)\nKept: " + num("kept");
+        if (const Json* dirs = d.find("dirs"); dirs && dirs->isArray()) {
+            int shown = 0;
+            for (const auto& dir : dirs->asArray()) {
+                if (++shown > 10) {
+                    classic += "\n… and " +
+                               std::to_string(dirs->size() - 10) + " more";
+                    break;
+                }
+                classic += "\n• " +
+                           ui_texts::htmlEscape(dir.asString());
+            }
+        }
+    } else {
+        classic += "Removed: " + num("removed") + " files (" +
+                   num("bytes") + " bytes)\nKept: " + num("kept") +
+                   "\nIdle threshold: " + num("idle_hours") + " h";
+    }
+    rich_ui::RichCard card = rich_ui::chartCard(
+        audioless ? (dry_run ? "Audioless Cleanup (preview)"
+                             : "Audioless Cleanup")
+                  : (dry_run ? "Download Cleanup (preview)"
+                             : "Download Cleanup"),
+        audioless
+            ? std::vector<std::pair<std::string, std::string>>{
+                  {"Folders removed", num("dirs_removed")},
+                  {"Sidecar files", num("removed")},
+                  {"Reclaimed", num("bytes") + " bytes"},
+                  {"Kept", num("kept")}}
+            : std::vector<std::pair<std::string, std::string>>{
+                  {"Removed", num("removed") + " files"},
+                  {"Reclaimed", num("bytes") + " bytes"},
+                  {"Kept", num("kept") + " files"},
+                  {"Idle threshold", num("idle_hours") + " h"}},
+        classic);
+    std::string prefix = audioless ? "pl:cleanup:audioless:" : "pl:cleanup:";
+    card.keyboard = {{InlineButton::callback("Preview", prefix + "dry",
+                                             ButtonStyle::Primary),
+                      InlineButton::callback("Clean now", prefix + "run",
+                                             ButtonStyle::Danger)}};
+    return card;
+}
+}  // namespace
+
+void Dispatcher::onCleanup(const CommandContext& ctx) {
+    // /cleanup [preview] (sudo): reclaim idle orphan downloads.
+    // /cleanup audioless [preview]: remove release folders holding
+    // no audio (music-bot cleanup). Library-indexed files and
+    // live-run folders are never touched either way.
+    std::string args = lowerStr(trim(ctx.args));
+    bool audioless = args.rfind("audioless", 0) == 0;
+    bool dry = args.find("preview") != std::string::npos ||
+               args.find("dry") != std::string::npos;
+    Json body = Json::objectOf({{"dry_run", Json(dry)}});
+    if (audioless) body.set("mode", Json("audioless"));
+    IpcResult r = ipc_.post("download.cleanup", body, 60);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    replyRich(ctx, cleanupCard(r.data, dry, audioless));
+}
+
+void Dispatcher::cbCleanup(const TgCallbackQuery& cq,
+                           const std::vector<std::string>& parts) {
+    if (!isSudo(cq.from.id)) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    // pl:cleanup:dry|run (idle) | pl:cleanup:audioless:dry|run
+    bool audioless = parts.size() >= 4 && parts[2] == "audioless";
+    std::string verb = audioless ? parts[3]
+                                 : (parts.size() >= 3 ? parts[2] : "");
+    bool dry = verb == "dry";
+    if (verb != "dry" && verb != "run") {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    Json body = Json::objectOf({{"dry_run", Json(dry)}});
+    if (audioless) body.set("mode", Json("audioless"));
+    IpcResult r = ipc_.post("download.cleanup", body, 60);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return;
+    }
+    answerCb(cq, dry ? "Preview updated." : "Cleanup done.");
+    rich_ui::RichCard card = cleanupCard(r.data, dry, audioless);
+    editCbCard(cq, card.classic_html, card.keyboard);
+}
+
+// --- ML companion (unification step 6) -----------------------------------
+// Core talks only to backend-go ml.* actions; backend brokers to
+// ml-python. ML down surfaces as a plain error card, never raw JSON.
+
+namespace {
+std::string mlStr(const Json& j, const char* key) {
+    const Json* v = j.find(key);
+    return v ? v->asString() : std::string();
+}
+}  // namespace
+
+void Dispatcher::sendMlRecs(int64_t chat_id, int64_t reply_to,
+                            const std::string& heading, const Json& data) {
+    std::vector<rich_ui::MlRecItem> items;
+    std::string classic = "<b>" + ui_texts::htmlEscape(heading) + "</b>";
+    const Json* arr = data.find("items");
+    if (arr) {
+        for (const Json& raw : arr->asArray()) {
+            const Json* track = raw.find("track");
+            if (!track) continue;
+            rich_ui::MlRecItem it;
+            const Json* rank = raw.find("rank");
+            it.rank = rank ? static_cast<int>(rank->asInt()) : 0;
+            if (it.rank == 0) it.rank = static_cast<int>(items.size()) + 1;
+            it.title = mlStr(*track, "title");
+            it.artist = mlStr(*track, "artist");
+            it.why = mlStr(raw, "why_text");
+            it.token = mlStr(raw, "token");
+            items.push_back(it);
+            classic += "\n" + std::to_string(it.rank) + ". " +
+                       ui_texts::htmlEscape(it.title);
+            if (!it.artist.empty())
+                classic += " — " + ui_texts::htmlEscape(it.artist);
+            if (!it.why.empty())
+                classic += "\n<i>" + ui_texts::htmlEscape(it.why) + "</i>";
+        }
+    }
+    CommandContext fake;
+    fake.message.chat.id = chat_id;
+    fake.message.message_id = reply_to;
+    if (items.empty()) {
+        replyHtml(fake, "No recommendations yet — play a few songs "
+                        "first so ML can learn your taste.");
+        return;
+    }
+    replyRich(fake, rich_ui::mlRecsCard(heading, items, classic));
+}
+
+void Dispatcher::onMood(const CommandContext& ctx) {
+    std::string mood = lowerStr(trim(ctx.args));
+    Json body = Json::objectOf({
+        {"user_id", Json(ctx.message.from.id)},
+        {"chat_id", Json(ctx.message.chat.id)},
+        {"top_k", Json(10)},
+    });
+    if (!mood.empty()) {
+        Json::Object o = body.asObject();
+        o["mood"] = Json(mood);
+        body = Json(o);
+    }
+    IpcResult r = vcCall(ctx, "ml.recommend", body);
+    if (!r.ok) {
+        replyRich(ctx, rich_ui::errorCard(
+                           "ML companion unavailable", r.error_message,
+                           "Code: " + r.error_code,
+                           "ML companion unavailable: " +
+                               ui_texts::htmlEscape(r.error_message)));
+        return;
+    }
+    sendMlRecs(ctx.message.chat.id, ctx.message.message_id,
+               mood.empty() ? "For you" : "Mood: " + mood, r.data);
+}
+
+// Bare /never /anchor /why act on the now-playing track; an
+// explicit argument is a canonical <source>:<id> track id.
+bool Dispatcher::mlTargetTrack(const CommandContext& ctx,
+                               std::string& track_id) {
+    std::string arg = trim(ctx.args);
+    if (!arg.empty()) {
+        track_id = arg;
+        return true;
+    }
+    Json np, track;
+    if (!nowPlaying(ctx.message.chat.id, np, track)) return false;
+    track_id = mlStr(track, "id");
+    return !track_id.empty();
+}
+
+void Dispatcher::onNever(const CommandContext& ctx) {
+    std::string track_id;
+    if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /never while a song plays, or "
+                       "/never &lt;source:id&gt;.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"action", Json("never")},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, "Got it — never recommending <code>" +
+                       ui_texts::htmlEscape(track_id) + "</code> again.");
+}
+
+void Dispatcher::onAnchor(const CommandContext& ctx) {
+    std::string arg = lowerStr(trim(ctx.args));
+    std::string track_id;
+    if (arg == "clear" || arg == "off") {
+        track_id = "";
+    } else if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /anchor while a song plays, "
+                       "/anchor &lt;source:id&gt;, or /anchor clear.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"action", Json("anchor")},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, track_id.empty()
+                       ? "Anchor cleared."
+                       : "Anchor set to <code>" +
+                             ui_texts::htmlEscape(track_id) +
+                             "</code> — recs will orbit it.");
+}
+
+void Dispatcher::onAdventurous(const CommandContext& ctx) {
+    std::string arg = trim(ctx.args);
+    Json body = Json::objectOf({
+        {"user_id", Json(ctx.message.from.id)},
+        {"action", Json(arg.empty() ? "get" : "adventurous")},
+        {"chat_id", Json(ctx.message.chat.id)},
+    });
+    if (!arg.empty()) {
+        int level = -1;
+        try {
+            level = std::stoi(arg);
+        } catch (...) {
+        }
+        if (level < 0 || level > 10) {
+            replyHtml(ctx, "Usage: /adventurous 0-10 (0 = comfort zone, "
+                           "10 = wild). Bare /adventurous shows prefs.");
+            return;
+        }
+        Json::Object o = body.asObject();
+        o["level"] = Json(level);
+        body = Json(o);
+    }
+    IpcResult r = vcCall(ctx, "ml.prefs", body);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* adv = r.data.find("adventurous");
+    const Json* anchor = r.data.find("anchor");
+    const Json* push = r.data.find("push_opt_in");
+    const Json* digest = r.data.find("digest_opt_in");
+    std::string text = "Adventurous: <b>" +
+                       std::to_string(adv ? adv->asInt() : 0) + "/10</b>";
+    if (anchor && !anchor->asString().empty())
+        text += "\nAnchor: <code>" +
+                ui_texts::htmlEscape(anchor->asString()) + "</code>";
+    text += std::string("\nRec pushes: ") +
+            (push && push->asBool() ? "on" : "off") +
+            " · Weekly digest: " +
+            (digest && digest->asBool() ? "on" : "off");
+    text += "\nToggle: /digest on|off";
+    replyHtml(ctx, text);
+}
+
+void Dispatcher::onWhy(const CommandContext& ctx) {
+    std::string track_id;
+    if (!mlTargetTrack(ctx, track_id)) {
+        replyHtml(ctx, "Usage: /why while a song plays, or "
+                       "/why &lt;source:id&gt;.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.why",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"track_id", Json(track_id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::string why = mlStr(r.data, "why_text");
+    replyRich(ctx, rich_ui::companionCard(
+                       "Why this pick", {why},
+                       "<b>Why this pick</b>\n" +
+                           ui_texts::htmlEscape(why)));
+}
+
+void Dispatcher::onDigest(const CommandContext& ctx) {
+    std::string arg = lowerStr(trim(ctx.args));
+    if (arg == "on" || arg == "off") {
+        IpcResult r = vcCall(ctx, "ml.prefs",
+                             Json::objectOf({
+                                 {"user_id", Json(ctx.message.from.id)},
+                                 {"action", Json("digest_opt_in")},
+                                 {"enabled", Json(arg == "on")},
+                                 {"chat_id", Json(ctx.message.chat.id)},
+                             }));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        replyHtml(ctx, arg == "on"
+                           ? "Weekly digest on — see you Sunday."
+                           : "Weekly digest off.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.digest",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::string text = mlStr(r.data, "text");
+    replyRich(ctx, rich_ui::companionCard(
+                       "Your week in music", {text},
+                       "<b>Your week in music</b>\n" +
+                           ui_texts::htmlEscape(text)));
+}
+
+void Dispatcher::onJournal(const CommandContext& ctx) {
+    IpcResult r = vcCall(ctx, "ml.journal",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    std::vector<std::string> lines;
+    std::string classic = "<b>Listening journal</b>";
+    const Json* days = r.data.find("days");
+    if (days) {
+        for (const Json& d : days->asArray()) {
+            std::string line = mlStr(d, "day") + ": " +
+                               std::to_string(d.find("plays")
+                                                  ? d.find("plays")->asInt()
+                                                  : 0) +
+                               " plays, " +
+                               std::to_string(d.find("likes")
+                                                  ? d.find("likes")->asInt()
+                                                  : 0) +
+                               " likes";
+            lines.push_back(line);
+            classic += "\n" + ui_texts::htmlEscape(line);
+        }
+    }
+    if (lines.empty()) lines.push_back("Nothing logged yet.");
+    replyRich(ctx, rich_ui::companionCard("Listening journal", lines,
+                                          classic));
+}
+
+void Dispatcher::onFeelLike(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        replyHtml(ctx, "Usage: /feellike &lt;mood or song&gt; — "
+                       "e.g. /feellike rainy 4am drive.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.feel_like",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"chat_id", Json(ctx.message.chat.id)},
+                             {"query", Json(query)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    sendMlRecs(ctx.message.chat.id, ctx.message.message_id,
+               "Feels like: " + query, r.data);
+}
+
+void Dispatcher::onListenTo(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        replyHtml(ctx, "Usage: /listen &lt;song&gt; — ML listens and "
+                       "reports what it hears.");
+        return;
+    }
+    IpcResult r = vcCall(ctx, "ml.listen_to",
+                         Json::objectOf({
+                             {"user_id", Json(ctx.message.from.id)},
+                             {"chat_id", Json(ctx.message.chat.id)},
+                             {"query", Json(query)},
+                         }));
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    replyHtml(ctx, "Listening to <b>" + ui_texts::htmlEscape(query) +
+                       "</b>… result will land here.");
+}
+
+void Dispatcher::cbMl(const TgCallbackQuery& cq,
+                      const std::vector<std::string>& parts) {
+    // pl:ml:<play|plus|minus|why>:<token>
+    if (parts.size() < 4) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    const std::string& verb = parts[2];
+    const std::string& token = parts[3];
+    CommandContext ctx;
+    ctx.message.chat.id = cq.chat_id;
+    ctx.message.from = cq.from;
+    ctx.command = "mood";
+    if (verb == "plus" || verb == "minus") {
+        IpcResult r = vcCall(ctx, "ml.feedback",
+                             Json::objectOf({
+                                 {"user_id", Json(cq.from.id)},
+                                 {"chat_id", Json(cq.chat_id)},
+                                 {"token", Json(token)},
+                                 {"signal", Json(verb == "plus" ? 1 : -1)},
+                                 {"event_id", Json("cb:" + cq.id)},
+                                 {"source", Json("core")},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, verb == "plus" ? "More like this 👍"
+                                    : "Less like this 👎");
+        return;
+    }
+    if (verb == "why") {
+        IpcResult r = vcCall(ctx, "ml.why",
+                             Json::objectOf({
+                                 {"user_id", Json(cq.from.id)},
+                                 {"chat_id", Json(cq.chat_id)},
+                                 {"token", Json(token)},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, mlStr(r.data, "why_text"), true);
+        return;
+    }
+    if (verb == "play") {
+        if (cq.chat_id > 0) {
+            answerCb(cq, "Play this in a group voice chat.", true);
+            return;
+        }
+        IpcResult resolved = vcCall(ctx, "ml.resolve",
+                                    Json::objectOf({
+                                        {"token", Json(token)},
+                                        {"user_id", Json(cq.from.id)},
+                                        {"chat_id", Json(cq.chat_id)},
+                                    }));
+        if (!resolved.ok) {
+            answerCb(cq, "This pick expired — run /mood again.", true);
+            return;
+        }
+        const Json* track = resolved.data.find("track");
+        std::string query = track ? mlStr(*track, "url") : "";
+        if (query.empty() && track)
+            query = mlStr(*track, "title") + " " + mlStr(*track, "artist");
+        IpcResult r = vcCall(ctx, "vc.play",
+                             Json::objectOf({
+                                 {"chat_id", Json(cq.chat_id)},
+                                 {"query", Json(query)},
+                                 {"requested_by", Json(cq.from.id)},
+                             }));
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, "Playing 🎧");
+        return;
+    }
+    answerCb(cq, ui_texts::kToastUnknownAction, true);
+}
+
+void Dispatcher::onMlEvent(const std::string& event, const Json& data) {
+    int64_t chat_id = data.find("chat_id") ? data.find("chat_id")->asInt() : 0;
+    if (chat_id == 0 && data.find("user_id"))
+        chat_id = data.find("user_id")->asInt();
+    if (chat_id == 0) return;
+    if (event == "RecReady") {
+        std::string mood = mlStr(data, "mood");
+        sendMlRecs(chat_id, 0,
+                   mood.empty() ? "Fresh picks for you"
+                                : "Mood: " + mood,
+                   data);
+        return;
+    }
+    if (event == "CompanionMessage") {
+        std::string kind = mlStr(data, "kind");
+        std::string text = mlStr(data, "text");
+        std::string heading = kind == "digest" ? "Your week in music"
+                              : kind == "heard" ? "Heard something"
+                                                : "Companion";
+        CommandContext fake;
+        fake.message.chat.id = chat_id;
+        replyRich(fake, rich_ui::companionCard(
+                            heading, {text},
+                            "<b>" + heading + "</b>\n" +
+                                ui_texts::htmlEscape(text)));
+        return;
+    }
+    if (event == "MlListenDone") {
+        CommandContext fake;
+        fake.message.chat.id = chat_id;
+        const Json* ok = data.find("ok");
+        if (ok && !ok->asBool()) {
+            replyHtml(fake, "Couldn't listen: " +
+                                ui_texts::htmlEscape(mlStr(data, "error")));
+            return;
+        }
+        std::string caption = mlStr(data, "caption");
+        if (caption.empty()) caption = "Listened — dossier updated.";
+        replyRich(fake, rich_ui::companionCard(
+                            "What I heard", {caption},
+                            "<b>What I heard</b>\n" +
+                                ui_texts::htmlEscape(caption)));
+    }
 }
 
 void Dispatcher::onEval(const CommandContext& ctx) {
@@ -7703,10 +10304,11 @@ void Dispatcher::onStreamStop(const CommandContext& ctx) {
 
 void Dispatcher::onStreamStatus(const CommandContext& ctx) {
     int64_t chat = vcTarget(ctx);
-    std::lock_guard<std::mutex> lk(rtmp_mu_);
+    std::unique_lock<std::mutex> lk(rtmp_mu_);
     auto it = rtmp_streams_.find(chat);
     if (it == rtmp_streams_.end()) {
-        reply(ctx, ui_texts::kRtmpNoneActive);
+        lk.unlock();
+        onStreamStats(ctx);
         return;
     }
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(
@@ -7741,6 +10343,495 @@ void Dispatcher::onStreamStatus(const CommandContext& ctx) {
                         ").\n" + ui_texts::htmlEscape(tail));
 }
 
+// --- Step 5: Compass + membership/activity --------------------------------
+// Ported from Parlay bot.py (companion /compass + feedback callbacks
+// + hourly delivery), membership/ (watcher/notifier/audit) and
+// activity.py (VC activity state). The backend broker
+// (internal/compass) owns consent, callback tokens, the audit and
+// activity buckets, and the ml-python connection; core is the only
+// Telegram talker and every surface here is a rich card.
+
+namespace {
+// Membership classification (Parlay watcher user_added/user_joined
+// vs user_left/user_kicked, in TDLib status terms).
+bool statusInChat(const std::string& status) {
+    return status == "creator" || status == "administrator" ||
+           status == "member" || status == "restricted";
+}
+}  // namespace
+
+void Dispatcher::setAssistantId(int64_t id) {
+    assistant_id_ = id;
+    assistant_account_ids_[0] = id;
+    if (id == 0) return;
+    // Connected transport never survives a restart (Parlay
+    // ActivityTracker.start clears transport for the account).
+    CommandContext fake;
+    vcCall(fake, "activity.reset",
+           Json::objectOf({{"account_id", Json(id)}}));
+}
+
+rich_ui::RichCard Dispatcher::compassCardFromItems(const std::string& title,
+                                                  const Json& items) {
+    std::vector<rich_ui::CompassItem> parsed;
+    std::string classic = "<b>" + ui_texts::htmlEscape(title) + "</b>";
+    if (items.isArray()) {
+        int n = 0;
+        for (const auto& item : items.asArray()) {
+            rich_ui::CompassItem ci;
+            if (const Json* v = item.find("title")) ci.title = v->asString();
+            if (const Json* v = item.find("artist")) ci.artist = v->asString();
+            if (const Json* v = item.find("duration")) ci.duration = v->asString();
+            if (const Json* v = item.find("reason")) ci.reason = v->asString();
+            if (const Json* v = item.find("source_url"))
+                ci.source_url = v->asString();
+            if (const Json* v = item.find("plus_token"))
+                if (!v->asString().empty())
+                    ci.plus_callback = "pl:compass:fb:" + v->asString();
+            if (const Json* v = item.find("minus_token"))
+                if (!v->asString().empty())
+                    ci.minus_callback = "pl:compass:fb:" + v->asString();
+            classic += "\n" + std::to_string(++n) + ". " +
+                       ui_texts::htmlEscape(ci.title);
+            parsed.push_back(std::move(ci));
+        }
+    }
+    return rich_ui::compassCard(title, parsed, classic);
+}
+
+void Dispatcher::onCompass(const CommandContext& ctx) {
+    // Parlay bot._command_compass, verbatim semantics and messages.
+    const std::string usage =
+        "Usage: /compass on|off|reset|delete|count [1-10]|suggestions";
+    auto parts = splitArgs(lowerStr(trim(ctx.args)));
+    int64_t uid = ctx.message.from.id;
+    if (parts.empty()) {
+        // Usage plus the caller's current state (status is additive;
+        // the usage line itself is Parlay's).
+        CommandContext fake = ctx;
+        IpcResult r = vcCall(fake, "compass.status",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        std::vector<std::pair<std::string, std::string>> rows;
+        if (r.ok) {
+            if (const Json* pref = r.data.find("preference");
+                pref && !pref->isNull()) {
+                auto flag = [](const Json* v) {
+                    return v && v->asBool() ? "yes" : "no";
+                };
+                rows.push_back({"Enabled", flag(pref->find("enabled"))});
+                if (const Json* c = pref->find("recommendation_count"))
+                    rows.push_back({"Picks per delivery",
+                                    std::to_string(c->asInt())});
+                rows.push_back({"Paused", flag(pref->find("paused"))});
+            } else {
+                rows.push_back({"Enabled", "no (never turned on)"});
+            }
+            if (const Json* mv = r.data.find("model_version"))
+                rows.push_back({"Model", mv->asString()});
+        }
+        replyRich(ctx, rich_ui::settingsCard("Compass", rows, usage,
+                                             InlineKeyboard{},
+                                             ui_texts::htmlEscape(usage)));
+        return;
+    }
+    const std::string& command = parts[0];
+    auto prefs_call = [&](const Json& body, const std::string& done) {
+        IpcResult r = vcCall(ctx, "compass.prefs", body);
+        if (!r.ok) {
+            // Broker bad_request messages are the user-facing
+            // Parlay strings (private-chat / consent / count).
+            if (r.error_code == "bad_request")
+                reply(ctx, r.error_message);
+            else
+                replyError(ctx, r);
+            return;
+        }
+        replyRich(ctx, rich_ui::settingsCard(
+                           "Compass", {{"State", done}}, "",
+                           InlineKeyboard{}, ui_texts::htmlEscape(done)));
+    };
+    if ((command == "on" || command == "off") && parts.size() == 1) {
+        prefs_call(Json::objectOf({{"user_id", Json(uid)},
+                                   {"op", Json(command)},
+                                   {"is_private", Json(isPrivate(ctx))}}),
+                   "Compass is " + command + ".");
+    } else if (command == "count" && parts.size() == 2 &&
+               parts[1].find_first_not_of("0123456789") ==
+                   std::string::npos) {
+        int count = std::stoi(parts[1]);
+        if (count < 1 || count > 10) {
+            reply(ctx, "Compass count must be from 1 to 10.");
+            return;
+        }
+        prefs_call(Json::objectOf({{"user_id", Json(uid)},
+                                   {"op", Json("count")},
+                                   {"count", Json(count)}}),
+                   "Compass will send " + std::to_string(count) +
+                       " recommendation(s).");
+    } else if (command == "reset" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.reset",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) replyError(ctx, r);
+        else reply(ctx, "Compass history controls were reset.");
+    } else if (command == "delete" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.delete",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) replyError(ctx, r);
+        else reply(ctx, "Compass data was deleted.");
+    } else if (command == "suggestions" && parts.size() == 1) {
+        IpcResult r = vcCall(ctx, "compass.suggestions",
+                             Json::objectOf({{"user_id", Json(uid)}}));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        const Json* items = r.data.find("items");
+        if (!items || !items->isArray() || items->size() == 0) {
+            reply(ctx, "No Compass suggestions are available.");
+            return;
+        }
+        replyRich(ctx, compassCardFromItems("Compass suggestions", *items));
+    } else {
+        reply(ctx, usage);
+    }
+}
+
+void Dispatcher::cbCompass(const TgCallbackQuery& cq,
+                           const std::vector<std::string>& parts) {
+    // pl:compass:fb:<token> — Parlay bot._feedback: owner-bound,
+    // idempotent, "Feedback saved." either way once accepted.
+    if (parts.size() != 4 || parts[2] != "fb" || parts[3].empty()) {
+        answerCb(cq, "This action expired.", true);
+        return;
+    }
+    CommandContext fake;
+    fake.message.chat.id = cq.chat_id;
+    fake.message.from = cq.from;
+    IpcResult r = vcCall(fake, "compass.feedback",
+                         Json::objectOf({{"user_id", Json(cq.from.id)},
+                                         {"token", Json(parts[3])}}));
+    if (!r.ok) {
+        answerCb(cq, r.error_message.empty() ? "Feedback could not be saved."
+                                             : r.error_message,
+                 true);
+        return;
+    }
+    answerCb(cq, "Feedback saved.");
+}
+
+void Dispatcher::onCompassDelivery(const Json& data) {
+    // Hourly picks delivery (user order 2026-12-13): DM is the
+    // correct primary. If DM cannot be sent (user never started
+    // the bot), tag the user in the group where they last played
+    // (broker passes it as chat_id) with the small reason.
+    const Json* uid = data.find("user_id");
+    const Json* cid = data.find("chat_id");
+    const Json* did = data.find("delivery_id");
+    const Json* items = data.find("items");
+    int64_t user_id = uid ? uid->asInt() : 0;
+    int64_t chat_id = cid ? cid->asInt() : 0;
+    std::string delivery_id = did ? did->asString() : "";
+    if (user_id == 0 || delivery_id.empty() || !items) return;
+    std::string title = "Your hourly Compass picks";
+    if (const Json* t = data.find("title"))
+        if (!t->asString().empty()) title = t->asString();
+    rich_ui::RichCard card = compassCardFromItems(title, *items);
+    std::string err;
+    int64_t sent = card.ok
+        ? tg_.sendRichMessage(user_id, card.message, card.keyboard, 0,
+                              &err, card.classic_html)
+        : tg_.sendMessageHtml(user_id, card.classic_html,
+                              card.keyboard, 0, &err);
+    bool ok = sent > 0;
+    if (!ok) {
+        std::cerr << "[compass] DM delivery to " << user_id
+                  << " failed: " << err << "\n";
+        // Never tag the recipient in an inferred or unrelated group.
+        int64_t group = chat_id;
+        if (group < 0) {
+            std::string tag =
+                "<a href=\"tg://user?id=" + std::to_string(user_id) +
+                "\">Hey</a>, start the bot in DM so hourly picks "
+                "by your taste can reach you.";
+            std::string terr;
+            tg_.sendMessageHtml(group, tag, {}, 0, &terr);
+        }
+    }
+    CommandContext fake;
+    vcCall(fake, "compass.delivery_result",
+           Json::objectOf({{"delivery_id", Json(delivery_id)},
+                           {"user_id", Json(user_id)},
+                           {"ok", Json(ok)},
+                           {"blocked", Json(!ok)}}));
+}
+
+void Dispatcher::handleInlineCompass(const TgInlineQuery& iq) {
+    // Inline "compass": the caller's suggestions as articles, each
+    // with styled +/- callback buttons (owner-bound tokens). This
+    // is the Compass inline surface; Parlay's inline "room" query
+    // belongs to the listen-rooms step.
+    CommandContext fake;
+    fake.message.from = iq.from;
+    IpcResult r = vcCall(fake, "compass.suggestions",
+                         Json::objectOf({{"user_id", Json(iq.from.id)}}));
+    std::string err;
+    const Json* items = r.ok ? r.data.find("items") : nullptr;
+    if (!items || !items->isArray() || items->size() == 0) {
+        Json results = Json(Json::Array{inlineArticleResult(
+            "compass-none", "No Compass suggestions",
+            "Turn Compass on with /compass on in the bot DM",
+            "No Compass suggestions are available.", "")});
+        tg_.answerInlineQueryEx(iq.id, results, 0, true, "", "", &err);
+        return;
+    }
+    Json::Array out;
+    int n = 0;
+    for (const auto& item : items->asArray()) {
+        ++n;
+        std::string title =
+            item.find("title") ? item.find("title")->asString() : "Untitled";
+        std::string reason =
+            item.find("reason") ? item.find("reason")->asString() : "";
+        std::string url = item.find("source_url")
+                              ? item.find("source_url")->asString()
+                              : "";
+        std::string msg = title + (url.empty() ? "" : "\n" + url);
+        Json result = inlineArticleResult(
+            "compass-" + std::to_string(n), title, reason, msg, "");
+        Json::Array row;
+        auto button = [&](const char* label, const char* field) {
+            const Json* tok = item.find(field);
+            if (tok && !tok->asString().empty())
+                row.push_back(Json::objectOf(
+                    {{"text", Json(label)},
+                     {"callback_data",
+                      Json("pl:compass:fb:" + tok->asString())}}));
+        };
+        button(("- " + std::to_string(n)).c_str(), "minus_token");
+        button(("+ " + std::to_string(n)).c_str(), "plus_token");
+        if (!row.empty())
+            result.set("reply_markup",
+                       Json::objectOf({{"inline_keyboard",
+                                        Json(Json::Array{Json(row)})}}));
+        out.push_back(result);
+    }
+    tg_.answerInlineQueryEx(iq.id, Json(out), 0, true, "", "", &err);
+}
+
+bool Dispatcher::handleMembershipUpdate(const TgChatMemberUpdate& upd,
+                                        int64_t account_id) {
+    bool was_in = statusInChat(upd.old_status);
+    bool now_in = statusInChat(upd.new_status);
+    if (was_in == now_in) return false;  // promotion/demotion etc.
+    std::string action = now_in ? "added" : "removed";
+    CommandContext fake;
+    fake.message.chat.id = upd.chat_id;
+    Json body = Json::objectOf({
+        {"account_id", Json(account_id)},
+        {"action", Json(action)},
+        {"chat_id", Json(upd.chat_id)},
+        {"chat_title", Json(upd.chat_title)},
+    });
+    if (now_in && upd.actor_user_id != 0) {
+        body.set("adder_id", Json(upd.actor_user_id));
+        body.set("adder_name", Json(upd.actor_name));
+    }
+    IpcResult r = vcCall(fake, "membership.event", body);
+    if (!r.ok) {
+        std::cerr << "[membership] audit append failed for chat "
+                  << upd.chat_id << ": " << r.error_message << "\n";
+        return false;
+    }
+    if (account_id != 0 && account_id == assistant_id_) {
+        // Owner notice through core (Parlay MembershipNotifier):
+        // private rich card, never into the triggering chat.
+        if (cfg_.owner_id != 0) {
+            std::string chat_disp =
+                upd.chat_title.empty()
+                    ? "chat " + std::to_string(upd.chat_id)
+                    : upd.chat_title + " (" + std::to_string(upd.chat_id) +
+                          ")";
+            std::string classic;
+            if (now_in && upd.actor_user_id != 0) {
+                std::string who =
+                    upd.actor_name.empty()
+                        ? "user " + std::to_string(upd.actor_user_id)
+                        : upd.actor_name + " (" +
+                              std::to_string(upd.actor_user_id) + ")";
+                classic = "Your account was added to " +
+                          ui_texts::htmlEscape(chat_disp) + " by " +
+                          ui_texts::htmlEscape(who) + ".";
+            } else if (now_in) {
+                classic = "Your account was added to " +
+                          ui_texts::htmlEscape(chat_disp) +
+                          ", but the adder could not be determined.";
+            } else {
+                classic = "Your account left or was removed from " +
+                          ui_texts::htmlEscape(chat_disp) + ".";
+            }
+            rich_ui::RichCard card = rich_ui::membershipCard(
+                action, upd.chat_title, upd.chat_id, upd.actor_name,
+                now_in ? upd.actor_user_id : 0, classic);
+            std::string err;
+            int64_t sent =
+                card.ok ? tg_.sendRichMessage(cfg_.owner_id, card.message,
+                                              card.keyboard, 0, &err,
+                                              card.classic_html)
+                        : tg_.sendMessageHtml(cfg_.owner_id, classic,
+                                              InlineKeyboard{}, 0, &err);
+            if (sent < 0)
+                std::cerr << "[membership] owner notify failed: " << err
+                          << "\n";
+        }
+        if (!now_in) {
+            // Parlay activity membership_removed.
+            vcCall(fake, "activity.update",
+                   Json::objectOf(
+                       {{"account_id", Json(account_id)},
+                        {"chat_id", Json(upd.chat_id)},
+                        {"membership", Json("left")},
+                        {"transport", Json(false)},
+                        {"unavailable_reason", Json("membership_removed")}}));
+        }
+    }
+    return true;
+}
+
+namespace {
+// Find the chat tracking a group call via activity.list (Parlay
+// _find_by_call). 0 when unknown.
+int64_t chatForCall(Dispatcher& self, int64_t account_id, int64_t call_id,
+                    const std::function<IpcResult(const std::string&,
+                                                  const Json&)>& call) {
+    (void)self;
+    if (call_id == 0) return 0;
+    IpcResult r = call("activity.list",
+                       Json::objectOf({{"account_id", Json(account_id)}}));
+    if (!r.ok) return 0;
+    const Json* rows = r.data.find("activity");
+    if (!rows || !rows->isArray()) return 0;
+    for (const auto& row : rows->asArray()) {
+        const Json* cid = row.find("call_id");
+        const Json* chat = row.find("chat_id");
+        if (cid && chat && cid->asInt() == call_id) return chat->asInt();
+    }
+    return 0;
+}
+}  // namespace
+
+void Dispatcher::handleGroupCallUpdate(const TgGroupCallUpdate& upd) {
+    if (assistant_id_ == 0) return;
+    CommandContext fake;
+    auto call = [&](const std::string& action, const Json& body) {
+        return vcCall(fake, action, body);
+    };
+    int64_t chat_id = upd.chat_id;
+    if (chat_id == 0)
+        chat_id = chatForCall(*this, assistant_id_, upd.group_call_id, call);
+    if (chat_id == 0) return;  // discovery names the chat later
+    fake.message.chat.id = chat_id;
+    // Previous state decides call_discarded (Parlay: only when the
+    // call was active before).
+    bool was_active = false;
+    IpcResult prev = vcCall(fake, "activity.get",
+                            Json::objectOf({{"account_id", Json(assistant_id_)},
+                                            {"chat_id", Json(chat_id)}}));
+    if (prev.ok) {
+        if (const Json* row = prev.data.find("activity"))
+            if (const Json* st = row->find("call_state"))
+                was_active = st->asString() == "active";
+    }
+    Json body = Json::objectOf({
+        {"account_id", Json(assistant_id_)},
+        {"chat_id", Json(chat_id)},
+        {"call_id", Json(upd.group_call_id)},
+        {"call_state", Json(upd.is_active ? "active" : "inactive")},
+    });
+    if (!upd.is_active) {
+        body.set("membership", Json("left"));
+        body.set("transport", Json(false));
+        if (was_active)
+            body.set("unavailable_reason", Json("call_discarded"));
+    } else if (upd.joined_known) {
+        body.set("membership", Json(upd.is_joined ? "joined" : "left"));
+        if (upd.is_joined) body.set("unavailable_reason", Json(""));
+    }
+    vcCall(fake, "activity.update", body);
+    // Empty VC rule: do not leave instantly. Leave at song end,
+    // or 2-minute deadline if song longer. Clear state/card.
+    // The maps are shared with the detached leave thread:
+    // every access holds vc_empty_mu_ (the thread used to race
+    // the update handler, and operator[] could insert).
+    bool arm_empty = false;
+    int64_t now = 0;
+    {
+        std::lock_guard<std::mutex> lk(vc_empty_mu_);
+        if (upd.participant_count > 0)
+            vc_participant_count_[chat_id] = upd.participant_count;
+        if (upd.participant_count > 1) vc_empty_since_.erase(chat_id);
+        if (upd.is_active && upd.is_joined &&
+            upd.participant_count == 1 &&
+            !vc_empty_since_.count(chat_id)) {
+            now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+            vc_empty_since_[chat_id] = now;
+            arm_empty = true;
+        }
+    }
+    if (arm_empty) {
+        Json np, track;
+        int64_t wait_sec = 120;
+        if (nowPlaying(chat_id, np, track)) {
+            int64_t dur = track.find("duration_sec") ? track.find("duration_sec")->asInt() : 0;
+            int64_t pos = np.find("position_sec") ? np.find("position_sec")->asInt() : 0;
+            if (dur > pos) wait_sec = std::min<int64_t>(120, dur - pos);
+        }
+        workers_.launch([this, chat_id, now, wait_sec]() {
+            if (waitForShutdown(std::chrono::seconds(wait_sec))) return;
+            {
+                std::lock_guard<std::mutex> lk(vc_empty_mu_);
+                auto it = vc_empty_since_.find(chat_id);
+                if (it == vc_empty_since_.end() || it->second != now)
+                    return;
+                auto pc = vc_participant_count_.find(chat_id);
+                if (pc != vc_participant_count_.end() && pc->second > 1)
+                    return;
+                vc_empty_since_.erase(it);
+            }
+            CommandContext ctx; ctx.message.chat.id = chat_id;
+            vcCall(ctx, "stop", Json::objectOf({{"chat_id", Json(chat_id)}}));
+            setCallActive(chat_id, false);
+            int64_t cid = 0; bool ph = false;
+            if (cardInfo(chat_id, cid, ph)) tg_.deleteMessage(chat_id, cid);
+        });
+    }
+}
+
+void Dispatcher::handleGroupCallParticipant(
+    const TgGroupCallParticipantUpdate& upd) {
+    if (assistant_id_ == 0 || !upd.is_current_user) return;
+    CommandContext fake;
+    auto call = [&](const std::string& action, const Json& body) {
+        return vcCall(fake, action, body);
+    };
+    int64_t chat_id =
+        chatForCall(*this, assistant_id_, upd.group_call_id, call);
+    if (chat_id == 0) return;
+    fake.message.chat.id = chat_id;
+    // Parlay _apply_self: muted and cannot self-unmute = media
+    // revoked (one-shot notify via the broker's reason change).
+    bool media_revoked =
+        upd.is_muted_for_all_users && !upd.can_unmute_self;
+    vcCall(fake, "activity.update",
+           Json::objectOf(
+               {{"account_id", Json(assistant_id_)},
+                {"chat_id", Json(chat_id)},
+                {"membership", Json("joined")},
+                {"unavailable_reason",
+                 Json(media_revoked ? "media_revoked" : "")}}));
+}
+
 // --- Phase 9: callback router (UI_INVENTORY.md §1) -------------------------
 // One namespace, colon-separated, 64-byte hard limit:
 //   pl:<domain>:<verb>[:<arg>…]
@@ -7760,6 +10851,13 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
     // the "not available yet" alert.
     if (cq.data.empty() || cq.data.size() > 64) {
         answerCb(cq, "🖐️", false);
+        return;
+    }
+    if (callbackRateLimited(cq)) return;  // TODO1-D
+    // Parlay companion callbacks: opaque owner-bound p:<token>.
+    if (cq.data.rfind("p:", 0) == 0 && cq.data.size() > 2) {
+        if (cq.chat_id < 0) noteLastChat(cq.from.id, cq.chat_id);
+        cbListenRoom(cq, cq.data.substr(2));
         return;
     }
     std::vector<std::string> parts = splitCb(cq.data);
@@ -7783,7 +10881,8 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
     static const char* kKnownDomains[] = {
         "help", "start", "close", "player", "queue", "set", "lang",
         "dl", "bcast", "auth", "search", "vote", "share", "del",
-        "lossy", "restart", "dlset", "spotify", "play",
+        "lossy", "restart", "dlset", "spotify", "play", "compass",
+        "live", "ml", "cleanup", "noop", "lib", "up", "ne", "stats",
     };
     for (const char* d : kKnownDomains) {
         if (domain == d) {
@@ -7811,6 +10910,25 @@ void Dispatcher::handleCallback(const TgCallbackQuery& cq) {
         else if (domain == "restart") cbRestart(cq, parts);
         else if (domain == "dlset") cbDlset(cq, parts);
         else if (domain == "spotify") cbSpotify(cq, parts);
+        else if (domain == "compass") cbCompass(cq, parts);
+        else if (domain == "live") cbLive(cq, parts);
+        else if (domain == "ml") cbMl(cq, parts);
+        else if (domain == "cleanup") cbCleanup(cq, parts);
+        else if (domain == "lib") cbLib(cq, parts);
+        else if (domain == "up") cbUpload(cq, parts);
+        else if (domain == "ne") cbNelogin(cq, parts);
+        else if (domain == "stats") {
+            const auto key = std::make_pair(cq.chat_id, cq.message_id);
+            auto it = stats_views_.find(key);
+            if (it != stats_views_.end()) {
+                it->second.first->store(true);
+                std::string err;
+                tg_.editMessageText(key.first, key.second, it->second.second + "\n<i>Sampling stopped.</i>", InlineKeyboard{}, &err);
+                stats_views_.erase(it);
+            }
+            answerCb(cq, "Updates stopped");
+        }
+        else if (domain == "noop") answerCb(cq, "");  // badge chip
         else
             answerCb(cq, "🖐️", false);  // unknown domain: hand toast (see above)
     } catch (const std::exception& e) {
@@ -7889,13 +11007,15 @@ std::string Dispatcher::inlineModeOf(const std::string& query,
     if (space != std::string::npos) {
         std::string head = lowerStr(q.substr(0, space));
         std::string rest = trim(q.substr(space + 1));
-        if ((head == "lib" || head == "del" || head == "search") &&
+        if ((head == "lib" || head == "del" || head == "audio" ||
+             head == "search") &&
             !rest.empty()) {
             arg_out = rest;
             return head;
         }
     }
-    if (lower == "lib" || lower == "del" || lower == "search")
+    if (lower == "lib" || lower == "del" || lower == "audio" ||
+        lower == "search")
         return lower;
     if (utf8Len(q) < 3) return "hint";
     arg_out = q;
@@ -8035,14 +11155,45 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
     if (isBlUser(iq.from.id) ||
         (maintenanceOn() && !isSudo(iq.from.id))) {
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(Json::Array{}), 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{}), 0, true, "", "", &err);
+        return;
+    }
+    if (lowerStr(trim(iq.query)) == "compass") {
+        handleInlineCompass(iq);
         return;
     }
     auto answer_empty = [&](int cache_time) {
         std::string err;
-        tg_.answerInlineQuery(iq.id, Json(Json::Array{}), cache_time, "",
-                              "", &err);
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{}), cache_time,
+                                true, "", "", &err);
     };
+    if (lowerStr(trim(iq.query)) == "room") {
+        // Confirm-to-create: only the initiating user can confirm;
+        // activation is idempotent in the backend callback record.
+        std::string cb = listenRoomCallback(
+            iq.from.id, "activate_room",
+            Json::objectOf({{"duration", Json(int64_t{7200})}}));
+        if (cb.empty()) {
+            answer_empty(0);
+            return;
+        }
+        Json art = inlineArticleResult(
+            "room", "Create a Parlay room",
+            "Confirm to create one personal room",
+            "Parlay room preview. Only the initiating user can "
+            "confirm creation.",
+            "");
+        Json button = Json::objectOf({{"text", Json("Confirm room")},
+                                      {"callback_data", Json(cb)}});
+        Json row = Json(Json::Array{button});
+        art.set("reply_markup",
+                Json::objectOf({{"inline_keyboard",
+                                 Json(Json::Array{row})}}));
+        std::string err;
+        tg_.answerInlineQueryEx(iq.id, Json(Json::Array{art}), 0, true,
+                                "", "", &err);
+        return;
+    }
     std::string arg;
     std::string mode = inlineModeOf(iq.query, arg);
     if (mode == "hint") {
@@ -8100,7 +11251,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
                 "noresults", ui_texts::kInlineNoResults, "",
                 ui_texts::kInlineNoResults, "")});
             std::string err;
-            tg_.answerInlineQuery(iq.id, art, 3600, "", "", &err);
+            tg_.answerInlineQuery(iq.id, art, 60, "", "", &err);
             return;
         }
         // np/s/l/lib/del with nothing: empty results (§13).
@@ -8150,7 +11301,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             "l", ui_texts::inlineLyricsTitle(title), desc,
             artist + " — " + title + "\n\n" + cut, "")});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, art, 0, true, "", "", &err);
         return;
     }
     if (mode == "s") {
@@ -8181,7 +11332,7 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
         Json art = Json(
             Json::Array{inlineArticleResult("s", title, artist, msg, thumb)});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, art, 0, true, "", "", &err);
         return;
     }
     if (mode == "np") {
@@ -8192,13 +11343,87 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             answer_empty(0);
             return;
         }
-        Json res = Json(Json::Array{inlineTrackResult(track, id, false)});
+        std::string fid = ensureCachedFileId(track, iq.from.id);
+        Json res = Json(Json::Array{
+            fid.empty() ? inlineTrackResult(track, id, false)
+                        : inlineCachedAudioResult(track, id, fid,
+                                                  InlineKeyboard{})});
         std::string err;
-        tg_.answerInlineQuery(iq.id, res, 0, "", "", &err);
+        tg_.answerInlineQueryEx(iq.id, res, 0, true, "", "", &err);
         return;
     }
-    // Search results (lib/del reach here only if a future library
-    // backend returns tracks): one result per track, audio when a
+    if (mode == "lib" || mode == "audio" || mode == "del") {
+        // Real library inline (item 13, music-bot inline.py):
+        // lib = browse articles, audio = cached-audio results
+        // (pre-upload on miss), del = delete-confirm articles.
+        storeInlineResults(iq.from.id, *results);
+        Json::Array out;
+        for (const auto& t : results->asArray()) {
+            std::string id = t.find("id") ? t.find("id")->asString() : "";
+            std::string title =
+                t.find("title") ? t.find("title")->asString() : "";
+            if (id.empty() || title.empty()) continue;
+            std::string artist =
+                t.find("artist") ? t.find("artist")->asString() : "";
+            std::string album =
+                t.find("album") ? t.find("album")->asString() : "";
+            std::string desc = artist;
+            if (!album.empty()) desc += " · " + album;
+            if (mode == "audio") {
+                std::string fid = ensureCachedFileId(t, iq.from.id);
+                if (!fid.empty()) {
+                    out.push_back(inlineCachedAudioResult(
+                        t, id, fid, InlineKeyboard{}));
+                    continue;
+                }
+                // Honest fallback: article saying not cached yet.
+                Json art = inlineArticleResult(
+                    id, title, desc + " · not cached yet",
+                    artist + " — " + title +
+                        "\nSong not cached yet — open the bot and "
+                        "download it first.",
+                    "");
+                out.push_back(art);
+            } else if (mode == "del") {
+                std::string token = mintTrackToken(id);
+                Json art = inlineArticleResult(
+                    id, title, desc,
+                    "Delete from library?\n" + artist + " — " + title,
+                    "");
+                Json yes = Json::objectOf(
+                    {{"text", Json("Delete")},
+                     {"callback_data", Json("pl:del:yes:" + token)},
+                     {"style", Json("danger")}});
+                Json no = Json::objectOf(
+                    {{"text", Json("Keep")},
+                     {"callback_data", Json("pl:del:no:" + token)}});
+                art.set("reply_markup",
+                        Json::objectOf({{"inline_keyboard",
+                                         Json(Json::Array{
+                                             Json(Json::Array{yes, no})})}}));
+                out.push_back(art);
+            } else {  // lib
+                std::string msg = artist + " — " + title;
+                if (!album.empty()) msg += "\n" + album;
+                Json art = inlineArticleResult(id, title, desc, msg, "");
+                if (!bot_username_.empty()) {
+                    Json btn = Json::objectOf(
+                        {{"text", Json("Open in Parlay Bot")},
+                         {"url", Json("https://t.me/" + bot_username_ +
+                                      "?start=spotify----" + id)}});
+                    art.set("reply_markup",
+                            Json::objectOf({{"inline_keyboard",
+                                             Json(Json::Array{Json(
+                                                 Json::Array{btn})})}}));
+                }
+                out.push_back(art);
+            }
+        }
+        std::string err;
+        tg_.answerInlineQueryEx(iq.id, Json(out), 0, true, "", "", &err);
+        return;
+    }
+    // Search results: one result per track, audio when a
     // stream_url is known, article otherwise.
     Json::Array out;
     for (const auto& t : results->asArray()) {
@@ -8213,12 +11438,12 @@ void Dispatcher::handleInlineQuery(const TgInlineQuery& iq) {
             "noresults", ui_texts::kInlineNoResults, "",
             ui_texts::kInlineNoResults, "")});
         std::string err;
-        tg_.answerInlineQuery(iq.id, art, 3600, "", "", &err);
+        tg_.answerInlineQuery(iq.id, art, 60, "", "", &err);
         return;
     }
     storeInlineResults(iq.from.id, *results);
     std::string err;
-    tg_.answerInlineQuery(iq.id, Json(out), 3600, "", "", &err);
+    tg_.answerInlineQuery(iq.id, Json(out), 60, "", "", &err);
 }
 
 // One player verb for a chat, shared by the /menu panel and the card
@@ -8437,10 +11662,12 @@ void Dispatcher::cbHelp(const TgCallbackQuery& cq,
     std::string topic = parts.size() > 2 ? parts[2] : "";
     if (topic.empty() || topic == "main") {
         answerCb(cq, ui_texts::kHelpBackToast);
-        editCbCard(cq, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+        editCbCard(cq, helpMenuText(), ui_texts::helpMenuKeyboard());
         return;
     }
-    std::string text = ui_texts::helpTopicText(topic);
+    std::string text = ui_texts::fmt(
+        ui_texts::helpTopicText(topic),
+        {{"bot", ui_texts::htmlEscape(bot_username_)}});
     if (text.empty()) {
         answerCb(cq, ui_texts::kHelpUnknownCategory, true);
         return;
@@ -8451,7 +11678,7 @@ void Dispatcher::cbHelp(const TgCallbackQuery& cq,
 
 void Dispatcher::cbStart(const TgCallbackQuery& cq) {
     // Back from the help menu (or any card) to the start card.
-    editCbCard(cq, ui_texts::kStartPm,
+    editCbCard(cq, startPmText(cq.from),
                ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                          cfg_.support_url, cfg_.source_url));
     answerCb(cq, "");
@@ -8523,7 +11750,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
                 return;
             }
             answerCb(cq, ui_texts::kToastStopped);
-            editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+            editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
             return;
         }
         answerCb(cq, ui_texts::kToastUnknownAction, true);
@@ -8533,7 +11760,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
     // (playnow/addlist) carry only the token — cbPlayerToken emits
     // "pl:player:<verb>:<token>" — and the chat comes from the
     // callback's own message.
-    if (verb == "playnow" || verb == "addlist") {
+    if (verb == "playnow" || verb == "addlist" || verb == "download") {
         if (parts.size() < 4) {
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
@@ -8619,6 +11846,37 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
         answerCb(cq, ui_texts::kToastAddedToPlaylist);
         return;
     }
+    if (verb == "download") {
+        // Minimal-card Download pill: download the playing track
+        // through the normal /download flow.
+        Json item;
+        int64_t pos = 0;
+        if (!resolveQueueToken(chat_id, token, item, pos)) {
+            answerCb(cq, ui_texts::kToastExpired, true);
+            return;
+        }
+        const Json* t = item.find("track");
+        std::string query;
+        if (t) {
+            if (const Json* u = t->find("url"))
+                query = u->asString();
+            if (query.empty() && t->find("title"))
+                query = t->find("title")->asString();
+        }
+        if (query.empty()) {
+            answerCb(cq, ui_texts::kToastExpired, true);
+            return;
+        }
+        answerCb(cq, "");
+        CommandContext ctx;
+        ctx.message.chat.id = chat_id;
+        ctx.message.message_id = cq.message_id;
+        ctx.message.from = cq.from;
+        ctx.command = "download";
+        ctx.args = query;
+        onDownload(ctx);
+        return;
+    }
     if (verb == "stop") {
         // Stop asks first — but only when there is something to ask
         // about: paused (resume?) or muted (unmute?). Playing
@@ -8639,7 +11897,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
                 return;
             }
             answerCb(cq, ui_texts::kToastStopped);
-            editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+            editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
             return;
         }
         answerCb(cq, "");
@@ -8665,7 +11923,7 @@ void Dispatcher::cbPlayer(const TgCallbackQuery& cq,
             if (is_panel)
                 refreshPanel(cq, chat_id);
             else
-                editCbCard(cq, ui_texts::kStoppedCard, InlineKeyboard{});
+                editCbCard(cq, stoppedCardText(cq), InlineKeyboard{});
         }
         return;
     }
@@ -8702,6 +11960,8 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
     Json item;
     int64_t pos = 0;
     if (!resolveQueueToken(chat_id, token, item, pos)) {
+        // Stale card: settle it visibly, never a dead button.
+        settleQueueCard(chat_id, token, "Removed from queue");
         answerCb(cq, ui_texts::kToastExpired, true);
         return false;
     }
@@ -8711,39 +11971,52 @@ bool Dispatcher::forcePlayNext(const TgCallbackQuery& cq, int64_t chat_id,
         answerCb(cq, ui_texts::kToastInvalidRequest, true);
         return false;
     }
+    std::string want_title = t && t->find("title") ? t->find("title")->asString() : "";
+    answerCb(cq, "Playing " + want_title);
+    playnow_handled_[chat_id] = id;
     CommandContext ctx;
     ctx.message.chat.id = chat_id;
     IpcResult r = vcCall(ctx, "play_next",
                          Json::objectOf({{"chat_id", Json(chat_id)},
                                          {"track_id", Json(id)}}));
     if (!r.ok) {
-        answerCb(cq, r.error_message, true);
+        playnow_handled_.erase(chat_id);
+        std::string e; tg_.sendMessageHtml(chat_id, "<b>Could not play that</b>", InlineKeyboard{}, 0, &e);
         return false;
     }
-    bool moved = false;
-    if (const Json* m = r.data.find("moved")) moved = m->asBool();
-    if (moved) {
-        answerCb(cq, ui_texts::kToastPlayNext);
-        // The queued card re-renders at its new position (#1): the
-        // track is the head of the waiting list now. The requester
-        // line keeps the original requester, not the tapper.
-        if (t) {
-            int64_t by = item.find("requested_by")
-                             ? item.find("requested_by")->asInt()
-                             : cq.from.id;
-            ui_texts::CardTrack ct = cardTrack(*t, by);
-            editCbCard(cq, ui_texts::queuedText(1, ct),
-                       ui_texts::queuedKeyboard(chat_id, token));
-        }
-        return true;
-    }
-    // Not moved: the track was already next, or already playing.
+    if (const Json* adv = r.data.find("advanced"); adv && !adv->asBool())
+        playnow_handled_.erase(chat_id);
+    // Play Now actually plays it (backend joins + advances onto
+    // the track). Feedback always: toast, this card settles to
+    // Now Playing, and the main Playing card refreshes.
     const Json* np = r.data.find("now_playing");
     const Json* cur = np ? np->find("track") : nullptr;
     std::string cur_id =
         cur && cur->find("id") ? cur->find("id")->asString() : "";
-    answerCb(cq, cur_id == id ? ui_texts::kToastAlreadyPlaying
-                              : ui_texts::kToastAlreadyNext);
+    bool playing_now = cur_id == id;
+    if (const Json* pn = r.data.find("playing_now"))
+        playing_now = pn->asBool();
+    setCallActive(chat_id, true);
+    std::string title = cur && cur->find("title")
+                            ? cur->find("title")->asString() : "";
+    (void)playing_now; (void)title; // already answered immediately above
+    if (np && cur && !cur->isNull()) {
+        int64_t old_id = 0; bool old_photo = false;
+        bool had_old = cardInfo(chat_id, old_id, old_photo);
+        if (cq.has_message && cq.message_id > 0) {
+            // Queue message edits into full Now Playing card.
+            refreshCardText(chat_id, cq.message_id, false, *np);
+            store_.del("qcard:" + std::to_string(chat_id) + ":" + token);
+            recordCard(chat_id, cq.message_id, false);
+            reportCardId(chat_id, id, cq.message_id);
+            if (had_old && old_id != cq.message_id)
+                tg_.deleteMessage(chat_id, old_id);
+        } else {
+            int64_t new_id = sendNowPlayingCard(chat_id, *np, "");
+            if (had_old && new_id > 0 && old_id != new_id)
+                tg_.deleteMessage(chat_id, old_id);
+        }
+    }
     return true;
 }
 
@@ -8804,6 +12077,15 @@ void Dispatcher::cbQueue(const TgCallbackQuery& cq,
         editCbCard(cq, text, kb);
         return;
     }
+    if (verb == "shuffle") {
+        CommandContext ctx; ctx.message.chat.id=chat_id; ctx.message.from=cq.from;
+        IpcResult r=vcCall(ctx,"queue",Json::objectOf({{"chat_id",Json(chat_id)},{"action",Json("shuffle")}}));
+        if(!r.ok){answerCb(cq,"Need at least two waiting tracks to shuffle.",true);return;}
+        store_.set("queue_shuffled:"+std::to_string(chat_id),"1"); answerCb(cq,"Shuffled.");
+        std::string text; InlineKeyboard kb; std::string thumb; ui_texts::CardTrack now; std::vector<ui_texts::CardTrack> up; std::size_t total=0;
+        if(buildQueueCard(chat_id,false,text,kb,thumb,&now,&up,&total)){ auto card=rich_ui::queueCard(now,up,total,kb,text,chat_id,true); std::string err; if(!(card.ok&&tg_.editRichMessage(chat_id,cq.message_id,card.message,card.keyboard,&err))) editCbCard(cq,text,kb); }
+        return;
+    }
     if (verb == "del") {
         if (parts.size() < 5) {
             answerCb(cq, ui_texts::kToastUnknownAction, true);
@@ -8830,10 +12112,13 @@ void Dispatcher::cbQueue(const TgCallbackQuery& cq,
             return;
         }
         answerCb(cq, ui_texts::kToastQueueRemoved);
+        // Keep the expanded view when the delete came from it
+        // (":all" suffix, Yukki qdel shown-count carry).
+        bool show_all = parts.size() > 5 && parts[5] == "all";
         std::string text;
         InlineKeyboard kb;
         std::string thumb;
-        if (buildQueueCard(chat_id, false, text, kb, thumb))
+        if (buildQueueCard(chat_id, show_all, text, kb, thumb))
             editCbCard(cq, text, kb);
         return;
     }
@@ -8852,20 +12137,59 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         answerCb(cq, ui_texts::kSettingsGroupOnly, true);
         return;
     }
-    auto panel_text = [&]() {
+    // Page state rides in the callback as a trailing ":pg<n>"
+    // segment (user order 2026-12-12): toggles re-render the
+    // same page, Back from quality/sub-screens returns exactly
+    // where the user left. Legacy callbacks without it map the
+    // key to its page.
+    int page = -1;
+    for (const auto& part : parts)
+        if (part.rfind("pg", 0) == 0 && part.size() > 2) {
+            try { page = std::stoi(part.substr(2)); } catch (...) {}
+        }
+    auto key_page = [](const std::string& k) {
+        if (k == "adminmode" || k == "playmode" || k == "cmddelete" ||
+            k == "cleanmode" || k == "cleanduration")
+            return 0;
+        if (k == "nothumb" || k == "autoplay" || k == "autodelete" ||
+            k == "timer")
+            return 1;
+        return 2;
+    };
+    auto render_settings = [&](const ui_texts::ChatSettings& st,
+                               int pg) {
+        pg = ui_texts::clampSettingsPage(pg);
         std::string title;
         auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
         title = t ? *t : std::to_string(cq.chat_id);
-        std::string text = ui_texts::fmt(ui_texts::kSettingsText,
-                                         {{"title", ui_texts::htmlEscape(title)},
-                                          {"id", std::to_string(cq.chat_id)}});
+        std::string text =
+            ui_texts::settingsPageText(title, cq.chat_id, st, pg);
         if (!settingsLive(cq.chat_id)) text += kSettingsDegradedSuffix;
-        return text;
+        auto card = rich_ui::settingsPageCard(
+            title, st, pg, ui_texts::settingsKeyboard(st, pg), text);
+        std::string err;
+        if (card.ok && tg_.editRichMessage(cq.chat_id, cq.message_id,
+                                           card.message, card.keyboard,
+                                           &err))
+            return;
+        editCbCard(cq, text, ui_texts::settingsKeyboard(st, pg));
     };
     if (parts[2] == "main") {
         answerCb(cq, "");
-        editCbCard(cq, panel_text(),
-                   ui_texts::settingsKeyboard(chatSettings(cq.chat_id)));
+        render_settings(chatSettings(cq.chat_id), 0);
+        return;
+    }
+    if (parts[2] == "pg") {  // Back/Next navigation
+        int target = -1;
+        if (parts.size() > 3) {
+            try { target = std::stoi(parts[3]); } catch (...) {}
+        }
+        if (target < 0 || target >= ui_texts::settingsPageCount()) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        answerCb(cq, "");
+        render_settings(chatSettings(cq.chat_id), target);
         return;
     }
     if (parts[2] == "info") {
@@ -8888,7 +12212,7 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     // bare tap shows the screen, the toggle keyboard sends :0/:1.
     if (key == "page" || key == "musicdl") {
         bool is_page = key == "page";
-        if (parts.size() > 3) {
+        if (parts.size() > 3 && parts[3].rfind("pg", 0) != 0) {
             if (parts[3] != "0" && parts[3] != "1") {
                 answerCb(cq, ui_texts::kToastUnknownAction, true);
                 return;
@@ -8905,6 +12229,10 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             }
         } else {
             answerCb(cq, "");
+        }
+        if (page >= 0) {
+            render_settings(s, page);
+            return;
         }
         editCbCard(cq,
                    is_page ? ui_texts::kSettingsPageScreen
@@ -8930,12 +12258,14 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
     // the screen is re-rendered from a fresh quality.get after
     // the write.
     if (key == "quality") {
-        if (parts.size() == 3) {
+        int from_page = page == 9 ? -1 : (page >= 0 ? page : 2);
+        if (parts.size() == 3 ||
+            (parts.size() == 4 && parts[3].rfind("pg", 0) == 0)) {
             answerCb(cq, "");
-            renderQualityScreen(cq);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 4 && parts[3] == "reset") {
+        if (parts.size() >= 4 && parts[3] == "reset") {
             static const char* kQualityKeys[] = {
                 "quality_bitrate_bps", "quality_frame_ms",
                 "quality_complexity", "quality_vbr", "quality_fec",
@@ -8943,13 +12273,15 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             bool ok = true;
             for (const char* k : kQualityKeys)
                 ok = setSetting(cq.chat_id, k, Json(nullptr)) && ok;
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
-            renderQualityScreen(cq);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 && parts[3] == "preset") {
+        if (parts.size() >= 5 && parts[3] == "preset") {
             int kbps = parts[4] == "ultra_320k"     ? 320
                        : parts[4] == "high_256k"    ? 256
                        : parts[4] == "standard_192k" ? 192
@@ -8966,26 +12298,48 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
             ok = setSetting(cq.chat_id, "quality_dsp_enabled",
                             Json(true)) &&
                  ok;
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
-            renderQualityScreen(cq);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 && parts[3] == "dsp") {
-            if (parts[4] != "0" && parts[4] != "1") {
-                answerCb(cq, ui_texts::kToastUnknownAction, true);
-                return;
+        if (parts.size() >= 5 &&
+            (parts[3] == "dsp" || parts[3] == "vbr" ||
+             parts[3] == "fec" || parts[3] == "dtx" ||
+             parts[3] == "cx")) {
+            bool ok = false;
+            if (parts[3] == "cx") {
+                int v = -1;
+                try { v = std::stoi(parts[4]); } catch (...) {}
+                if (v != 5 && v != 8 && v != 10) {
+                    answerCb(cq, ui_texts::kToastUnknownAction, true);
+                    return;
+                }
+                ok = setSetting(cq.chat_id, "quality_complexity",
+                                Json(static_cast<int64_t>(v)));
+            } else {
+                if (parts[4] != "0" && parts[4] != "1") {
+                    answerCb(cq, ui_texts::kToastUnknownAction, true);
+                    return;
+                }
+                std::string key = parts[3] == "dsp"
+                                      ? "quality_dsp_enabled"
+                                      : "quality_" + parts[3];
+                ok = setSetting(cq.chat_id, key,
+                                Json(parts[4] == "1"));
             }
-            bool ok = setSetting(cq.chat_id, "quality_dsp_enabled",
-                                 Json(parts[4] == "1"));
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
-            renderQualityScreen(cq);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
+            renderQualityScreen(cq, from_page);
             return;
         }
-        if (parts.size() == 5 &&
+        if (parts.size() >= 5 &&
             (parts[3] == "br" || parts[3] == "fr")) {
             bool is_br = parts[3] == "br";
             int v = -1;
@@ -9005,10 +12359,12 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
                 cq.chat_id,
                 is_br ? "quality_bitrate_bps" : "quality_frame_ms",
                 Json(static_cast<int64_t>(is_br ? v * 1000 : v)));
-            answerCb(cq, ok ? ui_texts::kSettingsUpdated
-                            : ui_texts::kSettingsSaveFailed,
-                     !ok);
-            renderQualityScreen(cq);
+            bool live = ok && applyQualityLive(cq.chat_id);
+            answerCb(cq, !ok ? ui_texts::kSettingsSaveFailed
+                             : live ? "Applied live"
+                                    : "Saved — live apply failed",
+                     !ok || !live);
+            renderQualityScreen(cq, from_page);
             return;
         }
         answerCb(cq, ui_texts::kToastUnknownAction, true);
@@ -9046,20 +12402,29 @@ void Dispatcher::cbSet(const TgCallbackQuery& cq,
         s.autoplay = !s.autoplay;
     } else if (key == "silent") {
         s.silent = !s.silent;
+    } else if (key == "transport") {
+        s.transport = s.transport == "youtube" ? "parallel" : "youtube";
+    } else if (key == "autoplaysource") {
+        s.autoplay_source = s.autoplay_source == "transport_only" ? "any"
+                            : s.autoplay_source == "any" ? "jiosaavn"
+                            : s.autoplay_source == "jiosaavn" ? "youtube"
+                                                              : "transport_only";
+    } else if (key == "hourlypicks") {
+        s.hourly_picks = !s.hourly_picks;
     } else if (key == "autodelete") {
         s.auto_delete = !s.auto_delete;
     } else {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
+    int stay = page >= 0 ? page : key_page(key);
     if (!saveChatSettings(cq.chat_id, s)) {
         answerCb(cq, ui_texts::kSettingsSaveFailed, true);
-        editCbCard(cq, panel_text(),
-                   ui_texts::settingsKeyboard(before));
+        render_settings(before, stay);
         return;
     }
     answerCb(cq, ui_texts::kSettingsUpdated);
-    editCbCard(cq, panel_text(), ui_texts::settingsKeyboard(s));
+    render_settings(s, stay);
 }
 
 void Dispatcher::cbLang(const TgCallbackQuery& cq,
@@ -9090,17 +12455,17 @@ void Dispatcher::cbLang(const TgCallbackQuery& cq,
     }
     // Return to the menu the picker came from.
     if (origin == "help") {
-        editCbCard(cq, ui_texts::kHelpMenu, ui_texts::helpMenuKeyboard());
+        editCbCard(cq, helpMenuText(), ui_texts::helpMenuKeyboard());
     } else if (origin == "settings") {
         std::string title;
         auto t = store_.get("chat_title:" + std::to_string(cq.chat_id));
         title = t ? *t : std::to_string(cq.chat_id);
-        editCbCard(cq, ui_texts::fmt(ui_texts::kSettingsText,
-                                     {{"title", ui_texts::htmlEscape(title)},
-                                      {"id", std::to_string(cq.chat_id)}}),
-                   ui_texts::settingsKeyboard(chatSettings(cq.chat_id)));
+        auto st = chatSettings(cq.chat_id);
+        editCbCard(cq,
+                   ui_texts::settingsPageText(title, cq.chat_id, st, 1),
+                   ui_texts::settingsKeyboard(st, 1));
     } else {
-        editCbCard(cq, ui_texts::kStartPm,
+        editCbCard(cq, startPmText(cq.from),
                    ui_texts::startPmKeyboard(bot_username_, cfg_.updates_url,
                                              cfg_.support_url,
                                              cfg_.source_url));
@@ -9235,10 +12600,15 @@ void Dispatcher::cbDl(const TgCallbackQuery& cq,
                 : "";
         if (!file_path.empty() && std::filesystem::exists(file_path)) {
             std::string err;
-            if (tg_.sendAudioFile(cq.chat_id, file_path,
-                                  audioCaption(track, file_path, title,
-                                               artist, bot_username_),
-                                  &err) < 0) {
+            int64_t sent_id = tg_.sendAudioFile(
+                cq.chat_id, file_path,
+                audioCaption(track, file_path, title, artist,
+                             bot_username_),
+                &err);
+            if (track && sent_id > 0)
+                captureFileId(cq.chat_id, sent_id, *track, cq.from.id,
+                              file_path);
+            if (sent_id < 0) {
                 answerCb(cq, err, true);
                 editCbCard(cq, ui_texts::dlFailedText(err),
                            InlineKeyboard{});
@@ -9357,17 +12727,27 @@ void Dispatcher::cbDl(const TgCallbackQuery& cq,
             } catch (...) {
             }
         }
-        // download.cancel_chat (queue-port Tier 3, item 25): the
-        // per-chat cancel flag — {chat_id} -> {cancelled, chat_id,
-        // run_ids}. The per-run download.cancel cannot be the
-        // button's mechanism: the core's run_id is client-minted
-        // and the backend never sees it (the server run id is only
-        // revealed in the POST response, after the download), so a
-        // cancel posted with it 404s. The per-chat flag cancels
-        // every live run in the chat instead.
+        // download.cancel by client_run_id (port group A item 5):
+        // the download body now carries this same run_id, so the
+        // backend resolves it to exactly this run — cancelling one
+        // download no longer kills every live download in the chat
+        // (Yukki download.go cancels the one session). The per-chat
+        // download.cancel_chat stays as the fallback for runs
+        // started before the alias existed / by other paths.
         IpcResult r = ipc_.post(
-            "download.cancel_chat",
-            Json::objectOf({{"chat_id", Json(cq.chat_id)}}), 30);
+            "download.cancel",
+            Json::objectOf({{"run_id", Json(run_id)},
+                            {"chat_id", Json(cq.chat_id)}}),
+            30);
+        // Unknown client id answers 404 (run started by a path
+        // that never sent the alias): fall back to per-chat. A
+        // found-but-finished run answers ok/cancelled:false and
+        // must NOT fall back — that would cancel other downloads.
+        if (!r.ok) {
+            r = ipc_.post(
+                "download.cancel_chat",
+                Json::objectOf({{"chat_id", Json(cq.chat_id)}}), 30);
+        }
         if (!r.ok) {
             answerCb(cq, r.error_message, true);
             return;
@@ -9467,9 +12847,49 @@ void Dispatcher::cbDl(const TgCallbackQuery& cq,
 
 void Dispatcher::cbBcast(const TgCallbackQuery& cq) {
     // pl:bcast:cancel — owner-only; sets the flag the fan-out loop
-    // checks between targets.
+    // checks between targets. pl:bcast:cleanup — owner-only;
+    // deletes the delivered copies of the last broadcast
+    // (TgMusicBot broadcast cleanup, port group A item 6).
     if (!isOwner(cq.from.id)) {
         answerCb(cq, ui_texts::kDenyOwner, true);
+        return;
+    }
+    if (cq.data == ui_texts::kCbBcastCleanup) {
+        auto record = store_.get("bcast_sent");
+        if (!record || record->empty()) {
+            answerCb(cq, "No broadcast copies to delete.", true);
+            return;
+        }
+        int deleted = 0, failed = 0;
+        std::istringstream lines(*record);
+        std::string line;
+        while (std::getline(lines, line)) {
+            size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            try {
+                int64_t chat = std::stoll(line.substr(0, colon));
+                int64_t msg = std::stoll(line.substr(colon + 1));
+                if (tg_.deleteMessage(chat, msg))
+                    ++deleted;
+                else
+                    ++failed;
+            } catch (...) {
+                ++failed;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        store_.del("bcast_sent");
+        answerCb(cq, "Deleted " + std::to_string(deleted) +
+                         " broadcast copies" +
+                         (failed ? " (" + std::to_string(failed) +
+                                       " could not be deleted)."
+                                 : "."),
+                 failed > 0);
+        if (cq.has_message) {
+            std::string err;
+            tg_.editMessageReplyMarkup(cq.chat_id, cq.message_id,
+                                       InlineKeyboard{}, &err);
+        }
         return;
     }
     if (!bcast_running_.load()) {
@@ -9562,8 +12982,165 @@ void Dispatcher::cbSearch(const TgCallbackQuery& cq,
             return;
         }
         answerCb(cq, "");
+        // beetube paginate_purge_old: delete the old page message
+        // and send the new page fresh, easing chat scrolling.
+        // Off: edit in place as before.
+        if (cq.chat_id < 0 && cq.has_message &&
+            settingsFor(cq.chat_id).paginate_purge_old) {
+            CommandContext pctx;
+            pctx.message.chat.id = cq.chat_id;
+            pctx.message.from = cq.from;
+            int64_t fresh = replyKb(
+                pctx, searchResultsText(query, results, page),
+                searchResultsKeyboard(req_user, query, results, page));
+            if (fresh > 0) {
+                tg_.deleteMessage(cq.chat_id, cq.message_id);
+                storeSearchSession(req_user, query, results, fresh);
+                return;
+            }
+        }
         editCbCard(cq, searchResultsText(query, results, page),
                    searchResultsKeyboard(req_user, query, results, page));
+        return;
+    }
+    // Typed collections + genre (port group C):
+    // pl:search:col|dlall|playall:<kind>:<id>:<uid>
+    // pl:search:genre:<genre_id>:<uid>
+    if (parts[2] == "col" || parts[2] == "dlall" ||
+        parts[2] == "playall") {
+        if (parts.size() < 6) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        int64_t req_user = 0;
+        try {
+            req_user = std::stoll(parts[5]);
+        } catch (...) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (cq.from.id != req_user) {
+            answerCb(cq, ui_texts::kToastNotAllowed, true);
+            return;
+        }
+        const std::string& kind = parts[3];
+        const std::string& cid = parts[4];
+        if (kind != "album" && kind != "playlist" &&
+            kind != "artist") {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (parts[2] == "col") {
+            renderCollectionCard(cq, kind, cid);
+            return;
+        }
+        if (parts[2] == "dlall") {
+            answerCb(cq, "Downloading…");
+            deliverDeezerCollection(cq, kind, cid, "zip");
+            return;
+        }
+        // playall: group voice chat only.
+        if (cq.chat_id >= 0) {
+            answerCb(cq,
+                     "Play all needs a group voice chat — or use "
+                     "Download all here.",
+                     true);
+            return;
+        }
+        Json body = Json::objectOf({
+            {"type", Json("collection")},
+            {"kind", Json(kind)},
+            {"id", Json(cid)},
+            {"query", Json("")},
+            {"limit", Json(static_cast<int64_t>(50))},
+        });
+        IpcResult r = ipc_.post("search", body, 20);
+        const Json* results = r.ok ? r.data.find("results") : nullptr;
+        if (!results || results->size() == 0) {
+            answerCb(cq,
+                     r.ok ? ui_texts::kSearchNoResults
+                          : r.error_message,
+                     true);
+            return;
+        }
+        CommandContext pctx;
+        pctx.message.chat.id = cq.chat_id;
+        pctx.message.from = cq.from;
+        pctx.command = "play";
+        const Json& first = results->asArray()[0];
+        pctx.args = first.find("url") ? first.find("url")->asString()
+                                      : "";
+        if (pctx.args.empty() && first.find("title"))
+            pctx.args = first.find("title")->asString();
+        onPlay(pctx);
+        int queued = 0;
+        for (size_t i = 1; i < results->size(); ++i) {
+            Json add = Json::objectOf({
+                {"chat_id", Json(cq.chat_id)},
+                {"action", Json("add")},
+                {"track", results->asArray()[i]},
+                {"requested_by", Json(cq.from.id)},
+            });
+            if (vcCall(pctx, "queue", add).ok) ++queued;
+        }
+        answerCb(cq, "Playing first track, queued " +
+                         std::to_string(queued) + " more.");
+        return;
+    }
+    if (parts[2] == "genre") {
+        if (parts.size() < 5) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        int64_t genre_id = 0;
+        int64_t req_user = 0;
+        try {
+            genre_id = std::stoll(parts[3]);
+            req_user = std::stoll(parts[4]);
+        } catch (...) {
+            answerCb(cq, ui_texts::kToastUnknownAction, true);
+            return;
+        }
+        if (cq.from.id != req_user) {
+            answerCb(cq, ui_texts::kToastNotAllowed, true);
+            return;
+        }
+        Json body = Json::objectOf({
+            {"type", Json("genre")},
+            {"genre_id", Json(genre_id)},
+            {"query", Json("")},
+            {"limit", Json(static_cast<int64_t>(20))},
+        });
+        IpcResult r = ipc_.post("search", body, 20);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        const Json* results = r.data.find("results");
+        if (!results || results->size() == 0) {
+            answerCb(cq, ui_texts::kSearchNoResults, true);
+            return;
+        }
+        std::string title = "Genre top tracks";
+        int total_pages =
+            static_cast<int>((results->size() + 9) / 10);
+        (void)total_pages;
+        storeSearchSession(req_user, title, *results, cq.message_id);
+        if (cq.has_message) {
+            editCbCard(cq, searchResultsText(title, *results, 1),
+                       searchResultsKeyboard(req_user, title,
+                                             *results, 1));
+        } else {
+            CommandContext gctx;
+            gctx.message.chat.id = cq.chat_id;
+            gctx.message.from = cq.from;
+            int64_t msg = replyKb(
+                gctx, searchResultsText(title, *results, 1),
+                searchResultsKeyboard(req_user, title, *results, 1));
+            if (msg > 0)
+                storeSearchSession(req_user, title, *results, msg);
+        }
+        answerCb(cq, "");
         return;
     }
     // Pick: pl:search:<n>:<req_user_id>:<track_id>
@@ -9616,73 +13193,224 @@ void Dispatcher::cbSearch(const TgCallbackQuery& cq,
     answerCb(cq, ui_texts::kSearchSuccessToast);
 }
 
+// /request <query>, /vote <query>: open a queue vote. The
+// requester's own approve counts first; the card carries
+// Approve/Decline buttons until approvals or declines reach
+// the backend threshold. Open state lives expiring in the
+// store (30 min) keyed by chat + track token; a duplicate
+// request for the same track coalesces onto the open vote.
+void Dispatcher::onRequestVote(const CommandContext& ctx) {
+    std::string query = trim(ctx.args);
+    if (query.empty()) {
+        reply(ctx, "Usage: /request <song name> — opens a vote to "
+                   "add it to the queue.");
+        return;
+    }
+    IpcResult sr = ipc_.post("search",
+                             Json::objectOf({
+                                 {"query", Json(query)},
+                                 {"source", Json("all")},
+                                 {"limit", Json(static_cast<int64_t>(1))},
+                             }),
+                             20);
+    if (!sr.ok) {
+        replyError(ctx, sr);
+        return;
+    }
+    const Json* results = sr.data.find("results");
+    if (!results || results->size() == 0) {
+        replyHtml(ctx, ui_texts::kSearchNoResults);
+        return;
+    }
+    Json track = results->asArray()[0];
+    std::string track_id =
+        track.find("id") ? track.find("id")->asString() : "";
+    std::string title =
+        track.find("title") ? track.find("title")->asString() : query;
+    int64_t chat_id = vcTarget(ctx);
+    std::string key = "vote:" + std::to_string(chat_id) + ":" +
+                      ui_texts::trackToken(track_id);
+    {
+        std::lock_guard<std::mutex> lk(vote_mu_);
+        if (store_.getExpiring(key)) {
+            reply(ctx, "\"" + title +
+                           "\" is already up for vote in this chat.");
+            return;
+        }
+    }
+    // Requester's approve is the first vote (backend queue.vote
+    // owns tallies + threshold queueing).
+    IpcResult r = ipc_.post("vote",
+                            Json::objectOf({
+                                {"chat_id", Json(chat_id)},
+                                {"track", track},
+                                {"vote", Json("approve")},
+                                {"voter_id", Json(ctx.message.from.id)},
+                            }),
+                            15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    int64_t approvals =
+        r.data.find("approvals") ? r.data.find("approvals")->asInt() : 1;
+    int64_t declines =
+        r.data.find("declines") ? r.data.find("declines")->asInt() : 0;
+    int64_t threshold =
+        r.data.find("threshold") ? r.data.find("threshold")->asInt() : 3;
+    bool queued = r.data.find("queued") && r.data.find("queued")->asBool();
+    if (queued) {
+        reply(ctx, "\"" + title + "\" reached the vote threshold "
+                                  "and was added to the queue.");
+        return;
+    }
+    Json state = Json::objectOf({
+        {"chat_id", Json(chat_id)},
+        {"requester_id", Json(ctx.message.from.id)},
+        {"requester_name", Json(displayName(ctx.message.from))},
+        {"track", track},
+    });
+    {
+        std::lock_guard<std::mutex> lk(vote_mu_);
+        if (store_.getExpiring(key)) {
+            reply(ctx, "\"" + title +
+                           "\" is already up for vote in this chat.");
+            return;
+        }
+        store_.setExpiring(key, state.dump(), 1800);
+    }
+    InlineKeyboard kb = {{
+        InlineButton::callback("Approve",
+                               ui_texts::cbVote("approve", track_id)),
+        InlineButton::callback("Decline",
+                               ui_texts::cbVote("decline", track_id)),
+    }};
+    replyKb(ctx,
+            ui_texts::voteOpenText(
+                ui_texts::htmlEscape(displayName(ctx.message.from)),
+                ui_texts::htmlEscape(title), approvals, declines,
+                threshold),
+            kb);
+}
+
 void Dispatcher::cbVote(const TgCallbackQuery& cq,
                         const std::vector<std::string>& parts) {
-    // pl:vote:<approve|decline>:<track_id> (daslui §23). Only
-    // callbacks from the voting chat are handled. Every path
-    // answers the callback query (§7.5: never leave a callback
-    // un-answered): a counted vote gets a confirmation toast after
-    // the card edit, an unknown vote gets the "Unknown action."
-    // alert, a foreign-chat vote gets the "You aren't allowed"
-    // alert, and a backend failure gets an alert with the failure.
-    // The track id is rejoined from parts[3:] — ids are opaque and
-    // a ':' inside one must not truncate it.
+    // pl:vote:<approve|decline>:<track token>. Open state:
+    // vote:<chat>:<token> (expiring JSON with the track +
+    // requester). vote_mu_ makes the claim atomic: exactly one
+    // callback decides the vote; the loser sees it closed.
+    // Backend queue.vote owns tallies; approvals reaching the
+    // threshold queue the track there, declines reaching it
+    // close the vote here. The requester is notified by DM
+    // either way.
     if (parts.size() < 4) {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
     const std::string& verdict = parts[2];
-    std::string track_id = parts[3];
-    for (size_t i = 4; i < parts.size(); ++i) track_id += ":" + parts[i];
+    const std::string& token = parts[3];
     if (verdict != "approve" && verdict != "decline") {
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    auto chat = store_.get("vote:" + track_id);
-    if (!chat) {
-        answerCb(cq, ui_texts::kToastUnknownAction, true);
-        return;  // no vote open for this track
+    std::string key =
+        "vote:" + std::to_string(cq.chat_id) + ":" + token;
+    std::lock_guard<std::mutex> lk(vote_mu_);
+    auto raw = store_.getExpiring(key);
+    if (!raw) {
+        answerCb(cq, "This vote is closed or expired.", true);
+        return;
     }
-    int64_t vote_chat = 0;
+    Json state;
     try {
-        vote_chat = std::stoll(*chat);
+        state = Json::parse(*raw);
     } catch (...) {
+        store_.del(key);
         answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    if (vote_chat != cq.chat_id) {
-        answerCb(cq, ui_texts::kToastNotAllowed, true);
+    const Json* track = state.find("track");
+    if (!track) {
+        store_.del(key);
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
         return;
     }
-    if (verdict == "decline") {
-        editCbCard(cq, ui_texts::voteDeclinedText(displayName(cq.from), ""),
-                   InlineKeyboard{});
-        store_.del("vote:" + track_id);
-        answerCb(cq, ui_texts::kToastVoteRecorded);
-        return;
-    }
-    CommandContext ctx;
-    ctx.message.chat.id = vote_chat;
-    ctx.message.from = cq.from;
-    ctx.command = "vote";
+    std::string title =
+        track->find("title") ? track->find("title")->asString() : "";
+    int64_t requester = state.find("requester_id")
+                            ? state.find("requester_id")->asInt()
+                            : 0;
+    std::string requester_name = state.find("requester_name")
+                                     ? state.find("requester_name")
+                                           ->asString()
+                                     : "";
     IpcResult r = ipc_.post("vote",
                             Json::objectOf({
-                                {"chat_id", Json(vote_chat)},
-                                {"track_id", Json(track_id)},
-                                {"user_id", Json(cq.from.id)},
-                                {"verdict", Json("approve")},
+                                {"chat_id", Json(cq.chat_id)},
+                                {"track", *track},
+                                {"vote", Json(verdict)},
+                                {"voter_id", Json(cq.from.id)},
                             }),
                             15);
     if (!r.ok) {
-        editCbCard(cq, ui_texts::voteQueueFailText(r.error_message),
-                   InlineKeyboard{});
-        answerCb(cq, ui_texts::voteQueueFailText(r.error_message), true);
+        // Keep the vote open for a retry; say so honestly.
+        answerCb(cq, ui_texts::voteQueueFailText(r.error_message),
+                 true);
         return;
     }
+    int64_t approvals =
+        r.data.find("approvals") ? r.data.find("approvals")->asInt() : 0;
+    int64_t declines =
+        r.data.find("declines") ? r.data.find("declines")->asInt() : 0;
+    int64_t threshold =
+        r.data.find("threshold") ? r.data.find("threshold")->asInt() : 3;
+    bool queued = r.data.find("queued") && r.data.find("queued")->asBool();
+    auto notify = [&](const std::string& text) {
+        if (requester != 0 && requester != cq.from.id) {
+            std::string err;
+            tg_.sendMessageHtml(requester, text, InlineKeyboard{}, 0,
+                                &err);
+        }
+    };
+    if (queued) {
+        store_.del(key);  // atomic claim under vote_mu_
+        editCbCard(cq,
+                   ui_texts::voteAcceptedText(
+                       ui_texts::htmlEscape(displayName(cq.from)),
+                       ui_texts::htmlEscape(title)),
+                   InlineKeyboard{});
+        notify("Your request \"" + ui_texts::htmlEscape(title) +
+               "\" reached the vote threshold and was added to "
+               "the queue.");
+        answerCb(cq, ui_texts::kToastVoteRecorded);
+        return;
+    }
+    if (declines >= threshold) {
+        store_.del(key);
+        editCbCard(cq,
+                   ui_texts::voteDeclinedText(
+                       ui_texts::htmlEscape(displayName(cq.from)),
+                       ui_texts::htmlEscape(title)),
+                   InlineKeyboard{});
+        notify("Your request \"" + ui_texts::htmlEscape(title) +
+               "\" was declined by vote.");
+        answerCb(cq, ui_texts::kToastVoteRecorded);
+        return;
+    }
+    std::string track_id =
+        track->find("id") ? track->find("id")->asString() : "";
+    InlineKeyboard kb = {{
+        InlineButton::callback("Approve",
+                               ui_texts::cbVote("approve", track_id)),
+        InlineButton::callback("Decline",
+                               ui_texts::cbVote("decline", track_id)),
+    }};
     editCbCard(cq,
-               ui_texts::voteAcceptedText(displayName(cq.from), ""),
-               InlineKeyboard{});
-    store_.del("vote:" + track_id);
+               ui_texts::voteOpenText(
+                   ui_texts::htmlEscape(requester_name),
+                   ui_texts::htmlEscape(title), approvals, declines,
+                   threshold),
+               kb);
     answerCb(cq, ui_texts::kToastVoteRecorded);
 }
 
@@ -9716,15 +13444,31 @@ void Dispatcher::cbShare(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
         }
-        // No dedup (ruling 8): a blocked user cannot send feedback,
-        // but there is no "already sent" gate — every tap opens the
-        // prompt and every text is forwarded.
-        if (store_.sismember("shareblocked", std::to_string(cq.from.id))) {
+        // Dedup + block gate (feel-me, item 26): already-sent
+        // feedback answers "sent before" instead of re-opening
+        // the prompt; a blocked pair cannot send feedback.
+        if (parts[3] == std::to_string(cq.from.id)) {
+            answerCb(cq, ui_texts::kShareSelf, true);
+            return;
+        }
+        if (store_.sismember("sharehist",
+                             "feedback:" +
+                                 std::to_string(cq.from.id) + ":" +
+                                 parts[3] + ":" + parts[4] + ":" +
+                                 parts[5])) {
+            answerCb(cq, ui_texts::kShareFeedbackAlready, true);
+            return;
+        }
+        if (store_.sismember("shareblocked",
+                             std::to_string(cq.from.id)) ||
+            store_.sismember("shareblockpair",
+                             parts[3] + ":" +
+                                 std::to_string(cq.from.id))) {
             answerCb(cq, ui_texts::kShareFeedbackBlocked, true);
             return;
         }
-        store_.set("sharefb:" + std::to_string(cq.from.id),
-                   parts[3] + ":" + parts[4] + ":" + parts[5]);
+        store_.setExpiring("sharefb:" + std::to_string(cq.from.id),
+                   parts[3] + ":" + parts[4] + ":" + parts[5], 900);
         answerCb(cq, "");
         editCbCard(cq, ui_texts::kShareFeedbackPrompt, InlineKeyboard{});
         return;
@@ -9734,10 +13478,21 @@ void Dispatcher::cbShare(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kToastUnknownAction, true);
             return;
         }
-        // No dedup (ruling 8): reporting twice just re-blocks (the
-        // sadd is idempotent) and answers the same confirmation —
-        // never "already reported". kShareReportAlready is kept in
-        // ui_texts.hpp for the future dedup work.
+        // Report dedup + pair block (feel-me set_to_blacklist
+        // unique-violation -> "already reported", item 26). The
+        // legacy global shareblocked sadd stays, preserving the
+        // existing product behaviour for older blocks.
+        if (parts[3] == std::to_string(cq.from.id)) {
+            answerCb(cq, ui_texts::kShareSelf, true);
+            return;
+        }
+        std::string pair = std::to_string(cq.from.id) + ":" + parts[3];
+        if (store_.sismember("shareblockpair", pair)) {
+            answerCb(cq, ui_texts::kShareReportAlready, true);
+            return;
+        }
+        store_.sadd("shareblockpair", pair);
+        store_.sadd("sharehist", "report:" + pair + ":" + parts[4]);
         store_.sadd("shareblocked", parts[3]);
         answerCb(cq, ui_texts::kShareReported);
         return;
@@ -9762,11 +13517,16 @@ void Dispatcher::cbDel(const TgCallbackQuery& cq,
         return;
     }
     if (verdict == "yes") {
+        // Inline del buttons carry a short token (raw ids can
+        // exceed 64 bytes); resolve it back to the track id.
+        std::string track_id = parts[3];
+        if (auto mapped = store_.get("deltok:" + track_id))
+            track_id = *mapped;
         // library.delete (Phase 3, OD-3): {id} -> {deleted, id}.
         // Unknown id is a 404; the backend deletes the record AND
         // the file on disk when it has one.
         IpcResult r = ipc_.post("library.delete",
-                                Json::objectOf({{"id", Json(parts[3])}}),
+                                Json::objectOf({{"id", Json(track_id)}}),
                                 30);
         if (!r.ok) {
             answerCb(cq, r.error_message, true);
@@ -9779,11 +13539,45 @@ void Dispatcher::cbDel(const TgCallbackQuery& cq,
             answerCb(cq, ui_texts::kToastDelNothing, true);
             return;
         }
+        // Drop the file-id cache entry too (item 12/13).
+        ipc_.post("cache.song.delete",
+                  Json::objectOf({{"id", Json(track_id)}}), 10);
+        store_.del("deltok:" + parts[3]);
         answerCb(cq, ui_texts::kToastDelDeleted);
         if (cq.has_message) tg_.deleteMessage(cq.chat_id, cq.message_id);
         return;
     }
     answerCb(cq, ui_texts::kToastUnknownAction, true);
+}
+
+void Dispatcher::onSoulseekChat(const CommandContext& ctx) {
+    // /chat [on|off|status] — Soulseek PM forwarding opt-in.
+    std::string op = lowerStr(trim(ctx.args));
+    if (op.empty()) op = "status";
+    if (op != "on" && op != "off" && op != "status") {
+        replyHtml(ctx, "Usage: <code>/chat on</code>, "
+                       "<code>/chat off</code> or "
+                       "<code>/chat status</code>.");
+        return;
+    }
+    IpcResult r = ipc_.post(
+        "soulseek.chat",
+        Json::objectOf({{"user_id", Json(ctx.message.from.id)},
+                        {"op", Json(op)}}),
+        15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* sub = r.data.find("subscribed");
+    bool on = sub && sub->asBool();
+    replyHtml(ctx,
+              std::string("<b>Soulseek chat is ") +
+                  (on ? "on" : "off") + ".</b>" +
+                  (on ? "\nNew Soulseek private messages arrive "
+                        "here. Reply to a forwarded message to "
+                        "answer that peer."
+                      : ""));
 }
 
 void Dispatcher::cbLossy(const TgCallbackQuery& cq,
@@ -9817,6 +13611,7 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
             if (n3 != std::string::npos) title = run->substr(n3 + 1);
         }
         store_.del("dlrun:" + id);
+        store_.del("dllossy:" + id);
         answerCb(cq, artist.empty() && title.empty()
                          ? ui_texts::kToastLossySkipped
                          : ui_texts::lossySkippedText(artist, title));
@@ -9824,6 +13619,83 @@ void Dispatcher::cbLossy(const TgCallbackQuery& cq,
         return;
     }
     if (verdict == "accept") {
+        // Lossy-gate retry shape: nothing was downloaded yet;
+        // re-issue the Soulseek download accepting lossy.
+        if (auto retry = store_.get("dllossy:" + id)) {
+            store_.del("dllossy:" + id);
+            std::vector<std::string> lines;
+            size_t pos = 0;
+            while (pos <= retry->size()) {
+                size_t nl = retry->find('\n', pos);
+                lines.push_back(retry->substr(
+                    pos, nl == std::string::npos
+                             ? std::string::npos
+                             : nl - pos));
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            std::string query = lines.size() > 0 ? lines[0] : "";
+            int64_t chat_id = cq.chat_id;
+            int64_t requester = cq.from.id;
+            try {
+                if (lines.size() > 1) chat_id = std::stoll(lines[1]);
+                if (lines.size() > 2)
+                    requester = std::stoll(lines[2]);
+            } catch (...) {
+            }
+            answerCb(cq, "");
+            std::string err;
+            if (cq.has_message)
+                tg_.editMessageText(chat_id, cq.message_id,
+                                    ui_texts::kDlFetching,
+                                    InlineKeyboard{}, &err);
+            workers_.launch([this, query, chat_id, requester,
+                         msg_id = cq.message_id] {
+                Json body = Json::objectOf({
+                    {"query", Json(query)},
+                    {"accept_lossy", Json(true)},
+                    {"chat_id", Json(chat_id)},
+                    {"requested_by", Json(requester)},
+                    {"client_run_id", Json(mintRunId())},
+                });
+                IpcResult r =
+                    ipc_.post("download.soulseek", body, 300);
+                std::lock_guard<std::mutex> lk(work_mu_);
+                pending_work_.push_back([this, r, chat_id, msg_id] {
+                    std::string err;
+                    auto edit = [&](const std::string& text) {
+                        if (msg_id > 0)
+                            tg_.editMessageText(
+                                chat_id, msg_id, text,
+                                InlineKeyboard{}, &err);
+                    };
+                    if (!r.ok) {
+                        edit(ui_texts::dlFailedText(
+                            r.error_message));
+                        return;
+                    }
+                    const Json* path = r.data.find("file_path");
+                    std::string file_path =
+                        path ? path->asString() : "";
+                    const Json* over = r.data.find("oversize");
+                    if (over && over->asBool()) {
+                        edit("That file is over the 50 MB send "
+                             "cap — not sent.");
+                        return;
+                    }
+                    if (file_path.empty() ||
+                        tg_.sendAudioFile(chat_id, file_path, "",
+                                          &err) < 0) {
+                        edit(ui_texts::dlFailedText(
+                            err.empty() ? "no file delivered"
+                                        : err));
+                        return;
+                    }
+                    edit(ui_texts::kDlSuccess);
+                });
+            });
+            return;
+        }
         // Accept the lossy fallback: deliver the stored file as-is.
         auto run = store_.get("dlrun:" + id);
         if (!run) {
@@ -9913,8 +13785,18 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
     };
     auto save = [&](const std::string& fmt, const std::string& yt,
                     const std::string& tpl) {
+        // Backend first (download.prefs, step 7): the local dlset
+        // copy is only a display cache. A backend refusal answers
+        // honestly and keeps the old prefs everywhere.
+        std::string prefs_err;
+        if (!syncDownloadPrefs(cq.from.id, fmt, yt == "1", tpl,
+                               prefs_err)) {
+            answerCb(cq, "Could not save — " + prefs_err, true);
+            return false;
+        }
         store_.set("dlset:" + std::to_string(cq.from.id),
                    fmt + "\n" + yt + "\n" + tpl);
+        return true;
     };
     const std::string& verb = parts[2];
     auto [fmt, yt, tpl] = load();
@@ -9936,7 +13818,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
     }
     if (verb == "uy" && parts.size() >= 4) {
         yt = parts[3] == "1" ? "1" : "0";
-        save(fmt, yt, tpl);
+        if (!save(fmt, yt, tpl)) return;
         answerCb(cq, ui_texts::kSettingsUpdated);
         editCbCard(cq,
                    ui_texts::fmt(ui_texts::kDlSettingsYoutube,
@@ -9945,7 +13827,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
         return;
     }
     if (verb == "pt") {
-        store_.set("dlset_tpl_pending:" + std::to_string(cq.from.id), "1");
+        store_.setExpiring("dlset_tpl_pending:" + std::to_string(cq.from.id), "1", 900);
         answerCb(cq, "");
         editCbCard(cq, ui_texts::kDlSettingsTemplatePrompt,
                    InlineKeyboard{});
@@ -9966,7 +13848,7 @@ void Dispatcher::cbDlset(const TgCallbackQuery& cq,
             return;
         }
         fmt = parts[3];
-        save(fmt, yt, tpl);
+        if (!save(fmt, yt, tpl)) return;
         answerCb(cq, ui_texts::kSettingsUpdated);
         editCbCard(cq,
                    ui_texts::fmt(ui_texts::kDlSettingsFormat,
@@ -10061,8 +13943,11 @@ void Dispatcher::cbSpotify(const TgCallbackQuery& cq,
 // that is the main thread (see dispatcher.hpp header note).
 
 TdLibTelegramSender::TdLibTelegramSender(TdLibClient& bot,
-                                         std::string data_dir)
-    : bot_(bot), data_dir_(std::move(data_dir)) {}
+                                         std::string data_dir,
+                                         bool sender_is_bot)
+    : bot_(bot),
+      data_dir_(std::move(data_dir)),
+      sender_is_bot_(sender_is_bot) {}
 
 // parseTextEntities (HTML/Markdown) or a plain formattedText when
 // parse_mode is empty. File-local so the static inlineResult helper
@@ -10128,73 +14013,11 @@ Json TdLibTelegramSender::inputMessageText(const std::string& text,
     });
 }
 
-// One button -> its TDLib inlineKeyboardButton. callback_data travels
-// as base64 (TDLib `bytes`); a URL button is a plain URL; a copy
-// button is inlineKeyboardButtonTypeCopyText (client-side copy, no
-// callback query); a switch button targets the current chat or a
-// chosen chat.
-static Json tdButton(const InlineButton& b) {
-    Json type;
-    if (!b.callback_data.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCallback")},
-            {"data", Json(scram::base64Encode(b.callback_data))},
-        });
-    } else if (!b.copy_text.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCopyText")},
-            {"text", Json(b.copy_text)},
-        });
-    } else if (!b.url.empty()) {
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeUrl")},
-            {"url", Json(b.url)},
-        });
-    } else if (b.has_switch) {
-        Json target = b.switch_current_chat
-                          ? Json::objectOf(
-                                {{"@type", Json("targetChatCurrent")}})
-                          : Json::objectOf({
-                                {"@type", Json("targetChatChosen")},
-                                {"types",
-                                 Json::objectOf({
-                                     {"@type", Json("targetChatTypes")},
-                                     {"allow_user_chats", Json(true)},
-                                     {"allow_bot_chats", Json(true)},
-                                     {"allow_group_chats", Json(true)},
-                                     {"allow_channel_chats", Json(true)},
-                                 })},
-                            });
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeSwitchInline")},
-            {"query", Json(b.switch_inline_query)},
-            {"target_chat", target},
-        });
-    } else {
-        // A button with no action: a no-op callback with empty data.
-        type = Json::objectOf({
-            {"@type", Json("inlineKeyboardButtonTypeCallback")},
-            {"data", Json("")},
-        });
-    }
-    return Json::objectOf({
-        {"text", Json(b.text)},
-        {"type", type},
-    });
-}
-
+// Keyboard serialisation is pure JSON in rich_message.hpp
+// (rich::inlineKeyboardMarkupJson) so rich_test pins it without
+// libtdjson; this is the production entry point.
 Json TdLibTelegramSender::inlineMarkup(const InlineKeyboard& kb) {
-    if (kb.empty()) return Json(nullptr);
-    Json::Array rows;
-    for (const auto& row : kb) {
-        Json::Array buttons;
-        for (const auto& b : row) buttons.push_back(tdButton(b));
-        rows.push_back(Json(buttons));
-    }
-    return Json::objectOf({
-        {"@type", Json("replyMarkupInlineKeyboard")},
-        {"rows", Json(rows)},
-    });
+    return rich::inlineKeyboardMarkupJson(kb);
 }
 
 Json TdLibTelegramSender::replyMarkup(const ReplyKeyboard& kb) {
@@ -10252,12 +14075,11 @@ int64_t TdLibTelegramSender::sendWithContent(int64_t chat_id,
         if (error_out) *error_out = TdLibClient::errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendMessage: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    // Real server id, not TDLib's temporary local id: placeholder
+    // edits (ping/searching/now-playing) and scheduled deletes
+    // target this id, and the temporary one 400s "Message not
+    // found" live.
+    return bot_.resolveSentMessageId(resp, 15.0, error_out);
 }
 
 bool TdLibTelegramSender::sendMessage(int64_t chat_id,
@@ -10266,10 +14088,65 @@ bool TdLibTelegramSender::sendMessage(int64_t chat_id,
     return sendMessageId(chat_id, text, 0, &error_out) >= 0;
 }
 
+int64_t TdLibTelegramSender::sendClassicFallback(
+    int64_t chat_id, const std::string& classic_html,
+    const Json& reply_markup, int64_t reply_to,
+    const std::string& rich_error, std::string* error_out) {
+    std::cerr << "[rich] rich send failed in chat " << chat_id << ": "
+              << rich_error << "; resending classic\n";
+    std::string err;
+    Json content = inputMessageText(classic_html, "HTML", err);
+    if (content.isNull())
+        content = inputMessageText(rich::stripRichHtml(classic_html), "",
+                                   err);
+    if (content.isNull()) {
+        if (error_out)
+            *error_out = "rich send failed (" + rich_error +
+                         ") and classic fallback could not build: " + err;
+        return -1;
+    }
+    return sendWithContent(chat_id, content, reply_markup, reply_to,
+                           error_out);
+}
+
+int64_t TdLibTelegramSender::sendRichWithMarkup(
+    int64_t chat_id, const rich::RichMessage& msg,
+    const Json& reply_markup, int64_t reply_to,
+    const std::string& classic_fallback, std::string* error_out) {
+    std::string err;
+    // Per-sender gate: Html source is bots-only; the assistant path
+    // gets Blocks or the classic fallback, never Html (§4.7).
+    Json content = msg.buildContentForSender(sender_is_bot_, &err);
+    int64_t id = -1;
+    if (!content.isNull())
+        id = sendWithContent(chat_id, content, reply_markup, reply_to,
+                             &err);
+    if (id >= 0) return id;
+    if (!classic_fallback.empty())
+        return sendClassicFallback(chat_id, classic_fallback, reply_markup,
+                                   reply_to, err, error_out);
+    if (error_out) *error_out = err;
+    return -1;
+}
+
 int64_t TdLibTelegramSender::sendMessageId(int64_t chat_id,
                                            const std::string& text,
                                            int64_t reply_to,
                                            std::string* error_out) {
+    // Plain replies are Rich Messages now (blocks source — valid
+    // for bot and assistant), classic plain text as fallback. This
+    // one seam converts every reply() call site.
+    return sendRichWithMarkup(chat_id, rich::plainTextMessage(text),
+                              Json(nullptr), reply_to,
+                              ui_texts::htmlEscape(text), error_out);
+}
+
+int64_t TdLibTelegramSender::sendPlainTextId(int64_t chat_id,
+                                              const std::string& text,
+                                              int64_t reply_to,
+                                              std::string* error_out) {
+    // Classic inputMessageText with empty parse mode:
+    // formattedText carries the text and no entities at all.
     std::string err;
     Json content = inputMessageText(text, "", err);
     if (content.isNull()) {
@@ -10280,19 +14157,12 @@ int64_t TdLibTelegramSender::sendMessageId(int64_t chat_id,
                            error_out);
 }
 
-int64_t TdLibTelegramSender::sendRichMessage(int64_t chat_id,
-                                             const rich::RichMessage& msg,
-                                             const Json& reply_markup,
-                                             int64_t reply_to,
-                                             std::string* error_out) {
-    std::string err;
-    Json content = msg.buildContent(&err);
-    if (content.isNull()) {
-        if (error_out) *error_out = err;
-        return -1;
-    }
-    return sendWithContent(chat_id, content, reply_markup, reply_to,
-                           error_out);
+int64_t TdLibTelegramSender::sendRichMessage(
+    int64_t chat_id, const rich::RichMessage& msg,
+    const InlineKeyboard& kb, int64_t reply_to, std::string* error_out,
+    const std::string& classic_fallback) {
+    return sendRichWithMarkup(chat_id, msg, inlineMarkup(kb), reply_to,
+                              classic_fallback, error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageHtml(int64_t chat_id,
@@ -10304,9 +14174,11 @@ int64_t TdLibTelegramSender::sendMessageHtml(int64_t chat_id,
     // the Rich HTML tag list by the engine and sent as
     // inputMessageRichMessage. That is what makes <h1>/<h2> (and
     // the rest of the Rich HTML vocabulary) sendable — the classic
-    // parseTextEntities path rejected them with 400.
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           inlineMarkup(kb), reply_to, error_out);
+    // parseTextEntities path rejected them with 400. On rich
+    // failure the downgraded classic equivalent is resent.
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), inlineMarkup(kb),
+        reply_to, rich::downgradeRichHtmlForClassic(text), error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageReplyKb(int64_t chat_id,
@@ -10314,8 +14186,9 @@ int64_t TdLibTelegramSender::sendMessageReplyKb(int64_t chat_id,
                                                 const ReplyKeyboard& kb,
                                                 int64_t reply_to,
                                                 std::string* error_out) {
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           replyMarkup(kb), reply_to, error_out);
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), replyMarkup(kb),
+        reply_to, rich::downgradeRichHtmlForClassic(text), error_out);
 }
 
 int64_t TdLibTelegramSender::sendMessageRemoveKb(int64_t chat_id,
@@ -10326,8 +14199,48 @@ int64_t TdLibTelegramSender::sendMessageRemoveKb(int64_t chat_id,
         {"@type", Json("replyMarkupRemoveKeyboard")},
         {"is_personal", Json(true)},
     });
-    return sendRichMessage(chat_id, rich::RichMessage::fromHtml(text),
-                           markup, reply_to, error_out);
+    return sendRichWithMarkup(
+        chat_id, rich::RichMessage::fromHtml(text), markup, reply_to,
+        rich::downgradeRichHtmlForClassic(text), error_out);
+}
+
+int64_t TdLibTelegramSender::sendRichMediaCaption(
+    int64_t chat_id, const std::string& kind, const std::string& file,
+    const std::string& caption_html, const InlineKeyboard& kb,
+    std::string* error_out) {
+    // Closest rich equivalent of a caption classic cannot carry:
+    // media block + the caption as text blocks (heading lines stay
+    // headings, other lines paragraphs; inline formatting/links in
+    // the caption do not survive — the classic caption path below
+    // remains the fallback when this send fails).
+    rich::RichMessage card = rich::RichMessage::fromBlocks();
+    std::string err;
+    bool built = false;
+    if (kind == "photo")
+        built = card.photoBlock(file, rich::rtPlain(""), Json(), false,
+                                &err);
+    else if (kind == "audio")
+        built = card.audioBlock(file, rich::rtPlain(""), Json(), &err);
+    else
+        built = card.documentBlock(file, rich::rtPlain(""), Json(), &err);
+    std::string plain = rich::stripRichHtml(caption_html);
+    if (built && !plain.empty()) {
+        std::size_t i = 0;
+        while (built && i <= plain.size()) {
+            std::size_t nl = plain.find('\n', i);
+            std::string line = plain.substr(
+                i, nl == std::string::npos ? std::string::npos : nl - i);
+            if (!line.empty())
+                built = card.paragraph(rich::rtPlain(line), &err);
+            if (nl == std::string::npos) break;
+            i = nl + 1;
+        }
+    }
+    if (!built) {
+        if (error_out) *error_out = err;
+        return -1;
+    }
+    return sendRichMessage(chat_id, card, kb, 0, error_out, "");
 }
 
 int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
@@ -10336,6 +14249,16 @@ int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
                                        const InlineKeyboard& kb,
                                        std::string* error_out) {
     std::string err;
+    if (rich::hasRichOnlyMarkup(caption) &&
+        rich::isUsableInputFile(photo)) {
+        int64_t rich_id = sendRichMediaCaption(chat_id, "photo", photo,
+                                               caption, kb, &err);
+        if (rich_id >= 0) return rich_id;
+        std::cerr << "[rich] photo rich equivalent failed in chat "
+                  << chat_id << ": " << err
+                  << "; sending classic photo caption\n";
+        err.clear();
+    }
     Json ft = formattedText(caption, "HTML", err);
     if (ft.isNull()) {
         // Captions are classic formattedText, not Rich Messages:
@@ -10373,14 +14296,13 @@ int64_t TdLibTelegramSender::sendPhoto(int64_t chat_id,
     return sendWithContent(chat_id, content, inlineMarkup(kb), 0, error_out);
 }
 
-bool TdLibTelegramSender::editMessageText(int64_t chat_id,
+bool TdLibTelegramSender::editRichMessage(int64_t chat_id,
                                           int64_t message_id,
-                                          const std::string& text,
+                                          const rich::RichMessage& msg,
                                           const InlineKeyboard& kb,
                                           std::string* error_out) {
     std::string err;
-    Json content =
-        rich::RichMessage::fromHtml(text).buildContent(&err);
+    Json content = msg.buildContentForSender(sender_is_bot_, &err);
     if (content.isNull()) {
         if (error_out) *error_out = err;
         return false;
@@ -10394,7 +14316,7 @@ bool TdLibTelegramSender::editMessageText(int64_t chat_id,
     });
     Json resp = bot_.call(req, 30.0);
     if (resp.isNull()) {
-        if (error_out) *error_out = "editMessageText timed out";
+        if (error_out) *error_out = "editRichMessage timed out";
         return false;
     }
     if (TdLibClient::isError(resp)) {
@@ -10404,19 +14326,69 @@ bool TdLibTelegramSender::editMessageText(int64_t chat_id,
     return true;
 }
 
+bool TdLibTelegramSender::editMessageText(int64_t chat_id,
+                                          int64_t message_id,
+                                          const std::string& text,
+                                          const InlineKeyboard& kb,
+                                          std::string* error_out) {
+    auto tryEdit = [&](const Json& content, std::string& err) {
+        Json req = Json::objectOf({
+            {"@type", Json("editMessageText")},
+            {"chat_id", Json(chat_id)},
+            {"message_id", Json(message_id)},
+            {"reply_markup", inlineMarkup(kb)},
+            {"input_message_content", content},
+        });
+        Json resp = bot_.call(req, 30.0);
+        if (resp.isNull()) {
+            err = "editMessageText timed out";
+            return false;
+        }
+        if (TdLibClient::isError(resp)) {
+            err = TdLibClient::errorMessage(resp);
+            return false;
+        }
+        return true;
+    };
+    std::string err;
+    Json content = rich::RichMessage::fromHtml(text)
+                       .buildContentForSender(sender_is_bot_, &err);
+    if (!content.isNull() && tryEdit(content, err)) return true;
+    // Rich edit failed: classic equivalent, logged. A rich bug
+    // must not leave a stale card when a classic edit would land.
+    std::cerr << "[rich] rich edit failed in chat " << chat_id << ": "
+              << err << "; retrying classic edit\n";
+    std::string classic_err;
+    Json classic = inputMessageText(
+        rich::downgradeRichHtmlForClassic(text), "HTML", classic_err);
+    if (classic.isNull())
+        classic = inputMessageText(rich::stripRichHtml(text), "",
+                                   classic_err);
+    if (!classic.isNull() && tryEdit(classic, classic_err)) return true;
+    if (error_out)
+        *error_out = "rich edit failed (" + err +
+                     "); classic edit failed (" + classic_err + ")";
+    return false;
+}
+
 bool TdLibTelegramSender::editMessageCaption(int64_t chat_id,
                                              int64_t message_id,
                                              const std::string& caption,
                                              const InlineKeyboard& kb,
                                              std::string* error_out) {
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
+    // An edit cannot turn a photo caption into a Rich Message, so
+    // rich-only markup is downgraded to its classic equivalent.
+    std::string cap = rich::hasRichOnlyMarkup(caption)
+                          ? rich::downgradeRichHtmlForClassic(caption)
+                          : caption;
+    Json ft = formattedText(cap, "HTML", err);
     if (ft.isNull()) {
         // Same heading downgrade as sendPhoto: captions are classic
         // formattedText, so a rich-built caption retries bold.
         std::string downgraded =
-            rich::downgradeHeadingsForClassic(caption);
-        if (downgraded != caption) {
+            rich::downgradeHeadingsForClassic(cap);
+        if (downgraded != cap) {
             std::cerr << "[tg] editMessageCaption: caption has "
                          "headings; retrying with headings downgraded "
                          "to bold\n";
@@ -10512,25 +14484,93 @@ Json TdLibTelegramSender::inlineResult(const Json& r, TdLibClient& bot) {
                 for (const auto& b : row.asArray()) {
                     const Json* bt = b.find("text");
                     std::string btext = bt ? bt->asString() : "";
+                    InlineButton built;
+                    bool have_built = false;
                     if (const Json* c = b.find("copy_text")) {
                         std::string copy;
                         if (c->isString()) copy = c->asString();
                         else if (const Json* t = c->find("text"))
                             copy = t->asString();
-                        if (!copy.empty())
-                            brow.push_back(
-                                InlineButton::copy(btext, copy));
-                    } else if (const Json* u = b.find("url"))
-                        brow.push_back(
-                            InlineButton::link(btext, u->asString()));
-                    else if (const Json* d = b.find("callback_data"))
-                        brow.push_back(InlineButton::callback(
-                            btext, d->asString()));
+                        if (!copy.empty()) {
+                            built = InlineButton::copy(btext, copy);
+                            have_built = true;
+                        }
+                    } else if (const Json* u = b.find("url")) {
+                        built = InlineButton::link(btext, u->asString());
+                        have_built = true;
+                    } else if (const Json* d = b.find("callback_data")) {
+                        built = InlineButton::callback(btext,
+                                                       d->asString());
+                        have_built = true;
+                    }
+                    if (have_built) {
+                        // Backend-supplied style/icon pass through;
+                        // absent style resolves semantically.
+                        if (const Json* st = b.find("style")) {
+                            std::string v = st->asString();
+                            if (v == "primary" ||
+                                v == "buttonStylePrimary")
+                                built.style = ButtonStyle::Primary;
+                            else if (v == "danger" ||
+                                     v == "buttonStyleDanger")
+                                built.style = ButtonStyle::Danger;
+                            else if (v == "success" ||
+                                     v == "buttonStyleSuccess")
+                                built.style = ButtonStyle::Success;
+                            else if (v == "link" ||
+                                     v == "buttonStyleLink")
+                                built.style = ButtonStyle::Link;
+                        }
+                        if (const Json* ic =
+                                b.find("icon_custom_emoji_id"))
+                            built.icon_custom_emoji_id = ic->asInt();
+                        brow.push_back(built);
+                    }
                 }
                 kb.push_back(brow);
             }
             markup = inlineMarkup(kb);
         }
+    }
+    if (kind == "audio_cached") {
+        // Cached audio (items 12/13): article result whose content
+        // is inputMessageAudio with inputFileRemote — TDLib has no
+        // cached-audio inline result type.
+        const Json* fid = r.find("audio_file_id");
+        const Json* perf = r.find("performer");
+        const Json* dur = r.find("audio_duration");
+        const Json* cap = r.find("caption");
+        std::string caption = cap ? cap->asString() : rtitle;
+        std::string err;
+        Json ft = tdFormattedText(
+            bot, rich::downgradeRichHtmlForClassic(caption), "HTML", err);
+        if (ft.isNull())
+            ft = tdFormattedText(bot, rich::stripRichHtml(caption), "",
+                                 err);
+        Json content = Json::objectOf({
+            {"@type", Json("inputMessageAudio")},
+            {"audio", Json::objectOf({
+                {"@type", Json("inputFileRemote")},
+                {"id", Json(fid ? fid->asString() : "")},
+            })},
+            {"duration", Json(dur ? dur->asInt()
+                                  : static_cast<int64_t>(0))},
+            {"title", Json(rtitle)},
+            {"performer", Json(perf ? perf->asString() : "")},
+            {"caption", ft},
+        });
+        return Json::objectOf({
+            {"@type", Json("inputInlineQueryResultArticle")},
+            {"id", Json(rid)},
+            {"url", Json("")},
+            {"title", Json(rtitle)},
+            {"description", Json(perf ? perf->asString() : "")},
+            {"thumbnail_url", Json("")},
+            {"thumbnail_width", Json(static_cast<int64_t>(0))},
+            {"thumbnail_height", Json(static_cast<int64_t>(0))},
+            {"reply_markup", markup},
+            {"input_message_content", content},
+        });
     }
     if (kind == "audio") {
         const Json* stream = r.find("audio_url");
@@ -10539,9 +14579,14 @@ Json TdLibTelegramSender::inlineResult(const Json& r, TdLibClient& bot) {
         const Json* cap = r.find("caption");
         std::string caption = cap ? cap->asString() : rtitle;
         std::string err;
-        Json ft = tdFormattedText(bot, caption, "HTML", err);
+        // Inline-result message content stays classic (rich
+        // content in inputInlineQueryResult is unverified against
+        // the pinned schema — step 0); rich-only markup downgrades.
+        Json ft = tdFormattedText(
+            bot, rich::downgradeRichHtmlForClassic(caption), "HTML", err);
         if (ft.isNull())
-            ft = tdFormattedText(bot, caption, "", err);
+            ft = tdFormattedText(bot, rich::stripRichHtml(caption), "",
+                                 err);
         Json content = Json::objectOf({
             {"@type", Json("inputMessageText")},
             {"text", ft},
@@ -10595,6 +14640,16 @@ bool TdLibTelegramSender::answerInlineQuery(
     const std::string& inline_query_id, const Json& results,
     int cache_time_sec, const std::string& switch_pm_text,
     const std::string& switch_pm_parameter, std::string* error_out) {
+    return answerInlineQueryEx(inline_query_id, results, cache_time_sec,
+                               false, switch_pm_text,
+                               switch_pm_parameter, error_out);
+}
+
+bool TdLibTelegramSender::answerInlineQueryEx(
+    const std::string& inline_query_id, const Json& results,
+    int cache_time_sec, bool is_personal,
+    const std::string& switch_pm_text,
+    const std::string& switch_pm_parameter, std::string* error_out) {
     int64_t qid = 0;
     try {
         qid = std::stoll(inline_query_id);
@@ -10622,7 +14677,7 @@ bool TdLibTelegramSender::answerInlineQuery(
     Json req = Json::objectOf({
         {"@type", Json("answerInlineQuery")},
         {"inline_query_id", Json(qid)},
-        {"is_personal", Json(false)},
+        {"is_personal", Json(is_personal)},
         {"button", button},
         {"results", Json(out)},
         {"cache_time", Json(static_cast<int64_t>(cache_time_sec))},
@@ -10631,6 +14686,46 @@ bool TdLibTelegramSender::answerInlineQuery(
     Json resp = bot_.call(req, 30.0);
     if (resp.isNull()) {
         if (error_out) *error_out = "answerInlineQuery timed out";
+        return false;
+    }
+    if (TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::editInlineMessageAudio(
+    const std::string& inline_message_id, const std::string& file_path,
+    const std::string& title, const std::string& performer,
+    int64_t duration_sec, const std::string& caption,
+    const InlineKeyboard& kb, std::string* error_out) {
+    // TDLib editInlineMessageMedia (Bot API editMessageMedia with
+    // inline_message_id): the new content is a local audio upload.
+    std::string err;
+    Json ft = formattedText(caption, "HTML", err);
+    if (ft.isNull()) ft = formattedText(caption, "", err);
+    Json content = Json::objectOf({
+        {"@type", Json("inputMessageAudio")},
+        {"audio", Json::objectOf({
+            {"@type", Json("inputFileLocal")},
+            {"path", Json(file_path)},
+        })},
+        {"duration", Json(duration_sec)},
+        {"title", Json(title)},
+        {"performer", Json(performer)},
+        {"caption", ft},
+    });
+    Json req = Json::objectOf({
+        {"@type", Json("editInlineMessageMedia")},
+        {"inline_message_id", Json(inline_message_id)},
+        {"input_message_content", content},
+        {"reply_markup", inlineMarkup(kb)},
+    });
+    // Local upload: give TDLib room like sendMessage does.
+    Json resp = bot_.call(req, 300.0);
+    if (resp.isNull()) {
+        if (error_out) *error_out = "editInlineMessageMedia timed out";
         return false;
     }
     if (TdLibClient::isError(resp)) {
@@ -10743,10 +14838,57 @@ std::string TdLibTelegramSender::getChatMemberStatus(int64_t chat_id,
     if (t == "Creator") return "creator";
     if (t == "Administrator") return "administrator";
     if (t == "Member") return "member";
-    if (t == "Restricted") return "restricted";
+    if (t == "Restricted") {
+        const Json* im = status->find("is_member");
+        return (im && im->asBool()) ? "restricted_member" : "restricted";
+    }
     if (t == "Left") return "left";
     if (t == "Banned") return "kicked";
     return "";
+}
+
+std::string TdLibTelegramSender::createChatInviteLink(int64_t chat_id,
+                                                      std::string* error_out) {
+    Json req = Json::objectOf({
+        {"@type", Json("createChatInviteLink")},
+        {"chat_id", Json(chat_id)},
+        {"name", Json("Parlay assistant")},
+        {"expiration_date", Json(0)},
+        {"member_limit", Json(0)},
+        {"creates_join_request", Json(false)},
+    });
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return "";
+    }
+    const Json* link = resp.find("invite_link");
+    return link ? link->asString() : "";
+}
+
+bool TdLibTelegramSender::unbanChatMember(int64_t chat_id, int64_t user_id) {
+    Json req = Json::objectOf({
+        {"@type", Json("setChatMemberStatus")},
+        {"chat_id", Json(chat_id)},
+        {"member_id", Json::objectOf({
+            {"@type", Json("messageSenderUser")},
+            {"user_id", Json(user_id)},
+        })},
+        {"status", Json::objectOf({{"@type", Json("chatMemberStatusLeft")}})},
+    });
+    Json resp = bot_.call(req, 30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
+}
+
+bool TdLibTelegramSender::approveChatJoinRequest(int64_t chat_id, int64_t user_id) {
+    Json req = Json::objectOf({
+        {"@type", Json("processChatJoinRequest")},
+        {"chat_id", Json(chat_id)},
+        {"user_id", Json(user_id)},
+        {"approve", Json(true)},
+    });
+    Json resp = bot_.call(req, 30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
 }
 
 std::vector<int64_t> TdLibTelegramSender::getChatAdministrators(
@@ -10807,8 +14949,8 @@ bool TdLibTelegramSender::leaveChat(int64_t chat_id) {
     return !resp.isNull() && !TdLibClient::isError(resp);
 }
 
-static bool tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
-                      int64_t message_id, bool send_copy) {
+static int64_t tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
+                         int64_t message_id, bool send_copy) {
     Json req = Json::objectOf({
         {"@type", Json("forwardMessages")},
         {"chat_id", Json(to_chat)},
@@ -10826,16 +14968,37 @@ static bool tdForward(TdLibClient& bot, int64_t to_chat, int64_t from_chat,
         {"remove_caption", Json(false)},
     });
     Json resp = bot.call(req, 30.0);
-    return !resp.isNull() && !TdLibClient::isError(resp);
+    if (resp.isNull() || TdLibClient::isError(resp)) return -1;
+    // forwardMessages answers a messages object; the first
+    // message's id is the delivered copy (broadcast cleanup).
+    if (const Json* msgs = resp.find("messages")) {
+        if (msgs->isArray() && msgs->size() > 0) {
+            if (const Json* id = msgs->asArray()[0].find("id"))
+                return id->asInt();
+        }
+    }
+    return 0;  // delivered, id unknown
 }
 
 bool TdLibTelegramSender::forwardMessage(int64_t to_chat, int64_t from_chat,
                                          int64_t message_id) {
-    return tdForward(bot_, to_chat, from_chat, message_id, false);
+    return tdForward(bot_, to_chat, from_chat, message_id, false) >= 0;
 }
 
 bool TdLibTelegramSender::copyMessage(int64_t to_chat, int64_t from_chat,
                                       int64_t message_id) {
+    return tdForward(bot_, to_chat, from_chat, message_id, true) >= 0;
+}
+
+int64_t TdLibTelegramSender::forwardMessageId(int64_t to_chat,
+                                              int64_t from_chat,
+                                              int64_t message_id) {
+    return tdForward(bot_, to_chat, from_chat, message_id, false);
+}
+
+int64_t TdLibTelegramSender::copyMessageId(int64_t to_chat,
+                                           int64_t from_chat,
+                                           int64_t message_id) {
     return tdForward(bot_, to_chat, from_chat, message_id, true);
 }
 
@@ -10859,8 +15022,12 @@ int64_t TdLibTelegramSender::sendDocument(int64_t chat_id,
         out << content;
     }
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
-    if (ft.isNull()) ft = formattedText(caption, "", err);
+    Json ft = formattedText(
+        rich::hasRichOnlyMarkup(caption)
+            ? rich::downgradeRichHtmlForClassic(caption)
+            : caption,
+        "HTML", err);
+    if (ft.isNull()) ft = formattedText(rich::stripRichHtml(caption), "", err);
     Json doc = Json::objectOf({
         {"@type", Json("inputMessageDocument")},
         {"document", Json::objectOf({
@@ -10880,7 +15047,22 @@ int64_t TdLibTelegramSender::sendLocalFile(int64_t chat_id,
                                            bool audio,
                                            std::string* error_out) {
     std::string err;
-    Json ft = formattedText(caption, "HTML", err);
+    if (rich::hasRichOnlyMarkup(caption) ||
+        rich::stripRichHtml(caption).size() > 1024) {
+        int64_t rich_id = sendRichMediaCaption(
+            chat_id, audio ? "audio" : "document", file_path, caption,
+            InlineKeyboard{}, &err);
+        if (rich_id >= 0) return rich_id;
+        std::cerr << "[rich] media rich equivalent failed in chat "
+                  << chat_id << ": " << err
+                  << "; sending classic caption\n";
+        err.clear();
+    }
+    Json ft = formattedText(
+        rich::hasRichOnlyMarkup(caption)
+            ? rich::downgradeRichHtmlForClassic(caption)
+            : caption,
+        "HTML", err);
     if (ft.isNull()) ft = formattedText(caption, "", err);
     Json file = Json::objectOf({
         {"@type", Json("inputFileLocal")},
@@ -10951,12 +15133,2860 @@ std::string TdLibTelegramSender::getUserMention(int64_t user_id) {
     if (resp.isNull() || TdLibClient::isError(resp))
         return std::to_string(user_id);
     const Json* first = resp.find("first_name");
-    const Json* username = resp.find("username");
     std::string name = first ? first->asString() : "";
-    std::string uname = username ? username->asString() : "";
+    const Json* last = resp.find("last_name");
+    if (last && !last->asString().empty()) {
+        if (!name.empty()) name += " ";
+        name += last->asString();
+    }
+    std::string uname = TdLibClient::usernameFromUserJson(resp);
     if (name.empty()) return std::to_string(user_id);
     if (!uname.empty()) return name + " (@" + uname + ")";
     return name;
 }
+
+
+bool TdLibTelegramSender::getUserProfileAudios(
+    int64_t user_id, int limit, std::vector<ProfileAudio>& out,
+    std::string& error_out) {
+    // TDLib getUserProfileAudios (item 9): audios[] of audio
+    // objects {duration,title,performer,file_name,audio:file}.
+    Json req = Json::objectOf({
+        {"@type", Json("getUserProfileAudios")},
+        {"user_id", Json(user_id)},
+        {"offset", Json(static_cast<int64_t>(0))},
+        {"limit", Json(static_cast<int64_t>(limit))},
+    });
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull()) {
+        error_out = "getUserProfileAudios timed out";
+        return false;
+    }
+    if (TdLibClient::isError(resp)) {
+        error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    const Json* audios = resp.find("audios");
+    if (!audios) return true;
+    for (const auto& a : audios->asArray()) {
+        ProfileAudio pa;
+        if (const Json* v = a.find("title")) pa.title = v->asString();
+        if (const Json* v = a.find("performer"))
+            pa.performer = v->asString();
+        if (const Json* v = a.find("file_name"))
+            pa.file_name = v->asString();
+        if (const Json* v = a.find("duration"))
+            pa.duration_sec = v->asInt();
+        if (const Json* file = a.find("audio")) {
+            if (const Json* v = file->find("size"))
+                pa.size_bytes = v->asInt();
+            if (const Json* remote = file->find("remote"))
+                if (const Json* v = remote->find("id"))
+                    pa.file_id = v->asString();
+        }
+        out.push_back(pa);
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::getMessageAudioFileId(int64_t chat_id,
+                                                int64_t message_id,
+                                                std::string& file_id_out,
+                                                int64_t& size_out,
+                                                int64_t& duration_out) {
+    // TDLib getMessage (item 12): content messageAudio ->
+    // audio.audio.remote.id.
+    file_id_out.clear();
+    size_out = 0;
+    duration_out = 0;
+    Json req = Json::objectOf({
+        {"@type", Json("getMessage")},
+        {"chat_id", Json(chat_id)},
+        {"message_id", Json(message_id)},
+    });
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) return false;
+    const Json* content = resp.find("content");
+    if (!content) return false;
+    const Json* audio = content->find("audio");
+    if (!audio) return false;
+    if (const Json* v = audio->find("duration"))
+        duration_out = v->asInt();
+    const Json* file = audio->find("audio");
+    if (!file) return false;
+    if (const Json* v = file->find("size")) size_out = v->asInt();
+    if (const Json* remote = file->find("remote"))
+        if (const Json* v = remote->find("id"))
+            file_id_out = v->asString();
+    return !file_id_out.empty();
+}
+
+// --- Port group B (items 9-16) ---------------------------------------------
+// Profile-audio bare /play (TgMusicBot), NetEase QR login
+// (Music163bot-Go), file-id cache + cache chat (Music163bot-Go /
+// music-bot _ensure_cached), library browse/maintain/retag
+// (music-bot-navidrome), cross-service /resolve (music-bot
+// resolver.py), upload/import intake (music-bot uploads.py).
+
+namespace {
+std::string jstr(const Json& j, const char* k) {
+    const Json* v = j.find(k);
+    return v ? v->asString() : "";
+}
+int64_t jint(const Json& j, const char* k) {
+    const Json* v = j.find(k);
+    return v ? v->asInt() : 0;
+}
+std::string esc(const std::string& s) { return ui_texts::htmlEscape(s); }
+}  // namespace
+
+std::vector<int64_t> Dispatcher::sudoIds() {
+    std::vector<int64_t> out;
+    std::set<int64_t> seen;
+    if (cfg_.owner_id != 0 && seen.insert(cfg_.owner_id).second)
+        out.push_back(cfg_.owner_id);
+    for (const auto& m : store_.smembers("sudoers")) {
+        try {
+            int64_t id = std::stoll(m);
+            if (id != 0 && seen.insert(id).second) out.push_back(id);
+        } catch (...) {
+        }
+    }
+    return out;
+}
+
+void Dispatcher::dmSudoers(const std::string& text,
+                           const InlineKeyboard& kb) {
+    for (int64_t id : sudoIds()) {
+        std::string err;
+        tg_.sendMessageHtml(id, text, kb, 0, &err);
+    }
+}
+
+std::string Dispatcher::mintTrackToken(const std::string& track_id) {
+    std::string token = ui_texts::trackToken(track_id);
+    store_.set("deltok:" + token, track_id);
+    return token;
+}
+
+void Dispatcher::captureFileId(int64_t chat_id, int64_t message_id,
+                               const Json& track, int64_t user_id,
+                               const std::string& file_path) {
+    std::string track_id = jstr(track, "id");
+    if (track_id.empty() || message_id <= 0) return;
+    std::string file_id;
+    int64_t size = 0, duration = 0;
+    if (!tg_.getMessageAudioFileId(chat_id, message_id, file_id, size,
+                                   duration) ||
+        file_id.empty())
+        return;
+    Json body = Json::objectOf({
+        {"id", Json(track_id)},
+        {"file_id", Json(file_id)},
+        {"title", Json(jstr(track, "title"))},
+        {"artist", Json(jstr(track, "artist"))},
+        {"album", Json(jstr(track, "album"))},
+        {"source", Json(jstr(track, "source"))},
+        {"from_user_id", Json(user_id)},
+        {"from_chat_id", Json(chat_id)},
+    });
+    if (size > 0) body.set("size_bytes", Json(size));
+    if (duration > 0) body.set("duration_sec", Json(duration));
+    else if (jint(track, "duration_sec") > 0)
+        body.set("duration_sec", Json(jint(track, "duration_sec")));
+    size_t dot = file_path.rfind('.');
+    if (dot != std::string::npos)
+        body.set("file_ext", Json(file_path.substr(dot + 1)));
+    ipc_.post("cache.song.put", body, 10);
+}
+
+std::string Dispatcher::ensureCachedFileId(const Json& track,
+                                           int64_t user_id) {
+    std::string known = jstr(track, "cached_file_id");
+    if (known.empty()) known = jstr(track, "file_id");
+    if (!known.empty()) return known;
+    std::string track_id = jstr(track, "id");
+    std::string file_path = jstr(track, "file_path");
+    if (track_id.empty() || file_path.empty() ||
+        !std::filesystem::exists(file_path))
+        return "";
+    auto now = std::chrono::steady_clock::now();
+    auto fail = inline_cache_failures_.find(track_id);
+    if (fail != inline_cache_failures_.end() && now < fail->second)
+        return "";
+    if (!inline_cache_inflight_.insert(track_id).second) return "";
+    struct Guard {
+        Dispatcher* d;
+        std::string id;
+        ~Guard() { d->inline_cache_inflight_.erase(id); }
+    } guard{this, track_id};
+    // Cache chat when set (Music163 /setcachechat), else the
+    // requester's DM, deleted after capture (music-bot).
+    int64_t target = 0;
+    IpcResult cc = ipc_.post("cache.chat.get", Json::objectOf({}), 10);
+    if (cc.ok) target = jint(cc.data, "cache_chat_id");
+    bool dm_fallback = target == 0;
+    if (dm_fallback) target = user_id;
+    std::string err;
+    int64_t msg = tg_.sendAudioFile(target, file_path, "", &err);
+    std::string file_id;
+    int64_t size = 0, duration = 0;
+    if (msg > 0)
+        tg_.getMessageAudioFileId(target, msg, file_id, size, duration);
+    if (msg > 0 && dm_fallback) tg_.deleteMessage(target, msg);
+    if (file_id.empty()) {
+        inline_cache_failures_[track_id] = now + std::chrono::minutes(5);
+        return "";
+    }
+    captureFileId(target, msg, track, user_id, file_path);
+    return file_id;
+}
+
+Json Dispatcher::inlineCachedAudioResult(const Json& track,
+                                         const std::string& id,
+                                         const std::string& file_id,
+                                         const InlineKeyboard& kb) {
+    Json r = Json::objectOf({
+        {"type", Json("audio_cached")},
+        {"id", Json(id)},
+        {"audio_file_id", Json(file_id)},
+        {"title", Json(jstr(track, "title"))},
+        {"performer", Json(jstr(track, "artist"))},
+        {"caption", Json("<b>" + esc(jstr(track, "title")) + "</b> - " +
+                         esc(jstr(track, "artist")))},
+    });
+    if (jint(track, "duration_sec") > 0)
+        r.set("audio_duration", Json(jint(track, "duration_sec")));
+    if (!kb.empty()) {
+        Json::Array rows;
+        for (const auto& row : kb) {
+            Json::Array brow;
+            for (const auto& b : row) {
+                Json bj = Json::objectOf({{"text", Json(b.text)}});
+                if (!b.url.empty()) bj.set("url", Json(b.url));
+                else if (!b.callback_data.empty())
+                    bj.set("callback_data", Json(b.callback_data));
+                brow.push_back(bj);
+            }
+            rows.push_back(Json(brow));
+        }
+        r.set("reply_markup",
+              Json::objectOf({{"inline_keyboard", Json(rows)}}));
+    }
+    return r;
+}
+
+// Item 9: bare /play plays the admin sender's profile audios
+// (TgMusicBot play.go:138 + profile_audio.go). False = fall
+// through to the usage reply.
+bool Dispatcher::playProfileAudios(const CommandContext& ctx, bool force) {
+    if (force || ctx.command != "play" || ctx.via_channel) return false;
+    int64_t user = ctx.message.from.id;
+    if (user <= 0 || ctx.message.from.is_bot) return false;
+    int64_t chat = vcTarget(ctx);
+    if (callActive(chat)) return false;
+    if (!isChatAdmin(ctx.message.chat.id, user)) return false;
+    auto now = std::chrono::steady_clock::now();
+    std::vector<ProfileAudio> tracks;
+    auto cached = profile_cache_.find(user);
+    if (cached != profile_cache_.end() && now < cached->second.expires) {
+        tracks = cached->second.tracks;
+    } else if (now < profile_retry_at_) {
+        return false;
+    } else {
+        std::vector<ProfileAudio> audios;
+        std::string err;
+        bool ok = tg_.getUserProfileAudios(user, 10, audios, err);
+        int ttl_min = 5;
+        if (ok) {
+            std::set<std::string> seen;
+            for (const auto& a : audios) {
+                if (a.file_id.empty() || seen.count(a.file_id)) continue;
+                if (a.size_bytes > 50LL * 1024 * 1024) continue;
+                if (a.duration_sec > cfg_.duration_limit_min * 60)
+                    continue;
+                seen.insert(a.file_id);
+                tracks.push_back(a);
+                if (tracks.size() >= 10) break;
+            }
+            if (!tracks.empty()) ttl_min = 30;
+        } else {
+            // Flood-wait backoff (profile_audio.go getFloodWait).
+            int wait = 0;
+            for (const char* marker : {"retry after ", "FLOOD_WAIT_"}) {
+                size_t pos = err.find(marker);
+                if (pos != std::string::npos) {
+                    try {
+                        wait = std::stoi(err.substr(pos + strlen(marker)));
+                    } catch (...) {
+                    }
+                }
+            }
+            if (wait > 0) {
+                profile_retry_at_ = now + std::chrono::seconds(wait);
+                if (wait > ttl_min * 60) ttl_min = wait / 60 + 1;
+            }
+        }
+        profile_cache_[user] = {tracks,
+                                now + std::chrono::minutes(ttl_min)};
+    }
+    if (tracks.empty()) return false;
+    Json np2, track2;
+    if (callActive(chat) || nowPlaying(chat, np2, track2)) return false;
+    if (!playAllowed(ctx, false)) return true;  // denial already sent
+    if (!ensureAssistant(ctx, chat)) return true;
+    int queued = 0;
+    bool first_done = false;
+    for (const auto& a : tracks) {
+        std::string title = a.title.empty() ? a.file_name : a.title;
+        if (title.empty()) title = "Profile audio";
+        if (!a.performer.empty()) title = a.performer + " — " + title;
+        if (!first_done) {
+            if (playRepliedFile(ctx, a.file_id, title, "audio")) {
+                first_done = true;
+                queued++;
+            }
+            continue;
+        }
+        // Rest queue silently: download + vc.play_file, no card
+        // per track (handleMultipleTracks shape).
+        std::string saved, derr;
+        if (!tg_.downloadFile(a.file_id, cfg_.data_dir + "/replied",
+                              saved, derr))
+            continue;
+        Json body = Json::objectOf({
+            {"chat_id", Json(chat)},
+            {"file_path", Json(saved)},
+            {"file_id", Json(a.file_id)},
+            {"title", Json(title)},
+            {"kind", Json("audio")},
+            {"requested_by", Json(user)},
+        });
+        IpcResult r = vcCall(ctx, "vc.play_file", body);
+        if (r.ok) queued++;
+    }
+    if (queued > 1 && !ctx.silent_success)
+        replyHtml(ctx, "Queued <b>" + std::to_string(queued) +
+                           "</b> profile songs.");
+    return true;
+}
+
+// Item 11: /nelogin [status] (Music163bot-Go handlers_login.go).
+void Dispatcher::onNelogin(const CommandContext& ctx) {
+    if (lowerStr(trim(ctx.args)) == "status") {
+        IpcResult r = ipc_.post("netease.login.status",
+                                Json::objectOf({}), 15);
+        if (!r.ok) {
+            reply(ctx, r.error_message);
+            return;
+        }
+        std::string text = "<b>NetEase login</b>\nAuth: " +
+                           esc(jstr(r.data, "auth"));
+        if (!jstr(r.data, "nickname").empty())
+            text += "\nAccount: " + esc(jstr(r.data, "nickname"));
+        bool valid = r.data.find("valid") && r.data.find("valid")->asBool();
+        bool cookie_ok = r.data.find("cookie_ok") &&
+                         r.data.find("cookie_ok")->asBool();
+        text += std::string("\nCookie: ") +
+                (valid && cookie_ok ? "valid" : "needs /nelogin");
+        if (!jstr(r.data, "error").empty())
+            text += "\n" + esc(jstr(r.data, "error"));
+        replyHtml(ctx, text);
+        return;
+    }
+    if (nelogin_) {
+        reply(ctx, "A NetEase QR login is already in progress.");
+        return;
+    }
+    IpcResult r = ipc_.post("netease.login.qr", Json::objectOf({}), 30);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    std::string unikey = jstr(r.data, "unikey");
+    std::string png_b64 = jstr(r.data, "qr_png_base64");
+    int64_t expires = jint(r.data, "expires_in_sec");
+    if (expires <= 0) expires = 180;
+    std::string png;
+    if (unikey.empty() || !scram::base64Decode(png_b64, png)) {
+        reply(ctx, "NetEase QR login failed: bad backend response.");
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.data_dir, ec);
+    std::string path = cfg_.data_dir + "/netease-qr.png";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << png;
+    }
+    auto session = std::make_shared<NeloginSession>();
+    session->unikey = unikey;
+    session->chat_id = ctx.message.chat.id;
+    session->user_id = ctx.message.from.id;
+    InlineKeyboard kb = {{InlineButton::callback("Cancel login",
+                                                 "pl:ne:cancel",
+                                                 ButtonStyle::Danger)}};
+    std::string caption =
+        "<b>NetEase QR login</b>\nScan with the NetEase Cloud Music "
+        "app and confirm. Expires in " +
+        std::to_string(expires) + "s.";
+    int64_t msg = replyPhoto(ctx, path, caption, kb, false);
+    if (msg <= 0) {
+        replyHtml(ctx, caption + "\n" + esc(jstr(r.data, "qr_url")));
+        return;
+    }
+    session->message_id = msg;
+    nelogin_ = session;
+    // Poll worker: IPC only; caption edits enqueue to main.
+    workers_.launch([this, session, expires] {
+        auto edit = [this, session](const std::string& text, bool done) {
+            std::lock_guard<std::mutex> lk(work_mu_);
+            pending_work_.push_back([this, session, text, done] {
+                std::string err;
+                tg_.editMessageCaption(session->chat_id,
+                                       session->message_id, text,
+                                       InlineKeyboard{}, &err);
+                if (done && nelogin_ == session) nelogin_.reset();
+            });
+        };
+        int errors = 0;
+        for (int64_t waited = 0; waited < expires + 10; waited++) {
+            if (waitForShutdown(std::chrono::seconds(1)) || session->cancel.load()) return;
+            IpcResult pr = ipc_.post(
+                "netease.login.poll",
+                Json::objectOf({{"unikey", Json(session->unikey)}}), 15);
+            if (!pr.ok) {
+                if (++errors >= 5) {
+                    edit("<b>NetEase QR login failed</b>\n" +
+                             esc(pr.error_message),
+                         true);
+                    return;
+                }
+                continue;
+            }
+            errors = 0;
+            int64_t status = jint(pr.data, "status");
+            std::string nick = jstr(pr.data, "nickname");
+            if (!nick.empty()) session->nickname = nick;
+            if (status == 802) {
+                edit("<b>Scanned</b>" +
+                         (session->nickname.empty()
+                              ? std::string()
+                              : " as " + esc(session->nickname)) +
+                         "\nConfirm the login in the app.",
+                     false);
+            } else if (status == 800) {
+                edit("<b>QR code expired.</b>\nRun /nelogin again.", true);
+                return;
+            } else if (status == 803) {
+                std::string text = "<b>NetEase login successful</b>";
+                if (!session->nickname.empty())
+                    text += "\nAccount: " + esc(session->nickname);
+                if (!jstr(pr.data, "note").empty())
+                    text += "\n" + esc(jstr(pr.data, "note"));
+                edit(text, true);
+                return;
+            } else if (waited % 15 == 14) {
+                edit("<b>NetEase QR login</b>\nWaiting for scan… " +
+                         std::to_string(expires - waited) + "s left.",
+                     false);
+            }
+        }
+        edit("<b>QR code expired.</b>\nRun /nelogin again.", true);
+    });
+}
+
+void Dispatcher::cbNelogin(const TgCallbackQuery& cq,
+                           const std::vector<std::string>& parts) {
+    if (!isSudo(cq.from.id) || parts.size() < 3 || parts[2] != "cancel") {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    if (nelogin_) {
+        nelogin_->cancel.store(true);
+        nelogin_.reset();
+    }
+    answerCb(cq, "NetEase login cancelled.");
+    if (cq.has_message) {
+        std::string err;
+        tg_.editMessageCaption(cq.chat_id, cq.message_id,
+                               "<b>NetEase QR login cancelled.</b>",
+                               InlineKeyboard{}, &err);
+    }
+}
+
+// Item 12: /setcachechat [chat-id|@username|off] (Music163 app.go).
+void Dispatcher::onSetCacheChat(const CommandContext& ctx) {
+    std::string arg = trim(ctx.args);
+    int64_t target = 0;
+    bool have_target = false;
+    if (arg.empty()) {
+        if (isGroup(ctx)) {
+            target = ctx.message.chat.id;
+            have_target = true;
+        } else {
+            IpcResult r = ipc_.post("cache.chat.get",
+                                    Json::objectOf({}), 10);
+            int64_t cur = r.ok ? jint(r.data, "cache_chat_id") : 0;
+            replyHtml(ctx,
+                      "<b>Cache chat</b>\nCurrent: " +
+                          (cur == 0 ? std::string("unset (inline "
+                                                  "pre-uploads go to "
+                                                  "the requester DM)")
+                                    : "<code>" + std::to_string(cur) +
+                                          "</code>") +
+                          "\nRun <code>/setcachechat</code> in a group, "
+                          "or <code>/setcachechat &lt;chat-id&gt;</code>, "
+                          "<code>/setcachechat off</code> to clear.");
+            return;
+        }
+    } else if (lowerStr(arg) == "off" || lowerStr(arg) == "clear" ||
+               arg == "0") {
+        target = 0;
+        have_target = true;
+    } else {
+        target = tg_.getChatId(arg);
+        have_target = target != 0;
+        if (!have_target) {
+            reply(ctx, "Could not resolve chat: " + arg);
+            return;
+        }
+    }
+    if (!have_target) return;
+    IpcResult r = ipc_.post(
+        "cache.chat.set",
+        Json::objectOf({{"chat_id", Json(target)}}), 10);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    reply(ctx, target == 0
+                   ? "Cache chat cleared. Inline pre-uploads go to "
+                     "the requester DM."
+                   : "Cache chat set to " + std::to_string(target) + ".");
+}
+
+// Item 14: /library [query] browse + tag preview buttons.
+void Dispatcher::onLibrary(const CommandContext& ctx) {
+    IpcResult r = ipc_.post(
+        "library.browse",
+        Json::objectOf({{"query", Json(trim(ctx.args))},
+                        {"limit", Json(int64_t{20})}}),
+        15);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    const Json* albums = r.data.find("albums");
+    const Json* tracks = r.data.find("tracks");
+    std::string text = "<b>Library</b>";
+    if (albums && albums->size() > 0) {
+        text += "\n\n<b>Albums</b>";
+        size_t shown = 0;
+        for (const auto& a : albums->asArray()) {
+            if (shown++ >= 10) break;
+            text += "\n• " + esc(jstr(a, "artist")) + " — " +
+                    esc(jstr(a, "album")) + " (" +
+                    std::to_string(jint(a, "tracks")) + ")";
+        }
+    }
+    InlineKeyboard kb;
+    if (tracks && tracks->size() > 0) {
+        text += "\n\n<b>Tracks</b>";
+        size_t shown = 0;
+        for (const auto& t : tracks->asArray()) {
+            if (shown++ >= 20) break;
+            text += "\n• " + esc(jstr(t, "artist")) + " — " +
+                    esc(jstr(t, "title"));
+            if (!jstr(t, "album").empty())
+                text += " · " + esc(jstr(t, "album"));
+            if (kb.size() < 5 && !jstr(t, "id").empty())
+                kb.push_back({InlineButton::callback(
+                    "Tags: " + jstr(t, "title").substr(0, 24),
+                    "pl:lib:tags:" + mintTrackToken(jstr(t, "id")),
+                    ButtonStyle::Primary)});
+        }
+    } else {
+        text += "\nNo library tracks matched.";
+    }
+    replyKb(ctx, text, kb);
+}
+
+namespace {
+std::string previewText(const Json& d, const std::string& kind) {
+    std::string text = "<b>" +
+                       std::string(kind == "retag" ? "Retag" : "Maintain") +
+                       " preview</b>\nFiles to change: " +
+                       std::to_string(jint(d, "count")) +
+                       "\nUnsupported containers: " +
+                       std::to_string(jint(d, "unsupported"));
+    const Json* files = d.find("files");
+    if (files) {
+        size_t shown = 0;
+        for (const auto& f : files->asArray()) {
+            if (shown++ >= 8) {
+                text += "\n…";
+                break;
+            }
+            text += "\n• " + esc(jstr(f, "title"));
+            const Json* changes = f.find("changes");
+            if (changes && changes->size() > 0) {
+                text += " (";
+                bool first = true;
+                for (const auto& c : changes->asArray()) {
+                    if (!first) text += ", ";
+                    text += esc(c.asString());
+                    first = false;
+                }
+                text += ")";
+            }
+        }
+    }
+    text += "\nPreview expires in 2 hours. Apply writes exactly "
+            "these values; changed files refuse the apply.";
+    return text;
+}
+}  // namespace
+
+void Dispatcher::onMaintain(const CommandContext& ctx) {
+    IpcResult r = ipc_.post(
+        "library.maintain.preview",
+        Json::objectOf(
+            {{"query", Json(trim(ctx.args))},
+             {"scope", Json(std::to_string(ctx.message.from.id))}}),
+        30);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    std::string pid = jstr(r.data, "preview_id");
+    InlineKeyboard kb = {
+        {InlineButton::callback("Apply maintain",
+                                "pl:lib:maintain:" + pid,
+                                ButtonStyle::Success),
+         InlineButton::callback("Stop", "pl:lib:stop:" + pid,
+                                ButtonStyle::Danger)}};
+    replyKb(ctx, previewText(r.data, "maintain"), kb);
+}
+
+void Dispatcher::onRetag(const CommandContext& ctx) {
+    IpcResult r = ipc_.post(
+        "library.retag.preview",
+        Json::objectOf(
+            {{"query", Json(trim(ctx.args))},
+             {"scope", Json(std::to_string(ctx.message.from.id))}}),
+        30);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    std::string pid = jstr(r.data, "preview_id");
+    InlineKeyboard kb = {
+        {InlineButton::callback("Apply retag", "pl:lib:retag:" + pid,
+                                ButtonStyle::Success),
+         InlineButton::callback("Stop", "pl:lib:stop:" + pid,
+                                ButtonStyle::Danger)}};
+    replyKb(ctx, previewText(r.data, "retag"), kb);
+}
+
+void Dispatcher::cbLib(const TgCallbackQuery& cq,
+                       const std::vector<std::string>& parts) {
+    if (parts.size() < 4) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    const std::string& verb = parts[2];
+    const std::string& arg = parts[3];
+    if (verb == "tags") {
+        std::string track_id = arg;
+        if (auto mapped = store_.get("deltok:" + arg)) track_id = *mapped;
+        IpcResult r = ipc_.post(
+            "library.tags",
+            Json::objectOf({{"id", Json(track_id)}}), 15);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        answerCb(cq, "");
+        const Json* tags = r.data.find("tags");
+        const Json* proposed = r.data.find("proposed");
+        auto line = [&](const char* label, const char* key) {
+            std::string cur = tags ? jstr(*tags, key) : "";
+            std::string prop = proposed ? jstr(*proposed, key) : "";
+            std::string out = "\n" + std::string(label) + ": " +
+                              esc(cur.empty() ? "—" : cur);
+            if (!prop.empty() && prop != cur)
+                out += " → " + esc(prop);
+            return out;
+        };
+        bool writable = r.data.find("writable") &&
+                        r.data.find("writable")->asBool();
+        std::string text = "<b>Tags</b>" + line("Title", "title") +
+                           line("Artist", "artist") +
+                           line("Album", "album") +
+                           line("Genre", "genre") +
+                           line("Track", "track") +
+                           line("Year", "year") +
+                           (writable ? "" : "\nTag writing unsupported "
+                                            "for this container "
+                                            "(mp3/flac only).");
+        std::string err;
+        tg_.sendMessageHtml(cq.chat_id, text, InlineKeyboard{}, 0, &err);
+        return;
+    }
+    if (!isSudo(cq.from.id)) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    std::string scope = std::to_string(cq.from.id);
+    if (verb == "stop") {
+        IpcResult r = ipc_.post(
+            "library.retag.stop",
+            Json::objectOf({{"preview_id", Json(arg)},
+                            {"scope", Json(scope)}}),
+            15);
+        answerCb(cq, r.ok ? "Preview dropped." : r.error_message, !r.ok);
+        if (r.ok) editCbCard(cq, "Preview dropped.", InlineKeyboard{});
+        return;
+    }
+    if (verb == "maintain" || verb == "retag") {
+        IpcResult r = ipc_.post(
+            verb == "maintain" ? "library.maintain.apply"
+                               : "library.retag.apply",
+            Json::objectOf({{"preview_id", Json(arg)},
+                            {"scope", Json(scope)}}),
+            60);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        std::string text = "<b>" +
+                           std::string(verb == "retag" ? "Retag"
+                                                       : "Maintain") +
+                           " applied</b>\nApplied: " +
+                           std::to_string(jint(r.data, "applied")) +
+                           "\nSkipped unsupported: " +
+                           std::to_string(jint(r.data,
+                                               "skipped_unsupported"));
+        const Json* failures = r.data.find("failures");
+        if (failures && failures->size() > 0) {
+            text += "\nFailures:";
+            for (const auto& f : failures->asArray())
+                text += "\n• " + esc(f.asString());
+        }
+        answerCb(cq, "Applied.");
+        editCbCard(cq, text, InlineKeyboard{});
+        return;
+    }
+    answerCb(cq, ui_texts::kToastUnknownAction, true);
+}
+
+// Item 15: /resolve <url> cross-service canonicalisation.
+void Dispatcher::onResolve(const CommandContext& ctx) {
+    std::string url = trim(ctx.args);
+    if (url.empty()) {
+        replyHtml(ctx,
+                  "<b>Resolve</b>\n<code>/resolve &lt;url&gt;</code> — "
+                  "Apple Music, Spotify, Tidal, Shazam, YouTube or "
+                  "Deezer link to its canonical Deezer match.");
+        return;
+    }
+    IpcResult r = ipc_.post("link.resolve",
+                            Json::objectOf({{"url", Json(url)}}), 30);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    std::string text = "<b>Resolved</b>\n" + esc(jstr(r.data, "artist")) +
+                       " — " + esc(jstr(r.data, "title")) +
+                       "\nSource: " + esc(jstr(r.data, "source")) +
+                       " · " + esc(jstr(r.data, "kind"));
+    InlineKeyboard kb;
+    if (!jstr(r.data, "deezer_url").empty()) {
+        text += "\nDeezer: " + esc(jstr(r.data, "deezer_url"));
+        kb.push_back({InlineButton::link("Open on Deezer",
+                                         jstr(r.data, "deezer_url"))});
+    }
+    replyKb(ctx, text, kb);
+}
+
+// Item 16: /upload status + pending, /import manual match.
+void Dispatcher::onUpload(const CommandContext& ctx) {
+    IpcResult st = ipc_.post("upload.status", Json::objectOf({}), 15);
+    IpcResult pend = ipc_.post("upload.pending", Json::objectOf({}), 15);
+    if (!st.ok) {
+        reply(ctx, st.error_message);
+        return;
+    }
+    bool web = st.data.find("web_upload") &&
+               st.data.find("web_upload")->asBool();
+    std::string text =
+        "<b>Upload intake</b>\nDrop folder: <code>" +
+        esc(jstr(st.data, "upload_dir")) + "</code>\nLibrary: <code>" +
+        esc(jstr(st.data, "library_dir")) + "</code>\nPending: " +
+        std::to_string(jint(st.data, "pending")) +
+        "\nWeb upload: " + (web ? "enabled" : "loopback only");
+    InlineKeyboard kb;
+    const Json* pending = pend.ok ? pend.data.find("pending") : nullptr;
+    if (pending) {
+        for (const auto& p : pending->asArray()) {
+            const Json* audio = p.find("audio");
+            text += "\n• <code>" + esc(jstr(p, "id")) + "</code> " +
+                    esc(jstr(p, "name")) + " (" +
+                    std::to_string(audio ? audio->size() : 0) +
+                    " audio)";
+            if (kb.size() < 5) {
+                std::string id = jstr(p, "id");
+                kb.push_back(
+                    {InlineButton::callback("Keep " + id.substr(0, 12),
+                                            "pl:up:keep:" + id,
+                                            ButtonStyle::Primary),
+                     InlineButton::callback("Identify",
+                                            "pl:up:identify:" + id,
+                                            ButtonStyle::Success),
+                     InlineButton::callback("Reject",
+                                            "pl:up:reject:" + id,
+                                            ButtonStyle::Danger)});
+            }
+        }
+    }
+    replyKb(ctx, text, kb);
+}
+
+void Dispatcher::onImport(const CommandContext& ctx) {
+    auto words = splitArgs(ctx.args);
+    if (words.size() < 2) {
+        replyHtml(ctx,
+                  "<b>Import</b>\n<code>/import &lt;pending-id&gt; "
+                  "&lt;streaming-url|deezer-album-id&gt;</code>");
+        return;
+    }
+    IpcResult r = ipc_.post(
+        "upload.import",
+        Json::objectOf({{"id", Json(words[0])}, {"url", Json(words[1])}}),
+        120);
+    if (!r.ok) {
+        reply(ctx, r.error_message);
+        return;
+    }
+    replyHtml(ctx, "<b>Imported</b>\n" + esc(jstr(r.data, "artist")) +
+                       " — " + esc(jstr(r.data, "album")) + "\n" +
+                       std::to_string(jint(r.data, "imported")) +
+                       " track(s) filed.");
+}
+
+void Dispatcher::cbUpload(const TgCallbackQuery& cq,
+                          const std::vector<std::string>& parts) {
+    if (!isSudo(cq.from.id) || parts.size() < 4) {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    const std::string& verb = parts[2];
+    const std::string& id = parts[3];
+    std::string action;
+    if (verb == "keep") action = "upload.keep";
+    else if (verb == "identify") action = "upload.identify";
+    else if (verb == "reject") action = "upload.reject";
+    else {
+        answerCb(cq, ui_texts::kToastUnknownAction, true);
+        return;
+    }
+    IpcResult r = ipc_.post(action,
+                            Json::objectOf({{"id", Json(id)}}), 120);
+    if (!r.ok) {
+        answerCb(cq, r.error_message, true);
+        return;
+    }
+    std::string text;
+    if (verb == "reject") {
+        text = "Upload rejected.";
+    } else {
+        text = "<b>Imported</b>\n" + esc(jstr(r.data, "artist")) +
+               " — " + esc(jstr(r.data, "album")) + "\n" +
+               std::to_string(jint(r.data, "imported")) +
+               " track(s) filed.";
+    }
+    answerCb(cq, verb == "reject" ? "Rejected." : "Imported.");
+    editCbCard(cq, text, InlineKeyboard{});
+}
+
+// --- Live voice (unification step 3) ----------------------------------------
+// /live + /tem over the backend livevoice.* actions: Gemini Live
+// in the voice chat, arbiter vs music, 30 voice templates,
+// dual transport (live-token primary, API-key fallback). The
+// status card is rich_ui::liveVoiceStatusCard (LIVE badge only
+// when running); persona/transport picks are settingsCard tables
+// with styled buttons, selected clearly marked. Callback edits
+// use the classic equivalent (no rich-edit sender exists yet);
+// the content and keyboard are identical.
+
+namespace {
+
+std::string liveStr(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v ? v->asString() : "";
+}
+bool liveBool(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v && v->asBool();
+}
+int64_t liveInt(const Json& data, const char* key) {
+    const Json* v = data.find(key);
+    return v ? v->asInt() : 0;
+}
+std::string liveCb(const std::string& verb, int64_t chat_id,
+                   const std::string& arg = "") {
+    std::string out = "pl:live:" + verb + ":" + std::to_string(chat_id);
+    if (!arg.empty()) out += ":" + arg;
+    return out;
+}
+const char* kLiveUsage =
+    "<b>Live Voice</b>\n"
+    "• <code>/live join</code> — start AI voice in the voice chat\n"
+    "• <code>/live stop</code> — stop AI voice (music resumes)\n"
+    "• <code>/live status</code> — state, transport, voice, participants\n"
+    "• <code>/live persona [1-30 | voice name]</code> — pick a voice\n"
+    "• <code>/live persona custom &lt;text&gt;</code> — custom persona\n"
+    "• <code>/live transport [auto|token|apikey]</code> — transport pick\n"
+    "• <code>/tem [1-30]</code> — voice templates";
+
+}  // namespace
+
+IpcResult Dispatcher::liveCall(const std::string& action, int64_t chat_id,
+                               const Json& extra) {
+    Json body = Json::objectOf({{"chat_id", Json(chat_id)}});
+    if (extra.isObject())
+        for (const auto& [k, v] : extra.asObject()) body.set(k, v);
+    return ipc_.post(action, body, 30);
+}
+
+std::string Dispatcher::liveStatusHtml(const Json& data) {
+    bool running = liveBool(data, "running");
+    std::string out = running ? "<b>Live Voice — running</b>\n"
+                              : "<b>Live Voice — idle</b>\n";
+    auto line = [&](const std::string& label, const std::string& value) {
+        if (!value.empty())
+            out += "<b>" + label + ":</b> " + ui_texts::htmlEscape(value) +
+                   "\n";
+    };
+    line("State", liveStr(data, "state"));
+    if (!liveBool(data, "configured"))
+        out += "<b>Configured:</b> no — set GEMINI_LIVE_TOKEN_URL or "
+               "GEMINI_API_KEY on the backend\n";
+    std::string transport = liveStr(data, "transport_configured");
+    std::string active = liveStr(data, "transport_active");
+    line("Transport", active.empty() ? transport
+                                     : transport + " (active: " + active + ")");
+    line("Model", liveStr(data, "model"));
+    std::string voice = liveStr(data, "voice");
+    std::string label = liveStr(data, "template_label");
+    int64_t idx = liveInt(data, "template_index");
+    line("Voice", voice + (label.empty() ? "" : " (" + label + ")") +
+                      (idx > 0 ? " #" + std::to_string(idx) : "") +
+                      (liveBool(data, "persona_custom") ? ", custom persona"
+                                                        : ""));
+    std::string who;
+    if (const Json* parts = data.find("participants"))
+        for (const auto& p : parts->asArray()) {
+            if (!who.empty()) who += ", ";
+            who += p.asString();
+        }
+    line("In call", who.empty() ? "—" : who);
+    line("Speaker", liveStr(data, "speaker"));
+    line("Music", liveStr(data, "music_state"));
+    line("Last error", liveStr(data, "last_error"));
+    if (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
+InlineKeyboard Dispatcher::liveStatusKeyboard(int64_t chat_id, bool running) {
+    InlineKeyboard kb;
+    if (running) {
+        kb.push_back({InlineButton::callback("Stop Live",
+                                             liveCb("stop", chat_id),
+                                             ButtonStyle::Danger),
+                      InlineButton::callback("Refresh",
+                                             liveCb("status", chat_id),
+                                             ButtonStyle::Primary)});
+    } else {
+        kb.push_back({InlineButton::callback("Join Live",
+                                             liveCb("join", chat_id),
+                                             ButtonStyle::Success),
+                      InlineButton::callback("Refresh",
+                                             liveCb("status", chat_id),
+                                             ButtonStyle::Primary)});
+    }
+    kb.push_back({InlineButton::callback("Persona / Voice",
+                                         liveCb("persona", chat_id),
+                                         ButtonStyle::Primary),
+                  InlineButton::callback("Transport",
+                                         liveCb("transport", chat_id),
+                                         ButtonStyle::Default)});
+    return kb;
+}
+
+rich_ui::RichCard Dispatcher::liveStatusCard(int64_t chat_id,
+                                             const Json& data) {
+    std::vector<std::string> participants;
+    if (const Json* parts = data.find("participants"))
+        for (const auto& p : parts->asArray())
+            participants.push_back(p.asString());
+    std::string transport = liveStr(data, "transport_configured");
+    std::string active = liveStr(data, "transport_active");
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Transport",
+         active.empty() ? transport : transport + " (active: " + active + ")"},
+        {"Template",
+         liveStr(data, "template_label") + " #" +
+             std::to_string(liveInt(data, "template_index"))},
+        {"Speaker", liveStr(data, "speaker")},
+        {"Music", liveStr(data, "music_state")},
+        {"Configured", liveBool(data, "configured") ? "yes" : "no"},
+        {"Last error", liveStr(data, "last_error")},
+    };
+    rich_ui::RichCard card = rich_ui::liveVoiceStatusCard(
+        liveBool(data, "running"), participants, liveStr(data, "model"),
+        liveStr(data, "voice"), liveStatusHtml(data), rows);
+    card.keyboard = liveStatusKeyboard(chat_id, liveBool(data, "running"));
+    return card;
+}
+
+rich_ui::RichCard Dispatcher::livePersonaCard(int64_t chat_id,
+                                              const Json& data) {
+    std::string classic = "<b>Live Voice — Persona / Voice</b>\n";
+    classic += "<b>Current:</b> " +
+               ui_texts::htmlEscape(liveStr(data, "voice")) + " (" +
+               ui_texts::htmlEscape(liveStr(data, "template_label")) +
+               ") #" + std::to_string(liveInt(data, "template_index")) +
+               (liveBool(data, "persona_custom") ? ", custom persona" : "") +
+               "\n";
+    if (liveStr(data, "applies") == "next_join")
+        classic += "<i>Applies on the next /live join.</i>\n";
+    InlineKeyboard kb;
+    std::vector<InlineButton> row;
+    if (const Json* templates = data.find("templates")) {
+        for (const auto& t : templates->asArray()) {
+            int64_t idx = liveInt(t, "index");
+            std::string voice = liveStr(t, "voice");
+            bool selected = liveBool(t, "selected");
+            classic += std::to_string(idx) + ". " +
+                       ui_texts::htmlEscape(voice) + " (" +
+                       ui_texts::htmlEscape(liveStr(t, "label")) + ", " +
+                       ui_texts::htmlEscape(liveStr(t, "gender")) + ")" +
+                       (selected ? " ✓" : "") + "\n";
+            row.push_back(InlineButton::callback(
+                (selected ? "✓ " : "") + std::to_string(idx) + " " + voice,
+                liveCb("pick", chat_id, std::to_string(idx)),
+                selected ? ButtonStyle::Success : ButtonStyle::Default));
+            if (row.size() == 3) {
+                kb.push_back(row);
+                row.clear();
+            }
+        }
+    }
+    if (!row.empty()) kb.push_back(row);
+    kb.push_back({InlineButton::callback("Back to Live",
+                                         liveCb("status", chat_id),
+                                         ButtonStyle::Primary)});
+    if (!classic.empty() && classic.back() == '\n') classic.pop_back();
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Current", liveStr(data, "voice") + " (" +
+                        liveStr(data, "template_label") + ") #" +
+                        std::to_string(liveInt(data, "template_index"))},
+        {"Custom persona", liveBool(data, "persona_custom") ? "yes" : "no"},
+        {"Applies", liveStr(data, "applies") == "next_join"
+                        ? "next /live join"
+                        : "now"},
+    };
+    return rich_ui::settingsCard("Live Voice — Persona / Voice", rows,
+                                 "30 Gemini prebuilt voices, one shared "
+                                 "Hindi persona. Tap a voice to pick it.",
+                                 kb, classic);
+}
+
+rich_ui::RichCard Dispatcher::liveTransportCard(int64_t chat_id,
+                                                const Json& data) {
+    std::string pref = liveStr(data, "transport_configured");
+    std::string classic = "<b>Live Voice — Transport</b>\n";
+    classic += "<b>Preference:</b> " + ui_texts::htmlEscape(pref) + "\n";
+    classic += "<b>Active:</b> " +
+               ui_texts::htmlEscape(liveStr(data, "transport_active")) +
+               "\n";
+    classic += "<b>Live-token leg:</b> " +
+               std::string(liveBool(data, "token_configured")
+                               ? "configured"
+                               : "not configured (GEMINI_LIVE_TOKEN_URL)") +
+               "\n";
+    classic += "<b>API-key leg:</b> " +
+               std::string(liveBool(data, "apikey_configured")
+                               ? "configured"
+                               : "not configured (GEMINI_API_KEY)") +
+               "\n";
+    classic += "<b>Model:</b> " + ui_texts::htmlEscape(liveStr(data, "model")) +
+               "\n<i>Applies on the next /live join. A quota failure "
+               "retries the other transport once.</i>";
+    auto pick = [&](const std::string& label, const std::string& value) {
+        bool selected = pref == value;
+        return InlineButton::callback(
+            (selected ? "✓ " : "") + label, liveCb("tset", chat_id, value),
+            selected ? ButtonStyle::Success : ButtonStyle::Default);
+    };
+    InlineKeyboard kb = {
+        {pick("Auto", "auto"), pick("Live token", "token"),
+         pick("API key", "apikey")},
+        {InlineButton::callback("Back to Live", liveCb("status", chat_id),
+                                ButtonStyle::Primary)},
+    };
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"Preference", pref},
+        {"Active", liveStr(data, "transport_active")},
+        {"Live-token leg",
+         liveBool(data, "token_configured") ? "configured" : "not configured"},
+        {"API-key leg",
+         liveBool(data, "apikey_configured") ? "configured" : "not configured"},
+        {"Model", liveStr(data, "model")},
+    };
+    return rich_ui::settingsCard(
+        "Live Voice — Transport", rows,
+        "Auto prefers the ephemeral live-token transport and falls "
+        "back to the API key. A quota failure retries the other "
+        "transport once.",
+        kb, classic);
+}
+
+bool Dispatcher::replyLiveStatus(const CommandContext& ctx, int64_t chat_id,
+                                 const IpcResult& r) {
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, liveStatusCard(chat_id, r.data));
+    return true;
+}
+
+bool Dispatcher::replyLivePersona(const CommandContext& ctx, int64_t chat_id) {
+    IpcResult r = liveCall("livevoice.persona", chat_id);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, livePersonaCard(chat_id, r.data));
+    return true;
+}
+
+bool Dispatcher::replyLiveTransport(const CommandContext& ctx,
+                                    int64_t chat_id, const IpcResult& r) {
+    if (!r.ok) {
+        replyError(ctx, r);
+        return false;
+    }
+    replyRich(ctx, liveTransportCard(chat_id, r.data));
+    return true;
+}
+
+void Dispatcher::onLive(const CommandContext& ctx) {
+    int64_t chat = vcTarget(ctx);
+    std::vector<std::string> words = splitArgs(ctx.args);
+    std::string verb = words.empty() ? "status" : lowerStr(words[0]);
+    if (verb == "status") {
+        replyLiveStatus(ctx, chat, liveCall("livevoice.status", chat));
+        return;
+    }
+    if (verb == "join" || verb == "start" || verb == "on") {
+        if (!canManageVc(ctx)) return;
+        replyLiveStatus(ctx, chat, liveCall("livevoice.join", chat));
+        return;
+    }
+    if (verb == "stop" || verb == "leave" || verb == "off") {
+        if (!canManageVc(ctx)) return;
+        replyLiveStatus(ctx, chat, liveCall("livevoice.leave", chat));
+        return;
+    }
+    if (verb == "persona" || verb == "voice" || verb == "tem") {
+        if (words.size() < 2) {
+            replyLivePersona(ctx, chat);
+            return;
+        }
+        if (!canManageVc(ctx)) return;
+        std::string arg = lowerStr(words[1]);
+        if (arg == "custom" || arg == "clear") {
+            std::string text;
+            if (arg == "custom") {
+                // Everything after "/live persona custom".
+                std::string raw = trim(ctx.args);
+                size_t pos = raw.find(words[1]);
+                text = pos == std::string::npos
+                           ? ""
+                           : trim(raw.substr(pos + words[1].size()));
+                if (text.empty()) {
+                    replyHtml(ctx, "Usage: <code>/live persona custom "
+                                   "&lt;text&gt;</code>");
+                    return;
+                }
+            }
+            IpcResult r = liveCall(
+                "livevoice.persona", chat,
+                Json::objectOf({{"persona", Json(text)}}));
+            if (!r.ok) {
+                replyError(ctx, r);
+                return;
+            }
+            replyRich(ctx, livePersonaCard(chat, r.data));
+            return;
+        }
+        // Number or voice name: resolve a name against the
+        // backend's template list (no second copy of the table).
+        int64_t index = 0;
+        try {
+            size_t used = 0;
+            index = std::stoll(words[1], &used);
+            if (used != words[1].size()) index = 0;
+        } catch (...) {
+            index = 0;
+        }
+        if (index == 0) {
+            IpcResult list = liveCall("livevoice.persona", chat);
+            if (!list.ok) {
+                replyError(ctx, list);
+                return;
+            }
+            if (const Json* templates = list.data.find("templates"))
+                for (const auto& t : templates->asArray())
+                    if (lowerStr(liveStr(t, "voice")) == arg ||
+                        lowerStr(liveStr(t, "label")) == arg) {
+                        index = liveInt(t, "index");
+                        break;
+                    }
+            if (index == 0) {
+                replyHtml(ctx, "Unknown voice <code>" +
+                                   ui_texts::htmlEscape(words[1]) +
+                                   "</code>. Use /tem to see the 30 voices.");
+                return;
+            }
+        }
+        IpcResult r = liveCall(
+            "livevoice.persona", chat,
+            Json::objectOf({{"template_index", Json(index)}}));
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        replyRich(ctx, livePersonaCard(chat, r.data));
+        return;
+    }
+    if (verb == "transport") {
+        if (words.size() < 2) {
+            replyLiveTransport(ctx, chat,
+                               liveCall("livevoice.transport", chat));
+            return;
+        }
+        if (!canManageVc(ctx)) return;
+        std::string value = lowerStr(words[1]);
+        if (value == "api-key" || value == "api_key" || value == "key")
+            value = "apikey";
+        if (value != "auto" && value != "token" && value != "apikey") {
+            replyHtml(ctx, "Usage: <code>/live transport "
+                           "[auto|token|apikey]</code>");
+            return;
+        }
+        replyLiveTransport(
+            ctx, chat,
+            liveCall("livevoice.transport", chat,
+                     Json::objectOf({{"transport", Json(value)}})));
+        return;
+    }
+    replyHtml(ctx, kLiveUsage);
+}
+
+void Dispatcher::onTem(const CommandContext& ctx) {
+    // /tem is the Parlay template command: list, or pick by
+    // number/name. Same surface as /live persona.
+    CommandContext sub = ctx;
+    sub.args = "persona" + (trim(ctx.args).empty() ? "" : " " + trim(ctx.args));
+    onLive(sub);
+}
+
+void Dispatcher::cbLive(const TgCallbackQuery& cq,
+                        const std::vector<std::string>& parts) {
+    if (parts.size() < 4) {
+        answerCb(cq, "🖐️", false);
+        return;
+    }
+    const std::string& verb = parts[2];
+    int64_t chat = 0;
+    try {
+        chat = std::stoll(parts[3]);
+    } catch (...) {
+        answerCb(cq, "🖐️", false);
+        return;
+    }
+    bool mutation = verb == "join" || verb == "stop" || verb == "pick" ||
+                    verb == "tset";
+    if (mutation && !callbackCanControl(chat, cq.from.id)) {
+        answerCb(cq, "You aren't allowed to control live voice here.", true);
+        return;
+    }
+    auto render = [&](const rich_ui::RichCard& card, const std::string& toast) {
+        if (!editCbCard(cq, card.classic_html, card.keyboard)) {
+            std::string err;
+            tg_.sendMessageHtml(chat, card.classic_html, card.keyboard, 0,
+                                &err);
+        }
+        if (!toast.empty()) answerCb(cq, toast);
+    };
+    if (verb == "join" || verb == "stop" || verb == "status") {
+        std::string action = verb == "join"    ? "livevoice.join"
+                             : verb == "stop"  ? "livevoice.leave"
+                                               : "livevoice.status";
+        IpcResult r = liveCall(action, chat);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(liveStatusCard(chat, r.data),
+               verb == "join"    ? "Live voice joining"
+               : verb == "stop"  ? "Live voice stopped"
+                                 : "");
+        return;
+    }
+    if (verb == "persona" || verb == "pick") {
+        Json extra;
+        if (verb == "pick") {
+            if (parts.size() < 5) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            int64_t index = 0;
+            try {
+                index = std::stoll(parts[4]);
+            } catch (...) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            extra = Json::objectOf({{"template_index", Json(index)}});
+        }
+        IpcResult r = liveCall("livevoice.persona", chat, extra);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(livePersonaCard(chat, r.data),
+               verb == "pick"
+                   ? (liveStr(r.data, "applies") == "next_join"
+                          ? "Voice picked — applies on next /live join"
+                          : "Voice picked")
+                   : "");
+        return;
+    }
+    if (verb == "transport" || verb == "tset") {
+        Json extra;
+        if (verb == "tset") {
+            if (parts.size() < 5) {
+                answerCb(cq, "🖐️", false);
+                return;
+            }
+            extra = Json::objectOf({{"transport", Json(parts[4])}});
+        }
+        IpcResult r = liveCall("livevoice.transport", chat, extra);
+        if (!r.ok) {
+            answerCb(cq, r.error_message, true);
+            return;
+        }
+        render(liveTransportCard(chat, r.data),
+               verb == "tset" ? "Transport picked — applies on next join"
+                              : "");
+        return;
+    }
+    answerCb(cq, "🖐️", false);
+}
+
+void Dispatcher::onAssistantUpdate(const Json& upd) {
+    const Json* type = upd.find("@type");
+    if (!type || type->asString() != "updateGroupCallParticipant") return;
+    const Json* gcid = upd.find("group_call_id");
+    const Json* participant = upd.find("participant");
+    if (!gcid || !participant) return;
+    auto chat_it = group_call_chats_.find(
+        static_cast<int32_t>(gcid->asInt()));
+    if (chat_it == group_call_chats_.end()) return;
+    int64_t chat = chat_it->second;
+    if (liveBool(*participant, "is_current_user")) return;
+    int64_t user_id = 0;
+    if (const Json* sender = participant->find("participant_id")) {
+        if (const Json* uid = sender->find("user_id"))
+            user_id = uid->asInt();
+        else if (const Json* cid = sender->find("chat_id"))
+            user_id = cid->asInt();
+    }
+    if (user_id == 0) return;
+    // TDLib: empty order = the participant left the call.
+    std::string action =
+        liveStr(*participant, "order").empty() ? "left" : "joined";
+    std::string name;
+    auto name_it = live_user_names_.find(user_id);
+    if (name_it != live_user_names_.end()) {
+        name = name_it->second;
+    } else if (user_id > 0) {
+        name = tg_.getUserMention(user_id);
+        // Strip a trailing " (@username)": the model context and
+        // roster want the plain display name.
+        size_t paren = name.rfind(" (@");
+        if (paren != std::string::npos && !name.empty() &&
+            name.back() == ')')
+            name = name.substr(0, paren);
+        live_user_names_[user_id] = name;
+    }
+    Json body = Json::objectOf({
+        {"user_id", Json(user_id)},
+        {"name", Json(name)},
+        {"audio_source_id", Json(liveInt(*participant, "audio_source_id"))},
+        {"action", Json(action)},
+        {"is_speaking", Json(liveBool(*participant, "is_speaking"))},
+    });
+    IpcResult r = liveCall("livevoice.participant", chat, body);
+    if (!r.ok)
+        std::cerr << "[live] participant feed chat " << chat
+                  << " failed: " << r.error_message << "\n";
+}
+
+// --- Step 4: listen rooms companion surface (Parlay bot.py) --------------
+// /room [duration] creates a personal room (reply invites that user);
+// in a group it opens/ensures the group room bound to the voice
+// chat. /rooms lists the caller's rooms. Buttons are opaque
+// owner-bound p:<token> callbacks (activate_room / control /
+// reentry, plus join_room / leave_room for the rich room card);
+// inline query "room" offers a confirm-to-create article. The
+// backend (listenroom.*) is the authority; the core only verifies
+// Telegram facts live and renders rich cards.
+
+namespace {
+
+bool parseRoomDuration(const std::string& text, int64_t& seconds_out) {
+    // Parlay parse_duration: one value in s/m/h, 5m..24h.
+    if (text.empty()) {
+        seconds_out = 7200;
+        return true;
+    }
+    char unit = text.back();
+    int64_t mult = 0;
+    if (unit == 's' || unit == 'S') mult = 1;
+    else if (unit == 'm' || unit == 'M') mult = 60;
+    else if (unit == 'h' || unit == 'H') mult = 3600;
+    else return false;
+    std::string digits = text.substr(0, text.size() - 1);
+    if (digits.empty()) return false;
+    for (char c : digits)
+        if (c < '0' || c > '9') return false;
+    int64_t amount = 0;
+    try {
+        amount = std::stoll(digits);
+    } catch (...) {
+        return false;
+    }
+    seconds_out = amount * mult;
+    return seconds_out >= 300 && seconds_out <= 86400;
+}
+
+std::string roomDurationText(int64_t seconds) {
+    if (seconds % 3600 == 0) return std::to_string(seconds / 3600) + " hour(s)";
+    if (seconds % 60 == 0) return std::to_string(seconds / 60) + " minute(s)";
+    return std::to_string(seconds) + " second(s)";
+}
+
+const Json* jsonField(const Json& obj, const std::string& key) {
+    return obj.find(key);
+}
+std::string jsonStr(const Json& obj, const std::string& key) {
+    const Json* v = obj.find(key);
+    return v ? v->asString() : "";
+}
+int64_t jsonInt(const Json& obj, const std::string& key) {
+    const Json* v = obj.find(key);
+    return v ? v->asInt() : 0;
+}
+
+}  // namespace
+
+std::string Dispatcher::listenRoomCallback(int64_t owner_id,
+                                           const std::string& kind,
+                                           const Json& payload) {
+    Json body = Json::objectOf({{"owner_id", Json(owner_id)},
+                                {"kind", Json(kind)},
+                                {"payload", payload}});
+    IpcResult r = ipc_.post("listenroom.callback_create", body, 10);
+    if (!r.ok) return "";
+    return jsonStr(r.data, "callback_data");
+}
+
+std::string Dispatcher::roomUrlFor(const Json& data,
+                                   const std::string& room_id) {
+    std::string url = jsonStr(data, "room_url");
+    if (!url.empty()) return url;
+    if (!bot_username_.empty())
+        return "https://t.me/" + bot_username_ + "?startapp=" + room_id;
+    if (!cfg_.mini_app_url.empty()) {
+        std::string base = cfg_.mini_app_url;
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        return base + "?room=" + room_id;
+    }
+    return "";
+}
+
+void Dispatcher::verifiedGroupFacts(int64_t chat_id, int64_t user_id,
+                                    bool& member, bool& authority) {
+    std::string status = tg_.getChatMemberStatus(chat_id, user_id);
+    member = status == "creator" || status == "administrator" ||
+             status == "member" || status == "restricted";
+    authority = status == "creator" || isOwner(user_id) || isSudo(user_id) ||
+                (member && isChatAdmin(chat_id, user_id));
+    // Cache for Mini App gateway checks (fail-closed when stale).
+    Json body = Json::objectOf({{"user_id", Json(user_id)},
+                                {"chat_id", Json(chat_id)},
+                                {"member", Json(member)},
+                                {"authority", Json(authority)},
+                                {"ttl_sec", Json(int64_t{600})}});
+    ipc_.post("listenroom.membership", body, 10);
+}
+
+void Dispatcher::sendRoomCard(const CommandContext& ctx, const Json& data) {
+    const Json* room = jsonField(data, "room");
+    if (!room) {
+        replyHtml(ctx, "Room is ready.");
+        return;
+    }
+    std::string room_id = jsonStr(*room, "id");
+    std::string kind = jsonStr(*room, "kind");
+    std::vector<std::string> members;
+    bool self_member = false;
+    if (const Json* list = jsonField(*room, "members")) {
+        for (const auto& m : list->asArray()) {
+            int64_t mid = m.find("user_id") ? m.find("user_id")->asInt() : 0;
+            if (mid == ctx.message.from.id) self_member = true;
+            std::string name = jsonStr(m, "first_name");
+            if (name.empty() && mid != 0)
+                name = tg_.getUserMention(mid);  // full name, never UID
+            std::string role = jsonStr(m, "role");
+            if (!name.empty())
+                members.push_back(name + (role.empty() ? "" : " (" + role + ")"));
+        }
+    }
+    std::string now_playing;
+    if (const Json* pb = jsonField(*room, "playback")) {
+        if (const Json* track = jsonField(*pb, "track")) {
+            if (track->find("title")) now_playing = jsonStr(*track, "title");
+        }
+    }
+    std::string name = kind == "group" ? "Group Room" : "Personal Room";
+    std::string classic = "<b>" + ui_texts::htmlEscape(name) + "</b>";
+    if (!now_playing.empty())
+        classic += "\nNow playing: " + ui_texts::htmlEscape(now_playing);
+    classic += "\nListening now: " + std::to_string(members.size());
+    // Join/leave block buttons act as the presser (owner 0 = any
+    // verified human; the backend still gates admission).
+    Json join_payload = Json::objectOf({{"room_id", Json(room_id)}});
+    std::string join_cb = self_member
+        ? "" : listenRoomCallback(0, "join_room", join_payload);
+    std::string leave_cb = self_member
+        ? listenRoomCallback(0, "leave_room", join_payload) : "";
+    rich_ui::RichCard card = rich_ui::roomCard(
+        name, members, now_playing, join_cb, leave_cb, classic);
+    InlineKeyboard kb;
+    std::string url = roomUrlFor(data, room_id);
+    if (!url.empty())
+        kb.push_back({InlineButton::link("Open room", url, ButtonStyle::Success)});
+    // Owner-bound playback controls (Parlay _control_buttons).
+    const Json* perms = jsonField(*room, "permissions");
+    bool can_control = perms && perms->find("control") &&
+                       perms->find("control")->asBool();
+    std::string pb_status;
+    if (const Json* pb = jsonField(*room, "playback"))
+        pb_status = jsonStr(*pb, "status");
+    if (can_control && !now_playing.empty()) {
+        std::vector<InlineButton> row;
+        const std::pair<const char*, const char*> verbs[] = {
+            pb_status == "paused"
+                ? std::pair<const char*, const char*>{"▸ Resume", "resume"}
+                : std::pair<const char*, const char*>{"❚❚ Pause", "pause"},
+            {"▸▸❙ Skip", "skip"}};
+        for (const auto& [label, verb] : verbs) {
+            Json payload = Json::objectOf({{"room_id", Json(room_id)},
+                                           {"verb", Json(verb)}});
+            std::string cb =
+                listenRoomCallback(ctx.message.from.id, "control", payload);
+            if (!cb.empty())
+                row.push_back(InlineButton::callback(
+                    label, cb,
+                    std::string(verb) == "skip" ? ButtonStyle::Primary
+                                                : ButtonStyle::Default));
+        }
+        if (!row.empty()) kb.push_back(row);
+    }
+    card.keyboard = kb;
+    replyRich(ctx, card);
+}
+
+void Dispatcher::onRoom(const CommandContext& ctx) {
+    int64_t uid = ctx.message.from.id;
+    if (isGroup(ctx)) {
+        bool member = false, authority = false;
+        verifiedGroupFacts(ctx.message.chat.id, uid, member, authority);
+        if (!member) {
+            replyHtml(ctx, "Telegram group membership is required for the group room.");
+            return;
+        }
+        std::string err;
+        int32_t call_id = groupCallId(ctx.message.chat.id, err);
+        Json body = Json::objectOf(
+            {{"chat_id", Json(ctx.message.chat.id)},
+             {"call_id", Json(int64_t{call_id > 0 ? call_id : 0})},
+             {"owner_id", Json(uid)},
+             {"member", Json(member)},
+             {"authority", Json(authority)}});
+        IpcResult r = ipc_.post("listenroom.ensure_group", body, 15);
+        if (!r.ok) {
+            replyError(ctx, r);
+            return;
+        }
+        sendRoomCard(ctx, r.data);
+        return;
+    }
+    std::vector<std::string> parts = splitArgs(ctx.args);
+    if (parts.size() > 1) {
+        replyHtml(ctx, "Usage: /room [5m-24h]");
+        return;
+    }
+    int64_t duration = 7200;
+    if (!parseRoomDuration(parts.empty() ? "" : parts[0], duration)) {
+        replyHtml(ctx, "Duration must be from 5 minutes to 24 hours (such as 30m).");
+        return;
+    }
+    Json body = Json::objectOf({{"owner_id", Json(uid)},
+                                {"duration", Json(duration)}});
+    if (ctx.message.has_reply_to && ctx.message.reply_from_id > 0 &&
+        ctx.message.reply_from_id != uid) {
+        body.set("invited_id", Json(ctx.message.reply_from_id));
+    }
+    IpcResult r = ipc_.post("listenroom.create", body, 15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* room = jsonField(r.data, "room");
+    std::string room_id = room ? jsonStr(*room, "id") : "";
+    std::string url = roomUrlFor(r.data, room_id);
+    std::string text = "Room ready for " + roomDurationText(duration) + ".";
+    if (!url.empty()) {
+        InlineKeyboard kb = {
+            {InlineButton::link("Open room", url, ButtonStyle::Success)}};
+        replyKb(ctx, text, kb);
+    } else {
+        sendRoomCard(ctx, r.data);
+    }
+}
+
+void Dispatcher::onRooms(const CommandContext& ctx) {
+    Json body = Json::objectOf({{"user_id", Json(ctx.message.from.id)}});
+    IpcResult r = ipc_.post("listenroom.list", body, 15);
+    if (!r.ok) {
+        replyError(ctx, r);
+        return;
+    }
+    const Json* rooms = jsonField(r.data, "rooms");
+    if (!rooms || rooms->size() == 0) {
+        replyHtml(ctx, "No active rooms. Create one with /room.");
+        return;
+    }
+    std::string text = "<b>Your rooms</b>";
+    InlineKeyboard kb;
+    for (const auto& room : rooms->asArray()) {
+        std::string kind = jsonStr(room, "kind");
+        const Json* members = jsonField(room, "members");
+        size_t count = members ? members->size() : 0;
+        text += "\n• " + kind + " room — " + std::to_string(count) +
+                " listening";
+        std::string url = roomUrlFor(r.data, jsonStr(room, "id"));
+        if (!url.empty())
+            kb.push_back({InlineButton::link(
+                "Open " + kind + " room", url, ButtonStyle::Success)});
+    }
+    replyKb(ctx, text, kb);
+}
+
+void Dispatcher::cbListenRoom(const TgCallbackQuery& cq,
+                              const std::string& token) {
+    Json get_body = Json::objectOf({{"token", Json(token)},
+                                    {"user_id", Json(cq.from.id)}});
+    IpcResult got = ipc_.post("listenroom.callback_get", get_body, 10);
+    if (!got.ok) {
+        answerCb(cq,
+                 got.error_code == "unauthorized"
+                     ? "This action belongs to another user."
+                     : "This action expired.",
+                 true);
+        return;
+    }
+    const Json* record = jsonField(got.data, "callback");
+    if (!record) {
+        answerCb(cq, "This action expired.", true);
+        return;
+    }
+    std::string kind = jsonStr(*record, "kind");
+    int64_t owner_id = jsonInt(*record, "owner_id");
+    const Json* payload = jsonField(*record, "payload");
+    Json payload_obj = payload ? *payload : Json::objectOf({});
+    const Json* result = jsonField(*record, "result");
+
+    auto save_result = [&](const Json& value) {
+        Json body = Json::objectOf({{"token", Json(token)},
+                                    {"result", value}});
+        return ipc_.post("listenroom.callback_result", body, 10);
+    };
+    auto edit_ready = [&](const std::string& room_id) {
+        std::string url = roomUrlFor(Json::objectOf({}), room_id);
+        InlineKeyboard kb;
+        if (!url.empty())
+            kb.push_back(
+                {InlineButton::link("Open room", url, ButtonStyle::Success)});
+        if (cq.has_message && cq.chat_id != 0 && cq.message_id != 0) {
+            std::string err;
+            tg_.editMessageText(cq.chat_id, cq.message_id,
+                                "Parlay room ready.", kb, &err);
+        }
+        answerCb(cq, url.empty() ? "Room ready." : "Room ready — tap Open room.");
+    };
+
+    try {
+        if (kind == "activate_room") {
+            std::string room_id;
+            if (result && result->find("room_id")) {
+                room_id = jsonStr(*result, "room_id");
+            } else {
+                int64_t duration = jsonInt(payload_obj, "duration");
+                if (duration <= 0) duration = 7200;
+                Json body = Json::objectOf({{"owner_id", Json(owner_id)},
+                                            {"duration", Json(duration)}});
+                IpcResult r = ipc_.post("listenroom.create", body, 15);
+                if (!r.ok) {
+                    answerCb(cq, r.error_message, true);
+                    return;
+                }
+                const Json* room = jsonField(r.data, "room");
+                room_id = room ? jsonStr(*room, "id") : "";
+                IpcResult saved = save_result(
+                    Json::objectOf({{"room_id", Json(room_id)}}));
+                if (saved.ok) {
+                    const Json* saved_result = jsonField(saved.data, "result");
+                    if (saved_result && saved_result->find("room_id"))
+                        room_id = jsonStr(*saved_result, "room_id");
+                }
+            }
+            edit_ready(room_id);
+            return;
+        }
+        if (kind == "control") {
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            std::string verb = jsonStr(payload_obj, "verb");
+            bool member = true, authority = false;
+            if (cq.chat_id < 0)
+                verifiedGroupFacts(cq.chat_id, cq.from.id, member, authority);
+            Json state_body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult state = ipc_.post("listenroom.state", state_body, 15);
+            if (!state.ok) {
+                answerCb(cq, state.error_message, true);
+                return;
+            }
+            const Json* room = jsonField(state.data, "room");
+            int64_t revision = room ? jsonInt(*room, "revision") : 0;
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"action_id", Json("bot-control:" + token)},
+                 {"expected_revision", Json(revision)},
+                 {"action", Json(verb)},
+                 {"payload", Json::objectOf({})},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult r = ipc_.post("listenroom.action", body, 95);
+            if (!r.ok) {
+                answerCb(cq, r.error_message, true);
+                return;
+            }
+            std::string label = verb;
+            if (!label.empty()) label[0] = std::toupper(label[0]);
+            answerCb(cq, label + " sent.");
+            return;
+        }
+        if (kind == "reentry") {
+            if (result && result->find("room_id")) {
+                edit_ready(jsonStr(*result, "room_id"));
+                return;
+            }
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(owner_id)},
+                 {"action_id", Json("bot-reentry:" + token)},
+                 {"expected_revision",
+                  Json(jsonInt(payload_obj, "expected_revision"))},
+                 {"action", Json("approve_reentry")},
+                 {"payload", Json::objectOf(
+                                 {{"user_id",
+                                   Json(jsonInt(payload_obj, "user_id"))}})}});
+            IpcResult r = ipc_.post("listenroom.action", body, 15);
+            if (!r.ok) {
+                answerCb(cq, r.error_message, true);
+                return;
+            }
+            save_result(Json::objectOf({{"room_id", Json(room_id)}}));
+            if (cq.has_message && cq.chat_id != 0 && cq.message_id != 0) {
+                std::string url = roomUrlFor(r.data, room_id);
+                InlineKeyboard kb;
+                if (!url.empty())
+                    kb.push_back({InlineButton::link("Open room", url,
+                                                     ButtonStyle::Success)});
+                std::string err;
+                tg_.editMessageText(cq.chat_id, cq.message_id,
+                                    "Re-entry approved.", kb, &err);
+            }
+            answerCb(cq, "Re-entry approved.");
+            return;
+        }
+        if (kind == "join_room" || kind == "leave_room") {
+            std::string room_id = jsonStr(payload_obj, "room_id");
+            bool member = true, authority = false;
+            if (cq.chat_id < 0)
+                verifiedGroupFacts(cq.chat_id, cq.from.id, member, authority);
+            if (kind == "join_room") {
+                Json user = Json::objectOf(
+                    {{"id", Json(cq.from.id)},
+                     {"first_name", Json(cq.from.first_name)}});
+                Json body = Json::objectOf({{"room_id", Json(room_id)},
+                                            {"user", user},
+                                            {"member", Json(member)},
+                                            {"authority", Json(authority)}});
+                IpcResult r = ipc_.post("listenroom.join", body, 15);
+                answerCb(cq, r.ok ? "Joined the room — tap Open room."
+                                  : r.error_message,
+                         !r.ok);
+                return;
+            }
+            Json state_body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(cq.from.id)},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult state = ipc_.post("listenroom.state", state_body, 15);
+            if (!state.ok) {
+                answerCb(cq, state.error_message, true);
+                return;
+            }
+            const Json* room = jsonField(state.data, "room");
+            Json body = Json::objectOf(
+                {{"room_id", Json(room_id)},
+                 {"user_id", Json(cq.from.id)},
+                 {"action_id", Json("bot-leave:" + token + ":" +
+                                    std::to_string(cq.from.id))},
+                 {"expected_revision",
+                  Json(room ? jsonInt(*room, "revision") : int64_t{0})},
+                 {"action", Json("leave")},
+                 {"payload", Json::objectOf({})},
+                 {"member", Json(member)},
+                 {"authority", Json(authority)}});
+            IpcResult r = ipc_.post("listenroom.action", body, 15);
+            answerCb(cq, r.ok ? "Left the room." : r.error_message, !r.ok);
+            return;
+        }
+        if (kind == "compass_feedback") {
+            answerCb(cq, "Compass is not configured yet.", true);
+            return;
+        }
+        answerCb(cq, "Unsupported action.", true);
+    } catch (const std::exception& e) {
+        std::cerr << "[cb] listenroom handler threw: " << e.what() << "\n";
+        answerCb(cq, "Room action failed.", true);
+    }
+}
+
+
+// --- TODO1 group D ---------------------------------------------------
+// Optional surfaces from FEATURE-GAP-AUDIT-2026-12-13 / NOT-ADDED:
+// locales 13, Parvati moderation + welcome/notes/filters + AI
+// chatbot, rustify companion controls, Music163 guest/programme,
+// anti-spam, feel-me inbox, daslui thread voting, timed pause/mute
+// revert, callback rate limiting. MiniApp chat API is apiChat below.
+
+std::string Dispatcher::chatLang(int64_t chat_id) {
+    std::string code = settingsFor(chat_id).language;
+    return locales::supported(code) ? code : "en";
+}
+std::string Dispatcher::trChat(int64_t chat_id, const std::string& key) {
+    return locales::tr(chatLang(chat_id), key);
+}
+
+int Dispatcher::parseDurationSec(const std::string& s0) {
+    std::string s = lowerStr(trim(s0));
+    if (s.empty()) return -1;
+    int mult = 1;
+    char last = s.back();
+    if (last == 's') s.pop_back();
+    else if (last == 'm') { mult = 60; s.pop_back(); }
+    else if (last == 'h') { mult = 3600; s.pop_back(); }
+    if (!isDigits(s)) return -1;
+    long v = std::stol(s) * mult;
+    if (v <= 0 || v > 86400) return -1;
+    return static_cast<int>(v);
+}
+
+void Dispatcher::scheduleRevert(int64_t chat_id, const std::string& kind,
+                                int seconds) {
+    reverts_[chat_id] = {kind, std::chrono::steady_clock::now() +
+                                   std::chrono::seconds(seconds)};
+}
+
+void Dispatcher::tickReverts() {
+    auto now = std::chrono::steady_clock::now();
+    std::vector<std::pair<int64_t, std::string>> due;
+    for (auto it = reverts_.begin(); it != reverts_.end();) {
+        if (it->second.second <= now) {
+            due.emplace_back(it->first, it->second.first);
+            it = reverts_.erase(it);
+        } else ++it;
+    }
+    for (auto& [chat, kind] : due) {
+        CommandContext ctx;
+        ctx.message.chat.id = chat;
+        ctx.message.message_id = 0;
+        if (kind == "pause") {
+            ctx.command = "resume";
+            IpcResult r = ipc_.post(
+                "resume", Json::objectOf({{"chat_id", Json(chat)}}), 15);
+            if (r.ok) reply(ctx, trChat(chat, "resumed"));
+        } else if (kind == "mute") {
+            ctx.command = "unmute";
+            std::string err;
+            if (muteVoice(chat, false, err))
+                reply(ctx, trChat(chat, "unmuted"));
+        }
+    }
+}
+
+// Anti-spam (tmb-rust >5/60s auto-ban, adapted): the source counted
+// raw downloader requests; counting raw music commands would ban
+// normal group use, so the counted event is a rate-limit DENIAL —
+// >5 denials in 60s = hammering past the limiter. Owner/sudo exempt.
+// Ban = persistent blacklist (existing /unblacklist lifts it).
+void Dispatcher::noteRateDenial(const CommandContext& ctx) {
+    int64_t user = ctx.message.from.id;
+    if (user == 0 || isOwner(user) || isSudo(user)) return;
+    if (store_.get("antispam:off")) return;
+    // Chat admins are exempt (they moderate, they do not get
+    // auto-blacklisted for bursting commands in their own group).
+    auto admins = cachedAdmins(ctx.message.chat.id);
+    if (std::find(admins.begin(), admins.end(), user) != admins.end())
+        return;
+    auto now = std::chrono::steady_clock::now();
+    auto& v = spam_denials_[user];
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [&](auto t) { return now - t > std::chrono::seconds(60); }),
+            v.end());
+    v.push_back(now);
+    if (v.size() > 5) {
+        v.clear();
+        store_.sadd("bl_users", std::to_string(user));
+        reply(ctx, "Anti-spam: you kept sending commands past the rate "
+                   "limit, so you are now blacklisted. An admin can lift "
+                   "it with /unblacklist.");
+        logToLogger("Anti-spam blacklisted user " + std::to_string(user));
+    }
+}
+
+void Dispatcher::onAntispam(const CommandContext& ctx) {
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off") {
+        store_.set("antispam:off", "1");
+        reply(ctx, "Anti-spam off.");
+    } else if (a == "on") {
+        store_.del("antispam:off");
+        reply(ctx, "Anti-spam on: more than 5 rate-limit denials in "
+                   "60s blacklists the sender (owner/sudo exempt).");
+    } else {
+        reply(ctx, std::string("Anti-spam is ") +
+                       (store_.get("antispam:off") ? "off" : "on") +
+                       ". Usage: /antispam on|off");
+    }
+}
+
+// Callback rate limiting (Parvati 3s dedupe user+chat; rustify
+// per-action budgets): identical tap (user+chat+data) inside 800ms
+// is a double-tap and drops; >20 taps/10s per user+domain drops.
+// Dropped taps still answer (toast), never spin.
+bool Dispatcher::callbackRateLimited(const TgCallbackQuery& cq) {
+    // Retry taps are intentional re-taps after state changes
+    // (dl:retry Check Again), never double-tap spam.
+    if (cq.data.find(":retry:") != std::string::npos) return false;
+    auto now = std::chrono::steady_clock::now();
+    std::string key = std::to_string(cq.from.id) + ":" +
+                      std::to_string(cq.chat_id) + ":" + cq.data;
+    auto it = cb_last_.find(key);
+    if (it != cb_last_.end() &&
+        now - it->second < std::chrono::milliseconds(800)) {
+        answerCb(cq, "Slow down — that tap was already handled.");
+        return true;
+    }
+    cb_last_[key] = now;
+    if (cb_last_.size() > 4096) cb_last_.clear();
+    std::string domain = cq.data;
+    size_t a = domain.find(':');
+    size_t b = a == std::string::npos ? a : domain.find(':', a + 1);
+    if (b != std::string::npos) domain = domain.substr(0, b);
+    std::string bkey = std::to_string(cq.from.id) + ":" + domain;
+    auto& v = cb_budget_[bkey];
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [&](auto t) { return now - t > std::chrono::seconds(10); }),
+            v.end());
+    v.push_back(now);
+    if (v.size() > 20) {
+        answerCb(cq, "Too many taps — wait a few seconds.", true);
+        return true;
+    }
+    return false;
+}
+
+// Target of a moderation command: replied-to sender, else first arg
+// as id/@username. rest_args gets the remaining text (reason/title).
+int64_t Dispatcher::moderationTarget(const CommandContext& ctx,
+                                     std::string& rest_args) {
+    rest_args = trim(ctx.args);
+    if (ctx.message.has_reply_to && ctx.message.reply_from_id != 0)
+        return ctx.message.reply_from_id;
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) return 0;
+    int64_t id = tg_.getChatId(args[0]);
+    if (id == 0) return 0;
+    size_t pos = ctx.args.find(args[0]);
+    rest_args = pos == std::string::npos
+                    ? ""
+                    : trim(ctx.args.substr(pos + args[0].size()));
+    return id;
+}
+
+void Dispatcher::onModeration(const CommandContext& ctx) {
+    const std::string& cmd = ctx.command;
+    int64_t chat = ctx.message.chat.id;
+    if (isPrivate(ctx)) {
+        reply(ctx, "Moderation commands work in a group.");
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (cmd == "pin" || cmd == "unpin") {
+        if (!ctx.message.has_reply_to || ctx.message.reply_to_message_id == 0) {
+            reply(ctx, "Reply to the message to " + cmd + ".");
+            return;
+        }
+        std::string err;
+        bool ok = tg_.pinMessage(chat, ctx.message.reply_to_message_id,
+                                 cmd == "unpin", &err);
+        reply(ctx, ok ? (cmd == "pin" ? "Pinned." : "Unpinned.")
+                      : "Could not " + cmd + ": " + err +
+                            " (I need pin rights).");
+        return;
+    }
+    if (cmd == "purge") {
+        // Delete from the replied-to message up to this command
+        // (TDLib ids are not contiguous; deleteMessages ignores
+        // unknown ids). Capped at 500 ids per purge.
+        if (!ctx.message.has_reply_to || ctx.message.reply_to_message_id == 0) {
+            reply(ctx, "Reply to the first message to purge from.");
+            return;
+        }
+        int64_t from = ctx.message.reply_to_message_id;
+        int64_t to = ctx.message.message_id;
+        if (to < from) std::swap(from, to);
+        if (to - from > 500) from = to - 500;
+        std::vector<int64_t> ids;
+        for (int64_t i = from; i <= to; ++i) ids.push_back(i);
+        std::string err;
+        bool ok = tg_.deleteMessages(chat, ids, &err);
+        reply(ctx, ok ? "Purged messages in that range (unknown ids "
+                        "are skipped by Telegram)."
+                      : "Purge failed: " + err);
+        return;
+    }
+    std::string rest;
+    int64_t target = moderationTarget(ctx, rest);
+    if (target == 0) {
+        reply(ctx, "Usage: /" + cmd +
+                       " (reply to a message, or /" + cmd +
+                       " <user id|@username>)");
+        return;
+    }
+    if (target == bot_id_ || isOwner(target)) {
+        reply(ctx, "I will not moderate the owner or myself.");
+        return;
+    }
+    std::string name = tg_.getUserMention(target);
+    auto fill = [&](const std::string& key, const std::string& count) {
+        std::string t = trChat(chat, key);
+        size_t p = t.find("{user}");
+        if (p != std::string::npos) t.replace(p, 6, name);
+        p = t.find("{count}");
+        if (p != std::string::npos) t.replace(p, 7, count);
+        return t;
+    };
+    std::string err;
+    if (cmd == "warn") {
+        std::string key = "warn:" + std::to_string(chat) + ":" +
+                          std::to_string(target);
+        int count = 1;
+        if (auto cur = store_.get(key)) {
+            try { count = std::stoi(*cur) + 1; } catch (...) {}
+        }
+        store_.set(key, std::to_string(count));
+        reply(ctx, fill("warned", std::to_string(count)) +
+                       (rest.empty() ? "" : " Reason: " + rest));
+        if (count >= 3) {
+            store_.del(key);
+            if (tg_.setMemberStatus(chat, target, "kick", 0, &err))
+                reply(ctx, fill("kicked", "") + " (3 warnings)");
+        }
+        return;
+    }
+    if (cmd == "warnings") {
+        auto cur = store_.get("warn:" + std::to_string(chat) + ":" +
+                              std::to_string(target));
+        reply(ctx, name + " has " + (cur ? *cur : std::string("0")) +
+                       "/3 warnings here.");
+        return;
+    }
+    if (cmd == "resetwarn") {
+        store_.del("warn:" + std::to_string(chat) + ":" +
+                   std::to_string(target));
+        reply(ctx, "Warnings cleared for " + name + ".");
+        return;
+    }
+    // ban [duration] | unban | kick | promote | demote
+    int64_t until = 0;
+    if (cmd == "ban" && !rest.empty()) {
+        int secs = parseDurationSec(splitArgs(rest)[0]);
+        if (secs > 0) until = static_cast<int64_t>(std::time(nullptr)) + secs;
+    }
+    if (tg_.setMemberStatus(chat, target, cmd, until, &err)) {
+        if (cmd == "ban") reply(ctx, fill("banned", ""));
+        else if (cmd == "kick") reply(ctx, fill("kicked", ""));
+        else if (cmd == "unban") reply(ctx, "Unbanned " + name + ".");
+        else if (cmd == "promote") reply(ctx, "Promoted " + name + " to admin.");
+        else if (cmd == "demote") reply(ctx, "Demoted " + name + ".");
+    } else {
+        reply(ctx, "Could not " + cmd + " " + name + ": " + err +
+                       " (I need the matching admin right).");
+    }
+}
+
+void Dispatcher::onWelcome(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string args = trim(ctx.args);
+    std::string low = lowerStr(args);
+    std::string key = "welcome:" + std::to_string(chat);
+    if (args.empty()) {
+        auto cur = store_.get(key);
+        reply(ctx, std::string("Welcome is ") +
+                       (cur && *cur != "off" ? "on" : "off") +
+                       ". Usage: /welcome on|off|preview|set <text with {user}>");
+        return;
+    }
+    if (low == "preview") {
+        auto cur = store_.get(key);
+        std::string text = (cur && *cur != "off" && *cur != "on")
+                               ? *cur
+                               : trChat(chat, "welcome");
+        size_t p = text.find("{user}");
+        if (p != std::string::npos)
+            text.replace(p, 6, displayName(ctx.message.from));
+        reply(ctx, text);
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (low == "on") { store_.set(key, "on"); reply(ctx, "Welcome on."); }
+    else if (low == "off") { store_.set(key, "off"); reply(ctx, "Welcome off."); }
+    else if (low.rfind("set ", 0) == 0) {
+        store_.set(key, trim(args.substr(4)));
+        reply(ctx, "Welcome text saved. {user} is replaced with the "
+                   "new member's name.");
+    } else reply(ctx, "Usage: /welcome on|off|preview|set <text>");
+}
+
+void Dispatcher::onNotes(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string hash = "notes:" + std::to_string(chat);
+    if (ctx.command == "notes") {
+        auto all = store_.hgetall(hash);
+        if (all.empty()) { reply(ctx, "No notes saved here."); return; }
+        std::string out = "Notes:";
+        for (auto& [k, v] : all) out += "\n#" + k;
+        reply(ctx, out + "\nSend #name to show one, or /get name.");
+        return;
+    }
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) {
+        reply(ctx, "Usage: /save <name> <text> · /get <name> · "
+                   "/notes · /clearnote <name>");
+        return;
+    }
+    std::string name = lowerStr(args[0]);
+    if (!name.empty() && name[0] == '#') name = name.substr(1);
+    if (ctx.command == "get") {
+        auto v = store_.hget(hash, name);
+        reply(ctx, v ? *v : "No note named #" + name + ".");
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (ctx.command == "clearnote") {
+        store_.hdel(hash, name);
+        reply(ctx, "Note #" + name + " deleted.");
+        return;
+    }
+    // /save name text...
+    size_t pos = ctx.args.find(args[0]);
+    std::string text = pos == std::string::npos
+                           ? ""
+                           : trim(ctx.args.substr(pos + args[0].size()));
+    if (text.empty()) { reply(ctx, "Usage: /save <name> <text>"); return; }
+    store_.hset(hash, name, text);
+    reply(ctx, "Saved note #" + name + ".");
+}
+
+void Dispatcher::onFilters(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string hash = "filters:" + std::to_string(chat);
+    if (ctx.command == "filters") {
+        auto all = store_.hgetall(hash);
+        if (all.empty()) { reply(ctx, "No keyword filters here."); return; }
+        std::string out = "Filters (keyword → auto-reply):";
+        for (auto& [k, v] : all) out += "\n• " + k;
+        reply(ctx, out);
+        return;
+    }
+    if (!adminCheck(ctx)) return;
+    if (ctx.command == "clearfilters") {
+        for (auto& [k, v] : store_.hgetall(hash)) store_.hdel(hash, k);
+        reply(ctx, "All filters cleared.");
+        return;
+    }
+    auto args = splitArgs(ctx.args);
+    if (args.empty()) {
+        reply(ctx, "Usage: /filter <keyword> <reply text> · /filters · "
+                   "/stopfilter <keyword> · /clearfilters");
+        return;
+    }
+    std::string kw = lowerStr(args[0]);
+    if (ctx.command == "stopfilter") {
+        store_.hdel(hash, kw);
+        reply(ctx, "Filter \"" + kw + "\" removed.");
+        return;
+    }
+    size_t pos = ctx.args.find(args[0]);
+    std::string text = pos == std::string::npos
+                           ? ""
+                           : trim(ctx.args.substr(pos + args[0].size()));
+    if (text.empty()) { reply(ctx, "Usage: /filter <keyword> <reply text>"); return; }
+    store_.hset(hash, kw, text);
+    reply(ctx, "Filter set: when a message contains \"" + kw +
+                   "\" I reply with that text. (Plain text reaches me "
+                   "only if I am admin or privacy mode is off.)");
+}
+
+void Dispatcher::onChatbot(const CommandContext& ctx) {
+    int64_t chat = ctx.message.chat.id;
+    std::string a = lowerStr(trim(ctx.args));
+    if (ctx.command == "resetbot" || ctx.command == "clearchat") {
+        IpcResult r = ipc_.post("ai.reset",
+                                Json::objectOf({{"chat_id", Json(chat)},
+                                                {"user_id", Json(ctx.message.from.id)}}),
+                                10);
+        reply(ctx, r.ok ? "Chatbot memory cleared for this chat."
+                        : "Could not clear: " + r.error_message);
+        return;
+    }
+    std::string key = std::string(ctx.command == "gchatbot"
+                                      ? "gchatbot:"
+                                      : "chatbot:") +
+                      std::to_string(chat);
+    if (a.empty()) {
+        reply(ctx, std::string("AI chatbot is ") +
+                       (store_.get(key) ? "on" : "off") + " here. Usage: /" +
+                       ctx.command + " on|off" +
+                       (ctx.command == "gchatbot"
+                            ? " (group: I answer when mentioned or replied to)"
+                            : " (DM: I answer plain messages)"));
+        return;
+    }
+    if (!isPrivate(ctx) && !adminCheck(ctx)) return;
+    if (a == "on") { store_.set(key, "1"); reply(ctx, "AI chatbot on."); }
+    else if (a == "off") { store_.del(key); reply(ctx, "AI chatbot off."); }
+    else reply(ctx, "Usage: /" + ctx.command + " on|off");
+}
+
+bool Dispatcher::handleChatbotText(const TgMessage& msg) {
+    bool dm = msg.chat.type == "private";
+    std::string key = std::string(dm ? "chatbot:" : "gchatbot:") +
+                      std::to_string(msg.chat.id);
+    if (!store_.get(key)) return false;
+    if (!dm) {
+        // Group: only when addressed — @bot mention or reply to me.
+        std::string low = lowerStr(msg.text);
+        bool mentioned = !bot_username_.empty() &&
+                         low.find("@" + lowerStr(bot_username_)) !=
+                             std::string::npos;
+        bool reply_to_me = msg.has_reply_to && bot_id_ != 0 &&
+                           msg.reply_from_id == bot_id_;
+        if (!mentioned && !reply_to_me) return false;
+    }
+    CommandContext ctx;
+    ctx.message = msg;
+    ctx.command = "chatbot";
+    IpcResult r = ipc_.post("ai.chat",
+                            Json::objectOf({{"chat_id", Json(msg.chat.id)},
+                                            {"user_id", Json(msg.from.id)},
+                                            {"text", Json(msg.text)}}),
+                            60);
+    if (!r.ok) {
+        reply(ctx, "Chatbot unavailable: " + r.error_message);
+        return true;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty()
+                   ? text->asString()
+                   : "I have nothing to say to that.");
+    return true;
+}
+
+// Plain group text: #note trigger, keyword filters, addressed
+// chatbot. Order: note > filter > chatbot.
+bool Dispatcher::handlePlainGroupText(const TgMessage& msg) {
+    std::string text = trim(msg.text);
+    if (text.empty() || text[0] == '/') return false;
+    CommandContext ctx;
+    ctx.message = msg;
+    ctx.command = "notes";
+    if (text[0] == '#') {
+        std::string name = lowerStr(splitArgs(text.substr(1)).empty()
+                                        ? ""
+                                        : splitArgs(text.substr(1))[0]);
+        auto v = store_.hget("notes:" + std::to_string(msg.chat.id), name);
+        if (v) { reply(ctx, *v); return true; }
+    }
+    std::string low = lowerStr(text);
+    for (auto& [kw, reply_text] :
+         store_.hgetall("filters:" + std::to_string(msg.chat.id))) {
+        if (low.find(kw) != std::string::npos) {
+            ctx.command = "filter";
+            reply(ctx, reply_text);
+            return true;
+        }
+    }
+    return handleChatbotText(msg);
+}
+
+// feel-me person inbox: a stable nickname link; opening it arms the
+// existing anonymous share-target flow. /inbox off rotates it away.
+void Dispatcher::onInbox(const CommandContext& ctx) {
+    int64_t user = ctx.message.from.id;
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off" || a == "rotate") {
+        if (auto old = store_.get("inboxnick:" + std::to_string(user)))
+            store_.del("inboxtok:" + *old);
+        store_.del("inboxnick:" + std::to_string(user));
+        if (a == "off") {
+            reply(ctx, "Your inbox link is off. /inbox makes a new one.");
+            return;
+        }
+    }
+    auto nick = store_.get("inboxnick:" + std::to_string(user));
+    if (!nick) {
+        nick = mintRunId();
+        store_.set("inboxnick:" + std::to_string(user), *nick);
+        store_.set("inboxtok:" + *nick, std::to_string(user));
+    }
+    reply(ctx, "Your anonymous music inbox:\nhttps://t.me/" +
+                   bot_username_ + "?start=inbox_" + *nick +
+                   "\nAnyone opening it can send you one song "
+                   "anonymously; you can give feedback or report "
+                   "(report blocks the sender). /inbox rotate makes a "
+                   "new link, /inbox off disables it.");
+}
+
+// daslui thread voting: /votechat here (in the voting chat/thread)
+// or /votechat off. DM Spotify links then post an Accept/Decline
+// card into that chat/thread; first voter decides (existing cbVote).
+void Dispatcher::onVoteChat(const CommandContext& ctx) {
+    std::string a = lowerStr(trim(ctx.args));
+    if (a == "off") {
+        store_.del("votechat");
+        reply(ctx, "Thread voting off.");
+        return;
+    }
+    if (a == "here") {
+        if (!adminCheck(ctx)) return;
+        store_.set("votechat", std::to_string(ctx.message.chat.id) + ":" +
+                                   std::to_string(ctx.message.thread_id));
+        reply(ctx, "Voting chat set to this chat" +
+                       (ctx.message.thread_id
+                            ? " thread " +
+                                  std::to_string(ctx.message.thread_id)
+                            : std::string()) +
+                       ". DM me a Spotify track link and it will be "
+                       "posted here for an Accept/Decline vote.");
+        return;
+    }
+    auto cur = store_.get("votechat");
+    reply(ctx, cur ? "Voting chat: " + *cur +
+                         " (chat:thread). /votechat here|off"
+                   : "Thread voting is off. Run /votechat here inside "
+                     "the voting chat or thread.");
+}
+
+// rustify companion controls -> backend spotify.* actions.
+void Dispatcher::onCompanion(const CommandContext& ctx) {
+    std::string action;
+    Json body = Json::objectOf({{"user_id", Json(ctx.message.from.id)}});
+    std::string args = trim(ctx.args);
+    if (ctx.command == "skippage") action = "spotify.skippage";
+    else if (ctx.command == "magic") action = "spotify.magic";
+    else if (ctx.command == "profanity") action = "spotify.profanity";
+    else {
+        action = "spotify.whitelist";
+        std::string verb = ctx.command == "addwhitelist" ? "add"
+                           : ctx.command == "rmwhitelist" ? "remove"
+                                                           : "list";
+        args = verb + (args.empty() ? "" : " " + args);
+    }
+    if (!args.empty()) body.set("args", Json(args));
+    IpcResult r = ipc_.post(action, body, 30);
+    if (!r.ok) {
+        reply(ctx, "Companion unavailable: " + r.error_message);
+        return;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty() ? text->asString()
+                                                 : "Done.");
+}
+
+// Music163 programme/podcast (dj radio programmes).
+void Dispatcher::onProgramme(const CommandContext& ctx) {
+    std::string q = trim(ctx.args);
+    if (q.empty()) {
+        reply(ctx, "Usage: /programme <search words> — NetEase DJ "
+                   "radio programmes/podcasts.");
+        return;
+    }
+    IpcResult r = ipc_.post("netease.programme",
+                            Json::objectOf({{"query", Json(q)},
+                                            {"limit", Json(10)}}),
+                            30);
+    if (!r.ok) {
+        reply(ctx, "Programme search failed: " + r.error_message);
+        return;
+    }
+    const Json* text = r.data.find("text");
+    reply(ctx, text && !text->asString().empty()
+                   ? text->asString()
+                   : "No programmes found.");
+}
+
+// Music163 guest mode: Bot API guest queries have no TDLib update in
+// this core (the bot session is TDLib, not Bot API polling), so the
+// honest surface is inline mode, which covers the same use.
+void Dispatcher::onGuest(const CommandContext& ctx) {
+    reply(ctx, "Guest queries are a Bot API surface; this bot runs on "
+               "TDLib, which does not deliver guest queries. The same "
+               "use works through inline mode: type @" + bot_username_ +
+               " <song> in any chat to search and send a track, or "
+               "@" + bot_username_ + " np for now playing.");
+}
+
+// MiniApp chat/members/admin/DM (Parvati webapp.rs chat client).
+bool Dispatcher::apiChat(const std::string& op, const Json& args,
+                         Json& out, std::string& error) {
+    auto getI = [&](const char* k) {
+        const Json* v = args.find(k);
+        return v ? v->asInt() : int64_t{0};
+    };
+    auto getS = [&](const char* k) {
+        const Json* v = args.find(k);
+        return v ? v->asString() : std::string();
+    };
+    int64_t chat = getI("chat_id");
+    int64_t user = getI("user_id");
+    auto denied = [&] {
+        error = "chat access denied";
+        return false;
+    };
+    if (user <= 0 || isBlUser(user)) return denied();
+    if (op == "dm") {
+        if (!isOwner(user)) return denied();
+        int64_t to = getI("to_user_id");
+        std::string text = getS("text");
+        if (to <= 0 || text.empty()) { error = "to_user_id and text required"; return false; }
+        std::string err;
+        int64_t id = tg_.sendMessageHtml(to, ui_texts::htmlEscape(text),
+                                         InlineKeyboard{}, 0, &err);
+        if (id < 0) { error = err; return false; }
+        out = Json::objectOf({{"message_id", Json(id)}});
+        return true;
+    }
+    if (chat == 0 || !chatAllowed(chat) || isBlChat(chat)) return denied();
+    const auto access = chat > 0
+        ? MiniAppChatAccess{chat == user, false, chat == user, false, false}
+        : tg_.miniAppAccess(chat, user, op == "send");
+    if (!access.allows(op)) return denied();
+    if (op == "history") {
+        int limit = static_cast<int>(getI("limit"));
+        if (limit <= 0 || limit > 100) limit = 50;
+        return tg_.chatHistory(chat, limit, out, &error);
+    }
+    if (op == "members") {
+        int limit = static_cast<int>(getI("limit"));
+        if (limit <= 0 || limit > 200) limit = 100;
+        return tg_.chatMembers(chat, limit, out, &error);
+    }
+    if (op == "send") {
+        std::string text = getS("text");
+        if (text.empty()) { error = "text required"; return false; }
+        std::string err;
+        int64_t id = tg_.sendMessageHtmlThread(
+            chat, ui_texts::htmlEscape(text), InlineKeyboard{},
+            getI("thread_id"), &err);
+        if (id < 0) { error = err; return false; }
+        out = Json::objectOf({{"message_id", Json(id)}});
+        return true;
+    }
+    if (op == "delete") {
+        std::string err;
+        if (!tg_.deleteMessages(chat, {getI("message_id")}, &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{"deleted", Json(true)}});
+        return true;
+    }
+    if (op == "react") {
+        std::string err;
+        if (!tg_.reactMessage(chat, getI("message_id"), getS("emoji"), &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{"reacted", Json(true)}});
+        return true;
+    }
+    if (op == "read") {
+        const auto id = getI("message_id");
+        if (id <= 0 || !tg_.viewMessages(chat, {id})) {
+            error = "unable to mark message as read";
+            return false;
+        }
+        out = Json::objectOf({{"read", Json(true)}});
+        return true;
+    }
+    if (op == "ban" || op == "unban") {
+        std::string err;
+        if (!tg_.setMemberStatus(chat, getI("target_user_id"), op, 0, &err)) {
+            error = err;
+            return false;
+        }
+        out = Json::objectOf({{op == "ban" ? "banned" : "unbanned",
+                               Json(true)}});
+        return true;
+    }
+    error = "unknown chat op";
+    return false;
+}
+
+
+
+// --- TODO1-D TdLib sender: moderation / pin / purge / thread /
+// MiniApp chat. All plain TDLib calls on the bot session.
+namespace {
+Json memberIdJson(int64_t user_id) {
+    return Json::objectOf({{"@type", Json("messageSenderUser")},
+                           {"user_id", Json(user_id)}});
+}
+}  // namespace
+
+MiniAppChatAccess TdLibTelegramSender::miniAppAccess(
+    int64_t chat_id, int64_t user_id, bool for_send) {
+    const auto member = bot_.call(
+        Json::objectOf({{"@type", Json("getChatMember")},
+                        {"chat_id", Json(chat_id)},
+                        {"member_id", memberIdJson(user_id)}}), 8.0);
+    auto* status = member.find("status");
+    if (!status || TdLibClient::isError(member)) return {};
+    auto access = miniAppChatAccess(*status, Json{});
+    if (!for_send || !access.member || access.send) return access;
+    const auto chat = bot_.call(
+        Json::objectOf({{"@type", Json("getChat")}, {"chat_id", Json(chat_id)}}), 8.0);
+    return miniAppChatAccess(*status, chat);
+}
+
+bool TdLibTelegramSender::setMemberStatus(int64_t chat_id, int64_t user_id,
+                                          const std::string& kind,
+                                          int64_t until_date,
+                                          std::string* error_out) {
+    Json status;
+    if (kind == "ban") {
+        status = Json::objectOf(
+            {{"@type", Json("chatMemberStatusBanned")},
+             {"until_date", Json(until_date)}});
+    } else if (kind == "unban" || kind == "kick" || kind == "demote") {
+        // Left = not a member (unban/kick); demote to plain member.
+        status = Json::objectOf(
+            {{"@type", Json(kind == "demote" ? "chatMemberStatusMember"
+                                             : "chatMemberStatusLeft")}});
+    } else if (kind == "promote") {
+        status = Json::objectOf({
+            {"@type", Json("chatMemberStatusAdministrator")},
+            {"can_be_edited", Json(true)},
+            {"rights",
+             Json::objectOf({
+                 {"@type", Json("chatAdministratorRights")},
+                 {"can_manage_chat", Json(true)},
+                 {"can_change_info", Json(false)},
+                 {"can_post_messages", Json(false)},
+                 {"can_edit_messages", Json(false)},
+                 {"can_delete_messages", Json(true)},
+                 {"can_invite_users", Json(true)},
+                 {"can_restrict_members", Json(true)},
+                 {"can_pin_messages", Json(true)},
+                 {"can_manage_topics", Json(false)},
+                 {"can_promote_members", Json(false)},
+                 {"can_manage_video_chats", Json(true)},
+                 {"can_post_stories", Json(false)},
+                 {"can_edit_stories", Json(false)},
+                 {"can_delete_stories", Json(false)},
+                 {"can_manage_direct_messages", Json(false)},
+                 {"can_manage_tags", Json(false)},
+                 {"is_anonymous", Json(false)},
+             })},
+        });
+    } else {
+        if (error_out) *error_out = "unknown member status " + kind;
+        return false;
+    }
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("setChatMemberStatus")},
+                        {"chat_id", Json(chat_id)},
+                        {"member_id", memberIdJson(user_id)},
+                        {"status", status}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::pinMessage(int64_t chat_id, int64_t message_id,
+                                     bool unpin, std::string* error_out) {
+    Json req = unpin
+                   ? Json::objectOf({{"@type", Json("unpinChatMessage")},
+                                     {"chat_id", Json(chat_id)},
+                                     {"message_id", Json(message_id)}})
+                   : Json::objectOf(
+                         {{"@type", Json("pinChatMessage")},
+                          {"chat_id", Json(chat_id)},
+                          {"message_id", Json(message_id)},
+                          {"disable_notification", Json(false)},
+                          {"only_for_self", Json(false)}});
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::deleteMessages(
+    int64_t chat_id, const std::vector<int64_t>& message_ids,
+    std::string* error_out) {
+    // TDLib caps deleteMessages batches; chunk at 100.
+    for (size_t i = 0; i < message_ids.size(); i += 100) {
+        Json::Array ids;
+        for (size_t j = i; j < message_ids.size() && j < i + 100; ++j)
+            ids.push_back(Json(message_ids[j]));
+        Json resp = bot_.call(
+            Json::objectOf({{"@type", Json("deleteMessages")},
+                            {"chat_id", Json(chat_id)},
+                            {"message_ids", Json(ids)},
+                            {"revoke", Json(true)}}),
+            30.0);
+        if (resp.isNull() || TdLibClient::isError(resp)) {
+            if (error_out) *error_out = TdLibClient::errorMessage(resp);
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t TdLibTelegramSender::sendMessageHtmlThread(
+    int64_t chat_id, const std::string& text, const InlineKeyboard& kb,
+    int64_t thread_id, std::string* error_out) {
+    if (thread_id == 0)
+        return sendMessageHtml(chat_id, text, kb, 0, error_out);
+    // Classic formattedText into the forum topic: sendMessage with
+    // message_thread_id. Rich messages have no thread field in the
+    // sender seam today, so thread sends are classic HTML.
+    Json parsed = bot_.call(
+        Json::objectOf({{"@type", Json("parseTextEntities")},
+                        {"text", Json(text)},
+                        {"parse_mode",
+                         Json::objectOf({{"@type",
+                                          Json("textParseModeHTML")}})}}),
+        30.0);
+    Json formatted = parsed.isNull() || TdLibClient::isError(parsed)
+                         ? Json::objectOf({{"@type", Json("formattedText")},
+                                           {"text", Json(text)},
+                                           {"entities", Json(Json::Array{})}})
+                         : parsed;
+    Json req = Json::objectOf({
+        {"@type", Json("sendMessage")},
+        {"chat_id", Json(chat_id)},
+        {"message_thread_id", Json(thread_id)},
+        {"input_message_content",
+         Json::objectOf({{"@type", Json("inputMessageText")},
+                         {"text", formatted},
+                         {"disable_web_page_preview", Json(true)}})},
+    });
+    if (!kb.empty())
+        req.set("reply_markup", rich::inlineKeyboardMarkupJson(kb));
+    Json resp = bot_.call(req, 30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return -1;
+    }
+    const Json* id = resp.find("id");
+    return id ? id->asInt() : 0;
+}
+
+bool TdLibTelegramSender::chatHistory(int64_t chat_id, int limit,
+                                      Json& out, std::string* error_out) {
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("getChatHistory")},
+                        {"chat_id", Json(chat_id)},
+                        {"from_message_id", Json(0)},
+                        {"offset", Json(0)},
+                        {"limit", Json(limit)},
+                        {"only_local", Json(false)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    Json::Array msgs;
+    const Json* arr = resp.find("messages");
+    if (arr) {
+        for (auto& m : arr->asArray()) {
+            if (m.isNull()) continue;
+            std::string text;
+            const Json* content = m.find("content");
+            const Json* t = content ? content->find("text") : nullptr;
+            const Json* tt = t ? t->find("text") : nullptr;
+            if (tt) text = tt->asString();
+            const Json* sender = m.find("sender_id");
+            const Json* uid = sender ? sender->find("user_id") : nullptr;
+            const Json* mid = m.find("id");
+            const Json* date = m.find("date");
+            msgs.push_back(Json::objectOf({
+                {"message_id", Json(mid ? mid->asInt() : int64_t{0})},
+                {"from_user_id", Json(uid ? uid->asInt() : int64_t{0})},
+                {"date", Json(date ? date->asInt() : int64_t{0})},
+                {"text", Json(text)},
+            }));
+        }
+    }
+    // TDLib returns newest first; MiniApp wants chronological.
+    std::reverse(msgs.begin(), msgs.end());
+    out = Json::objectOf({{"messages", Json(msgs)}});
+    return true;
+}
+
+bool TdLibTelegramSender::chatMembers(int64_t chat_id, int limit,
+                                      Json& out, std::string* error_out) {
+    // Supergroup id = chat id without the -100 prefix.
+    int64_t sg = chat_id;
+    std::string s = std::to_string(chat_id);
+    if (s.rfind("-100", 0) == 0) {
+        try { sg = std::stoll(s.substr(4)); } catch (...) {}
+    }
+    Json resp = bot_.call(
+        Json::objectOf(
+            {{"@type", Json("getSupergroupMembers")},
+             {"supergroup_id", Json(sg)},
+             {"filter", Json::objectOf({{"@type",
+                                         Json("supergroupMembersFilterRecent")}})},
+             {"offset", Json(0)},
+             {"limit", Json(limit)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    Json::Array members;
+    const Json* arr = resp.find("members");
+    if (arr) {
+        for (auto& m : arr->asArray()) {
+            const Json* mid = m.find("member_id");
+            const Json* uid = mid ? mid->find("user_id") : nullptr;
+            const Json* status = m.find("status");
+            const Json* st = status ? status->find("@type") : nullptr;
+            members.push_back(Json::objectOf({
+                {"user_id", Json(uid ? uid->asInt() : int64_t{0})},
+                {"status", Json(st ? st->asString() : std::string())},
+            }));
+        }
+    }
+    const Json* total = resp.find("total_count");
+    out = Json::objectOf(
+        {{"members", Json(members)},
+         {"total_count", Json(total ? total->asInt() : int64_t{0})}});
+    return true;
+}
+
+bool TdLibTelegramSender::reactMessage(int64_t chat_id, int64_t message_id,
+                                       const std::string& emoji,
+                                       std::string* error_out) {
+    Json resp = bot_.call(
+        Json::objectOf(
+            {{"@type", Json("addMessageReaction")},
+             {"chat_id", Json(chat_id)},
+             {"message_id", Json(message_id)},
+             {"reaction_type",
+              Json::objectOf({{"@type", Json("reactionTypeEmoji")},
+                              {"emoji", Json(emoji)}})},
+             {"is_big", Json(false)},
+             {"update_recent_reactions", Json(true)}}),
+        30.0);
+    if (resp.isNull() || TdLibClient::isError(resp)) {
+        if (error_out) *error_out = TdLibClient::errorMessage(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdLibTelegramSender::viewMessages(
+    int64_t chat_id, const std::vector<int64_t>& message_ids) {
+    Json::Array ids;
+    for (auto id : message_ids) ids.push_back(Json(id));
+    Json resp = bot_.call(
+        Json::objectOf({{"@type", Json("viewMessages")},
+                        {"chat_id", Json(chat_id)},
+                        {"message_ids", Json(ids)},
+                        {"force_read", Json(true)}}),
+        30.0);
+    return !resp.isNull() && !TdLibClient::isError(resp);
+}
+
 
 }  // namespace parlay

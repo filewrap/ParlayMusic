@@ -6,6 +6,7 @@ import (
 
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 )
@@ -17,7 +18,7 @@ func testService(t *testing.T) *Service {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return &Service{store: st}
+	return &Service{store: st, room: room.NewManager(st, 20)}
 }
 
 func call(t *testing.T, svc *Service, payload string) map[string]any {
@@ -29,22 +30,24 @@ func call(t *testing.T, svc *Service, payload string) map[string]any {
 	return data.(map[string]any)
 }
 
-func TestDefaultsAll21Keys(t *testing.T) {
+func TestDefaultsIncludeAutoplaySourceAndQualityOverrides(t *testing.T) {
 	svc := testService(t)
 	m := call(t, svc, `{"chat_id":-100}`)
 	settings, ok := m["settings"].(map[string]any)
 	if !ok {
 		t.Fatalf("settings missing: %v", m)
 	}
-	if len(settings) != 21 {
-		t.Fatalf("settings has %d keys, want 21: %v", len(settings), settings)
+	// 18 base keys + 7 quality overrides (model.ChatSettings).
+	if len(settings) != 25 {
+		t.Fatalf("settings has %d keys, want 25: %v", len(settings), settings)
 	}
 	want := map[string]any{
 		"admin_mode": 0, "play_mode": "everyone", "cmd_delete": false,
 		"clean_mode": false, "clean_delay_min": 0, "thumbnails": true,
-		"autoplay": false, "autoplay_lang": "", "autoplay_mood": "",
+		"autoplay": true, "autoplay_lang": "", "autoplay_mood": "", "autoplay_source": "transport_only",
 		"silent_mode": false, "auto_delete": false, "auto_delete_min": 5,
 		"language": "en", "paginate_purge_old": true, "chat_music_download": true,
+		"transport": "parallel", "hourly_picks": true,
 	}
 	for k, v := range want {
 		if settings[k] != v {
@@ -54,7 +57,7 @@ func TestDefaultsAll21Keys(t *testing.T) {
 	// The quality overrides default to null (no per-chat
 	// override): the effective config falls through to the
 	// file/profile/default.
-	for _, k := range []string{"quality_bitrate_bps", "quality_frame_ms", "quality_complexity", "quality_vbr", "quality_fec", "quality_dtx"} {
+	for _, k := range []string{"quality_bitrate_bps", "quality_frame_ms", "quality_complexity", "quality_vbr", "quality_fec", "quality_dtx", "quality_dsp_enabled"} {
 		if settings[k] != nil {
 			t.Fatalf("default %s = %v, want null (no override)", k, settings[k])
 		}
@@ -155,5 +158,5 @@ func TestRegisterDoesNotPanic(t *testing.T) {
 	}
 	defer st.Close()
 	server := uds.NewServer(t.TempDir() + "/s.sock")
-	Register(server, &app.Deps{Store: st})
+	Register(server, &app.Deps{Store: st, Room: room.NewManager(st, 20)})
 }

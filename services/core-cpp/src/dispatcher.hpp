@@ -35,6 +35,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -47,12 +48,14 @@
 #include <thread>
 #include <vector>
 
+#include "chat_authorization.hpp"
 #include "config.hpp"
 #include "ipc.hpp"
 #include "rate_limiter.hpp"
 #include "store.hpp"
 #include "tdlib_client.hpp"
 #include "tg_types.hpp"
+#include "rich_ui.hpp"
 #include "ui_texts.hpp"
 
 namespace parlay {
@@ -84,18 +87,44 @@ class RichMessage;
 //   * downloadFile resolves a TDLib remote file id (getRemoteFile +
 //     synchronous downloadFile) and returns the local path in
 //     saved_path_out. No 20 MB Bot API cap: TDLib downloads any size.
+// One profile audio (TDLib getUserProfileAudios, port group B
+// item 9 — TgMusicBot profile_audio.go).
+struct ProfileAudio {
+    std::string file_id;   // remote file id
+    std::string title;
+    std::string performer;
+    std::string file_name;
+    int64_t duration_sec = 0;
+    int64_t size_bytes = 0;
+};
+
 class TelegramSender {
 public:
     virtual ~TelegramSender() = default;
 
-    // Plain-text send. False + error_out on failure.
+    // Plain-text send. Production: rich blocks (plainTextMessage)
+    // with classic fallback. False + error_out on failure.
     virtual bool sendMessage(int64_t chat_id, const std::string& text,
                              std::string& error_out) = 0;
     // Plain-text send returning the new message id (-1 on failure).
     // Needed for clean-mode deletion scheduling (NoxBeats reply()).
+    // Production sends it as a Rich Message (blocks source, valid
+    // for bot and assistant) — the ~151 reply() sites are rich at
+    // this seam, with a logged classic resend on rich failure.
     virtual int64_t sendMessageId(int64_t chat_id, const std::string& text,
                                   int64_t reply_to = 0,
                                   std::string* error_out = nullptr) = 0;
+    // TRUE plain-text send: classic inputMessageText, formattedText
+    // with NO entities, no Rich Message wrapper. Telegram only
+    // animates a lone emoji when the message carries nothing else
+    // (user order 2026-12-12) — the /play ack uses this seam.
+    // Default falls back to sendMessageId (test fakes).
+    virtual int64_t sendPlainTextId(int64_t chat_id,
+                                    const std::string& text,
+                                    int64_t reply_to = 0,
+                                    std::string* error_out = nullptr) {
+        return sendMessageId(chat_id, text, reply_to, error_out);
+    }
     // HTML send with an optional inline keyboard. The text is sent
     // as a TDLib Rich Message (inputMessageRichMessage with a
     // richMessageSourceHtml source), so headings <h1>..<h6> and the
@@ -108,18 +137,19 @@ public:
                                     int64_t reply_to = 0,
                                     std::string* error_out = nullptr) = 0;
     // Rich Message send: a built parlay::rich::RichMessage (HTML or
-    // Blocks source) + a prebuilt reply_markup JSON (use
-    // TdLibTelegramSender::inlineMarkup(kb), or Json(nullptr) for
-    // none). The default implementation reports "not supported" so
-    // other TelegramSender implementations keep compiling;
-    // TdLibTelegramSender (the only production sender) implements
-    // it for real. Returns the new message id, -1 + error_out on
-    // failure.
-    virtual int64_t sendRichMessage(int64_t chat_id,
-                                    const rich::RichMessage& msg,
-                                    const Json& reply_markup,
-                                    int64_t reply_to = 0,
-                                    std::string* error_out = nullptr);
+    // Blocks source) + inline keyboard. classic_fallback is the
+    // classic-HTML equivalent: on any rich build/send failure the
+    // sender logs and resends classic, so a rich bug never eats a
+    // message (DESIGN-UNIFY §4.4). The default implementation sends
+    // the classic fallback via sendMessageHtml, so test fakes keep
+    // recording readable text; TdLibTelegramSender (the only
+    // production sender) implements the rich path for real.
+    // Returns the new message id, -1 + error_out on failure.
+    virtual int64_t sendRichMessage(
+        int64_t chat_id, const rich::RichMessage& msg,
+        const InlineKeyboard& kb, int64_t reply_to = 0,
+        std::string* error_out = nullptr,
+        const std::string& classic_fallback = "");
     // HTML send with a persistent reply keyboard. Like
     // sendMessageHtml, the text goes out as a Rich Message.
     virtual int64_t sendMessageReplyKb(int64_t chat_id,
@@ -133,9 +163,12 @@ public:
                                         const std::string& text,
                                         int64_t reply_to = 0,
                                         std::string* error_out = nullptr) = 0;
-    // Photo send (caption is classic HTML formattedText — captions
-    // cannot be Rich Messages in TDLib, so <h1>..<h6> in a caption
-    // are downgraded to bold on retry; see sendPhoto). `photo` is a
+    // Photo send. Captions cannot be Rich Messages in TDLib: a
+    // caption with rich-only markup (headings/details/tables) goes
+    // out as the closest rich equivalent (photo block + text
+    // blocks); otherwise the classic HTML caption is kept (already
+    // formattedText with entities) with headings downgraded on
+    // retry. `photo` is a
     // TDLib remote file id (inputFileRemote) or a local file path
     // (inputFileLocal). A remote HTTP(S) URL is NOT valid: the
     // sender fails it honestly and the caller falls back to a text
@@ -150,6 +183,16 @@ public:
                                  const std::string& text,
                                  const InlineKeyboard& kb,
                                  std::string* error_out = nullptr) = 0;
+    // Edit a message to a built RichMessage (photo block survives —
+    // a text edit strips it, which ate the now-playing thumbnail
+    // on seek refresh, 2026-12-11). Default: unsupported.
+    virtual bool editRichMessage(int64_t, int64_t,
+                                 const rich::RichMessage&,
+                                 const InlineKeyboard&,
+                                 std::string* error_out = nullptr) {
+        if (error_out) *error_out = "editRichMessage unsupported";
+        return false;
+    }
     // Edit a photo message's caption (classic HTML formattedText)
     // and/or its keyboard.
     virtual bool editMessageCaption(int64_t chat_id, int64_t message_id,
@@ -176,6 +219,35 @@ public:
                                    const std::string& switch_pm_text,
                                    const std::string& switch_pm_parameter,
                                    std::string* error_out = nullptr) = 0;
+    // Personal variant (TODO1-B inline cache_time): is_personal
+    // results (np/s/l/lib/del/compass/room, per-user state) must
+    // never be served from Telegram's shared inline cache.
+    // Default forwards to answerInlineQuery for test doubles.
+    virtual bool answerInlineQueryEx(const std::string& inline_query_id,
+                                     const Json& results,
+                                     int cache_time_sec, bool is_personal,
+                                     const std::string& switch_pm_text,
+                                     const std::string& switch_pm_parameter,
+                                     std::string* error_out = nullptr) {
+        (void)is_personal;
+        return answerInlineQuery(inline_query_id, results, cache_time_sec,
+                                 switch_pm_text, switch_pm_parameter,
+                                 error_out);
+    }
+    // editInlineMessageMedia: replace a sent inline result's media
+    // with a local audio file (chosen-result upgrade, lemonic
+    // chosen_inline_result.ts). Default: unsupported (test doubles
+    // that do not exercise it).
+    virtual bool editInlineMessageAudio(
+        const std::string& inline_message_id, const std::string& file_path,
+        const std::string& title, const std::string& performer,
+        int64_t duration_sec, const std::string& caption,
+        const InlineKeyboard& kb, std::string* error_out = nullptr) {
+        (void)inline_message_id; (void)file_path; (void)title;
+        (void)performer; (void)duration_sec; (void)caption; (void)kb;
+        if (error_out) *error_out = "editInlineMessageMedia unsupported";
+        return false;
+    }
 
     // getFile/download: download a Telegram file by remote file id
     // into the TDLib files dir (synchronous downloadFile); saved_path_out
@@ -188,6 +260,7 @@ public:
     // "administrator", "member", "restricted", "left", "kicked") or "".
     virtual std::string getChatMemberStatus(int64_t chat_id,
                                             int64_t user_id) = 0;
+    virtual MiniAppChatAccess miniAppAccess(int64_t, int64_t, bool) { return {}; }
     // getChatAdministrators -> ids of creator + administrators.
     virtual std::vector<int64_t> getChatAdministrators(int64_t chat_id) = 0;
     // getChat(id or @username) -> chat id, or 0.
@@ -201,6 +274,17 @@ public:
                                 int64_t message_id) = 0;
     virtual bool copyMessage(int64_t to_chat, int64_t from_chat,
                              int64_t message_id) = 0;
+    // Id-returning forward/copy for broadcast cleanup (port group
+    // A item 6): the delivered message id, 0 when delivered but
+    // the id is unknown (test doubles), -1 on failure.
+    virtual int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                                     int64_t message_id) {
+        return forwardMessage(to_chat, from_chat, message_id) ? 0 : -1;
+    }
+    virtual int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                                  int64_t message_id) {
+        return copyMessage(to_chat, from_chat, message_id) ? 0 : -1;
+    }
     // sendDocument(chat_id, filename, content, caption): the /broadcast
     // failure list goes out as an errors.txt attachment.
     virtual int64_t sendDocument(int64_t chat_id,
@@ -227,6 +311,84 @@ public:
     // Invite-link-era helper kept for the share flow: resolve a user id
     // to a display name (best effort).
     virtual std::string getUserMention(int64_t user_id) = 0;
+    // Assistant auto-join (NoxBeats ensure_assistant / TgMusicBot
+    // membership.go): bot creates invite link, unbans, approves join
+    // request. Default: unsupported (test doubles).
+    virtual std::string createChatInviteLink(int64_t chat_id,
+                                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return "";
+    }
+    virtual bool unbanChatMember(int64_t chat_id, int64_t user_id) { return false; }
+    virtual bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) { return false; }
+    // getUserProfileAudios(user_id, limit): the user's profile
+    // audios (item 9). Default: unsupported (test doubles opt in).
+    virtual bool getUserProfileAudios(int64_t user_id, int limit,
+                                      std::vector<ProfileAudio>& out,
+                                      std::string& error_out) {
+        (void)user_id; (void)limit; (void)out;
+        error_out = "unsupported";
+        return false;
+    }
+    // getMessage -> audio remote file id + size/duration (item 12
+    // file-id capture after a send). Default: unsupported.
+    // TODO1-D moderation (Parvati admin.rs): setChatMemberStatus
+    // kinds ban|kick|unban|promote|demote; until_date unix (0 =
+    // forever, ban only). Default: unsupported (test doubles opt in).
+    virtual bool setMemberStatus(int64_t, int64_t, const std::string&,
+                                 int64_t, std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool pinMessage(int64_t, int64_t, bool,
+                            std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    // Batch delete (purge): ids deleted best-effort in one call.
+    virtual bool deleteMessages(int64_t, const std::vector<int64_t>&,
+                                std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    // Send into a forum thread (daslui voting thread). Default:
+    // plain send ignoring the thread (test doubles).
+    virtual int64_t sendMessageHtmlThread(int64_t chat_id,
+                                          const std::string& text,
+                                          const InlineKeyboard& kb,
+                                          int64_t /*thread_id*/,
+                                          std::string* error_out = nullptr) {
+        return sendMessageHtml(chat_id, text, kb, 0, error_out);
+    }
+    // TODO1-D MiniApp chat (Parvati webapp chat/members): raw TDLib
+    // getChatHistory / getSupergroupMembers / addMessageReaction /
+    // viewMessages, JSON out. Default: unsupported.
+    virtual bool chatHistory(int64_t, int, Json&,
+                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool chatMembers(int64_t, int, Json&,
+                             std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool reactMessage(int64_t, int64_t, const std::string&,
+                              std::string* error_out = nullptr) {
+        if (error_out) *error_out = "unsupported";
+        return false;
+    }
+    virtual bool viewMessages(int64_t, const std::vector<int64_t>&) {
+        return false;
+    }
+    virtual bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                                       std::string& file_id_out,
+                                       int64_t& size_out,
+                                       int64_t& duration_out) {
+        (void)chat_id; (void)message_id;
+        file_id_out.clear(); size_out = 0; duration_out = 0;
+        return false;
+    }
 };
 
 // TelegramSender over the TDLib bot session (TdLibClient::call).
@@ -235,18 +397,29 @@ public:
 class TdLibTelegramSender : public TelegramSender {
 public:
     // data_dir is used for the sendDocument temp file only.
-    TdLibTelegramSender(TdLibClient& bot, std::string data_dir);
+    // sender_is_bot: the session kind. richMessageSourceHtml is
+    // bots-only; a non-bot (assistant/userbot) sender is gated to
+    // richMessageSourceBlocks + classic fallback in sendRichMessage
+    // (DESIGN-UNIFY §4.7). Production constructs this over the bot
+    // session; the assistant session never sends messages today.
+    TdLibTelegramSender(TdLibClient& bot, std::string data_dir,
+                        bool sender_is_bot = true);
+    bool senderIsBot() const { return sender_is_bot_; }
     bool sendMessage(int64_t chat_id, const std::string& text,
                      std::string& error_out) override;
     int64_t sendMessageId(int64_t chat_id, const std::string& text,
                           int64_t reply_to = 0,
                           std::string* error_out = nullptr) override;
+    int64_t sendPlainTextId(int64_t chat_id, const std::string& text,
+                            int64_t reply_to = 0,
+                            std::string* error_out = nullptr) override;
     int64_t sendMessageHtml(int64_t chat_id, const std::string& text,
                             const InlineKeyboard& kb, int64_t reply_to = 0,
                             std::string* error_out = nullptr) override;
     int64_t sendRichMessage(int64_t chat_id, const rich::RichMessage& msg,
-                            const Json& reply_markup, int64_t reply_to = 0,
-                            std::string* error_out = nullptr) override;
+                            const InlineKeyboard& kb, int64_t reply_to = 0,
+                            std::string* error_out = nullptr,
+                            const std::string& classic_fallback = "") override;
     int64_t sendMessageReplyKb(int64_t chat_id, const std::string& text,
                                const ReplyKeyboard& kb, int64_t reply_to = 0,
                                std::string* error_out = nullptr) override;
@@ -258,6 +431,10 @@ public:
                       std::string* error_out = nullptr) override;
     bool editMessageText(int64_t chat_id, int64_t message_id,
                          const std::string& text, const InlineKeyboard& kb,
+                         std::string* error_out = nullptr) override;
+    bool editRichMessage(int64_t chat_id, int64_t message_id,
+                         const rich::RichMessage& msg,
+                         const InlineKeyboard& kb,
                          std::string* error_out = nullptr) override;
     bool editMessageCaption(int64_t chat_id, int64_t message_id,
                             const std::string& caption,
@@ -275,12 +452,28 @@ public:
                            const std::string& switch_pm_text,
                            const std::string& switch_pm_parameter,
                            std::string* error_out = nullptr) override;
+    bool answerInlineQueryEx(const std::string& inline_query_id,
+                             const Json& results, int cache_time_sec,
+                             bool is_personal,
+                             const std::string& switch_pm_text,
+                             const std::string& switch_pm_parameter,
+                             std::string* error_out = nullptr) override;
+    bool editInlineMessageAudio(const std::string& inline_message_id,
+                                const std::string& file_path,
+                                const std::string& title,
+                                const std::string& performer,
+                                int64_t duration_sec,
+                                const std::string& caption,
+                                const InlineKeyboard& kb,
+                                std::string* error_out = nullptr) override;
     bool downloadFile(const std::string& file_id,
                       const std::string& dest_dir,
                       std::string& saved_path_out,
                       std::string& error_out) override;
     std::string getChatMemberStatus(int64_t chat_id,
                                     int64_t user_id) override;
+    MiniAppChatAccess miniAppAccess(int64_t chat_id, int64_t user_id,
+                                  bool for_send) override;
     std::vector<int64_t> getChatAdministrators(int64_t chat_id) override;
     int64_t getChatId(const std::string& username_or_id) override;
     bool deleteMessage(int64_t chat_id, int64_t message_id) override;
@@ -289,6 +482,10 @@ public:
                         int64_t message_id) override;
     bool copyMessage(int64_t to_chat, int64_t from_chat,
                      int64_t message_id) override;
+    int64_t forwardMessageId(int64_t to_chat, int64_t from_chat,
+                             int64_t message_id) override;
+    int64_t copyMessageId(int64_t to_chat, int64_t from_chat,
+                          int64_t message_id) override;
     int64_t sendDocument(int64_t chat_id, const std::string& filename,
                          const std::string& content,
                          const std::string& caption,
@@ -303,6 +500,37 @@ public:
                       const std::string& caption, const InlineKeyboard& kb,
                       std::string* error_out = nullptr) override;
     std::string getUserMention(int64_t user_id) override;
+    bool setMemberStatus(int64_t chat_id, int64_t user_id,
+                         const std::string& kind, int64_t until_date,
+                         std::string* error_out = nullptr) override;
+    bool pinMessage(int64_t chat_id, int64_t message_id, bool unpin,
+                    std::string* error_out = nullptr) override;
+    bool deleteMessages(int64_t chat_id,
+                        const std::vector<int64_t>& message_ids,
+                        std::string* error_out = nullptr) override;
+    int64_t sendMessageHtmlThread(int64_t chat_id, const std::string& text,
+                                  const InlineKeyboard& kb,
+                                  int64_t thread_id,
+                                  std::string* error_out = nullptr) override;
+    bool chatHistory(int64_t chat_id, int limit, Json& out,
+                     std::string* error_out = nullptr) override;
+    bool chatMembers(int64_t chat_id, int limit, Json& out,
+                     std::string* error_out = nullptr) override;
+    bool reactMessage(int64_t chat_id, int64_t message_id,
+                      const std::string& emoji,
+                      std::string* error_out = nullptr) override;
+    bool viewMessages(int64_t chat_id,
+                      const std::vector<int64_t>& message_ids) override;
+    std::string createChatInviteLink(int64_t chat_id,
+                                     std::string* error_out = nullptr) override;
+    bool unbanChatMember(int64_t chat_id, int64_t user_id) override;
+    bool approveChatJoinRequest(int64_t chat_id, int64_t user_id) override;
+    bool getUserProfileAudios(int64_t user_id, int limit,
+                              std::vector<ProfileAudio>& out,
+                              std::string& error_out) override;
+    bool getMessageAudioFileId(int64_t chat_id, int64_t message_id,
+                               std::string& file_id_out, int64_t& size_out,
+                               int64_t& duration_out) override;
 
     // TDLib replyMarkup JSON for an inline keyboard (Json(nullptr)
     // when empty = "pass null if none"). Public so the serialisation
@@ -336,8 +564,31 @@ private:
                           const std::string& caption, bool audio,
                           std::string* error_out);
 
+    // Rich send with a prebuilt reply_markup (inline/reply/remove
+    // keyboard variants share the fallback logic).
+    int64_t sendRichWithMarkup(int64_t chat_id,
+                               const rich::RichMessage& msg,
+                               const Json& reply_markup, int64_t reply_to,
+                               const std::string& classic_fallback,
+                               std::string* error_out);
+    // Classic resend for a failed rich send: classic HTML via
+    // parseTextEntities, plain stripped text if that parse fails.
+    int64_t sendClassicFallback(int64_t chat_id,
+                                const std::string& classic_html,
+                                const Json& reply_markup, int64_t reply_to,
+                                const std::string& rich_error,
+                                std::string* error_out);
+    // Rich-media equivalent for a caption classic cannot carry:
+    // media block + caption text blocks. kind: photo|audio|document.
+    int64_t sendRichMediaCaption(int64_t chat_id, const std::string& kind,
+                                 const std::string& file,
+                                 const std::string& caption_html,
+                                 const InlineKeyboard& kb,
+                                 std::string* error_out);
+
     TdLibClient& bot_;
     std::string data_dir_;
+    bool sender_is_bot_ = true;
 };
 
 struct CommandContext {
@@ -363,10 +614,14 @@ public:
     Dispatcher(const Config& cfg, TelegramSender& tg, IpcClient& ipc,
                Store& store, TdLibClient& assistant, RateLimiter& limiter,
                const std::string& bot_username);
+    ~Dispatcher();
 
     // Handle one incoming message. Non-commands and denied commands are
     // answered (or ignored) here, never by the caller.
     void handleMessage(const TgMessage& msg);
+    std::string startPmText(const TgUser& user) const;
+    std::string helpMenuText() const;
+    std::string stoppedCardText(const TgCallbackQuery& cq) const;
 
     // Handle one callback_query update (Phase 9, UI_INVENTORY.md §1):
     // the "pl:<domain>:<verb>[:<arg>…]" namespace only. Unknown
@@ -400,6 +655,10 @@ public:
     // Blacklisted users and (under maintenance) non-sudo users get
     // empty results, silently — the same rule as chat auth (§13).
     void handleInlineQuery(const TgInlineQuery& iq);
+    // Chosen inline result (lemonic chosen_inline_result.ts): when
+    // the sent result was an article (no stream URL), download the
+    // track and edit the inline message into real audio in place.
+    void handleChosenInlineResult(const TgChosenInlineResult& chosen);
     // Forward a DM media message to the pending share target (§22).
     // Audio/voice go by file_id with the feedback buttons; other
     // media is forwarded as-is (no send-by-file_id call exists for
@@ -425,6 +684,17 @@ public:
     // this once per loop iteration; tests call it directly after
     // enqueueing.
     void processPendingWork();
+    // 15s now-playing progress refresh (seek bar must move while
+    // playing; before, it only changed on button taps).
+    void tickProgressCards();
+    std::chrono::steady_clock::time_point last_progress_tick_{};
+    // Assistant-session TDLib update (main thread). Only
+    // updateGroupCallParticipant is acted on: it feeds the
+    // backend's live-voice speaker detection
+    // (livevoice.participant) with the participant's SSRC,
+    // speaking flag and join/leave transition. Everything else
+    // is dropped — the assistant is not a command surface.
+    void onAssistantUpdate(const Json& upd);
 
     // Background loop: clean-mode sweeper only (the 5-second
     // loop/autoplay watcher and the core-follow pass are deleted —
@@ -432,6 +702,39 @@ public:
     void startBackground();
     void stopBackground();
     void setBotId(int64_t id) { bot_id_ = id; }
+    // Step 5: the assistant account id (membership/activity intake
+    // watches the assistant session, Parlay's own account). Setting
+    // it also clears stored transport state (activity.reset:
+    // connected state never survives a restart).
+    void setAssistantId(int64_t id);
+    int64_t assistantId() const { return assistant_id_; }
+    // Assistant pool (TODO1-B): main wires the dual session so
+    // join/leave/ensure can route to assistant-2..N; account ids
+    // per pool index for membership checks.
+    void setAssistantPool(TdLibDualSession* pool) { pool_ = pool; }
+    void setAssistantAccountId(int index, int64_t id) {
+        assistant_account_ids_[index] = id;
+        if (index == 0) assistant_id_ = id;
+    }
+    int64_t assistantAccountId(int index) const {
+        auto it = assistant_account_ids_.find(index);
+        return it == assistant_account_ids_.end() ? 0 : it->second;
+    }
+    // Step 5 membership audit: one updateChatMember for the bot or
+    // assistant account. Added/removed transitions are appended to
+    // the backend audit bucket (membership.event) and, for the
+    // assistant, notified to the owner as a rich card (never into
+    // the triggering chat — Parlay MembershipNotifier). A removal
+    // also marks VC activity membership_removed. Returns true when
+    // an audit row was written.
+    bool handleMembershipUpdate(const TgChatMemberUpdate& upd,
+                                int64_t account_id);
+    // Step 5 VC activity: assistant-session group-call observations
+    // (updateGroupCall / updateChatVideoChat / participant row),
+    // merged into the backend vc_activity bucket via activity.*.
+    void handleGroupCallUpdate(const TgGroupCallUpdate& upd);
+    void handleGroupCallParticipant(
+        const TgGroupCallParticipantUpdate& upd);
     void setBotUsername(const std::string& name) { bot_username_ = name; }
 
     // HTTP API seam (core_api.hpp VcStateProvider): live engine state
@@ -451,6 +754,14 @@ public:
     // minus the Telegram permission check and reply. False + error
     // when nothing is playing or the backend mute/unmute fails.
     bool muteVoice(int64_t chat_id, bool mute, std::string& error);
+    // TODO1-D MiniApp chat (Parvati webapp chat/members/admin/DM):
+    // one entry for core_api /v1/chat/* — op history|send|delete|
+    // react|read|members|ban|unban|dm, args flat JSON, result JSON.
+    // Caller (backend gateway) has already authenticated the MiniApp
+    // user; user_id here is that user, checked for chat admin on
+    // ban/unban and for membership-known chats on send/history.
+    bool apiChat(const std::string& op, const Json& args, Json& out,
+                 std::string& error);
 
     // Pure /speedtest helpers (no I/O; unit-tested in
     // dispatcher_test.cpp): Mbps from a byte count + elapsed seconds,
@@ -553,22 +864,37 @@ private:
     // TdLibVoiceCall (voice_call.cpp) minus the ntgcalls half: the
     // backend owns the call and the audio, the core only signals.
     int32_t groupCallId(int64_t chat_id, std::string& error);
+    int32_t groupCallId(TdLibClient& client, int64_t chat_id,
+                        std::string& error);
     int32_t createVideoChat(int64_t chat_id, const std::string& title,
                             std::string& error);
+    int32_t createVideoChat(TdLibClient& client, int64_t chat_id,
+                            const std::string& title, std::string& error);
     std::string joinVideoChat(int32_t group_call_id,
                               const std::string& local_sdp, bool video,
                               std::string& error);
+    std::string joinVideoChat(TdLibClient& client,
+                              int32_t group_call_id,
+                              const std::string& local_sdp, bool video,
+                              std::string& error);
+    // Pool routing helpers.
+    TdLibClient* assistantClientFor(const std::string& assistant_id);
+    int assistantIndexFor(const std::string& assistant_id) const;
     // Full join for one JoinRequest: resolve/create the video chat,
     // joinVideoChat, fill response_out {remote_sdp, group_call_id}.
     // False + error when any step fails (no fake success).
     bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
-                         Json& response_out, std::string& error);
+                         Json& response_out, std::string& error,
+                         bool video = false);
+    bool doJoinVideoChat(int64_t chat_id, const std::string& local_sdp,
+                         const std::string& assistant_id,
+                         Json& response_out, std::string& error,
+                         bool video = false);
     // Main-thread handling of one dequeued backend event.
     void onTrackEvent(const std::string& event, const Json& data);
-    // PlayProgress event for an in-flight /play: edit that play's
-    // status message (resolved / thumbnail / joining). Events for a
-    // chat with no registered status, or with a stale status id, are
-    // ignored — a silent /play never shows progress.
+    // PlayProgress event for an in-flight /play: deliberately no UI
+    // (user order 2026-12-12: no next-action narration; the emoji
+    // ack is edited once, into the final card).
     void onPlayProgress(const Json& data);
     // --- /play async status flow (NoxBeats/TgMusicBot/Parvati) --------
     // Send the status message the moment /play lands and register it
@@ -602,6 +928,8 @@ private:
     // Called from processPendingWork() (the pump drains ~1/s, so a
     // slow stage still surfaces within about a second).
     void flushPlayStatusEdits();
+    bool editPlayStatusError(int64_t chat, int64_t status_id,
+                             const IpcResult& r);
     // Run one vc.play off the main thread: the blocking IPC happens
     // on a worker thread (IpcClient::call is multiplexed and safe
     // from any thread) while the main thread keeps pumping, so
@@ -648,6 +976,12 @@ private:
     // HTML reply with an inline keyboard.
     int64_t replyKb(const CommandContext& ctx, const std::string& text,
                     const InlineKeyboard& kb);
+    // Rich-card reply (rich_ui::RichCard: blocks + classic fallback
+    // + styled keyboard). Falls back to replyKb(classic_html) when
+    // the card failed to build; the sender itself falls back
+    // rich->classic on send failure.
+    int64_t replyRich(const CommandContext& ctx,
+                      const rich_ui::RichCard& card);
     // HTML reply with a persistent reply keyboard (or remove the
     // keyboard when remove_kb is true).
     int64_t replyReplyKb(const CommandContext& ctx, const std::string& text,
@@ -682,6 +1016,8 @@ private:
     // Edit only the keyboard of the message a button sits on.
     bool editCbKeyboard(const TgCallbackQuery& cq, const InlineKeyboard& kb);
     void replyError(const CommandContext& ctx, const IpcResult& r);
+    // Edit an existing message (the /play emoji ack) into the clean
+    // error card. False when the edit failed (message gone).
     void logToLogger(const std::string& text);
     // Report an engine/send failure to the owner: one Rich Message
     // DM to cfg_.owner_id (works from any chat, including groups)
@@ -692,6 +1028,8 @@ private:
     void reportOwnerError(const std::string& action, int64_t chat_id,
                           const std::string& error);
     void scheduleDelete(int64_t chat_id, int64_t message_id, int minutes);
+    void scheduleDeleteAfter(int64_t chat_id, int64_t message_id,
+                             int seconds);
     void deleteCommandMessage(const CommandContext& ctx);
 
     // --- Phase 9 card rendering (ui_texts.hpp templates) -----------------
@@ -706,7 +1044,8 @@ private:
                                     const std::string& title,
                                     const std::string& artist,
                                     const std::string& bot_username);
-    static ui_texts::CardTrack cardTrack(const Json& track, int64_t requested_by);
+    std::string qualityLine(int64_t chat_id);
+    ui_texts::CardTrack cardTrack(const Json& track, int64_t requested_by);
     // Per-chat settings snapshot (backend chat.settings, Q7) +
     // diffed write-back. False when a backend write failed.
     ui_texts::ChatSettings chatSettings(int64_t chat_id);
@@ -719,7 +1058,12 @@ private:
     // screen with a Back button); it answers nothing — the caller
     // answers the callback query exactly once first.
     bool fetchQuality(int64_t chat_id, ui_texts::QualityInfo& out);
-    void renderQualityScreen(const TgCallbackQuery& cq);
+    void renderQualityScreen(const TgCallbackQuery& cq,
+                             int from_page = 2);
+    // Apply a quality change to the running call immediately
+    // (backend rejoins + resumes same position). No-op when no
+    // call is live. Returns false only on a live-apply failure.
+    bool applyQualityLive(int64_t chat_id);
     bool thumbnailsOn(int64_t chat_id) {
         return settingsFor(chat_id).thumbnails;
     }
@@ -760,6 +1104,15 @@ private:
     // Record / read the last now-playing card message for a chat:
     // store "card:<chat>" = "photo|<id>" or "text|<id>".
     void recordCard(int64_t chat_id, int64_t message_id, bool is_photo);
+    // Queue-card lifecycle (2026-12-12): every queued card is
+    // recorded by track token so it can be edited when the track
+    // plays / is skipped / removed / the queue clears — never a
+    // stale card with a dead Play Now button.
+    void recordQueueCard(int64_t chat_id, const std::string& token,
+                         int64_t message_id, const std::string& title);
+    void settleQueueCard(int64_t chat_id, const std::string& token,
+                         const std::string& state);
+    void settleAllQueueCards(int64_t chat_id, const std::string& state);
     bool cardInfo(int64_t chat_id, int64_t& message_id, bool& is_photo);
     // Report a card's message id back to the backend (vc.card):
     // the backend persists it on the room's front track, so the id
@@ -776,7 +1129,10 @@ private:
     // no active playback (or the queue fetch fails).
     bool buildQueueCard(int64_t chat_id, bool show_all,
                         std::string& text_out, InlineKeyboard& kb_out,
-                        std::string& thumb_out);
+                        std::string& thumb_out,
+                        ui_texts::CardTrack* now_out = nullptr,
+                        std::vector<ui_texts::CardTrack>* up_out = nullptr,
+                        std::size_t* total_out = nullptr);
     // Resolve a queue token to its queue item (vc.queue list) + the
     // 1-based position the engine's remove action wants. False when
     // the token is unknown/expired.
@@ -842,6 +1198,8 @@ private:
                                                 const std::string& query,
                                                 const Json& results,
                                                 int page);
+    static std::vector<rich_ui::SearchRow> searchResultRows(
+        const Json& results, int page);
     // Play the search result at 1-based index n from the stored session.
     // False + error when there is no session or the index is out of range.
     bool playSearchPick(const TgCallbackQuery& cq, int64_t user_id, int n,
@@ -894,6 +1252,24 @@ private:
                  const std::vector<std::string>& parts);
     void cbSpotify(const TgCallbackQuery& cq,
                   const std::vector<std::string>& parts);
+    // Step 5: pl:compass:fb:<token> — owner-bound +/- feedback.
+    void cbCompass(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    // Step 5 helpers: render a Compass item list as a rich card
+    // (suggestions reply + hourly DM share this), and the backend
+    // event that delivers hourly picks to the user's DM.
+    rich_ui::RichCard compassCardFromItems(const std::string& title,
+                                          const Json& items);
+    void onCompassDelivery(const Json& data);
+    // Inline "compass" query: suggestion articles with +/- buttons.
+    void handleInlineCompass(const TgInlineQuery& iq);
+    // Live-voice buttons (step 3): pl:live:<verb>:<chat>[:<arg>].
+    void cbLive(const TgCallbackQuery& cq,
+                const std::vector<std::string>& parts);
+    // ML buttons (step 6): pl:ml:<verb>:<token>.
+    void cbMl(const TgCallbackQuery& cq,
+              const std::vector<std::string>& parts);
+    bool mlTargetTrack(const CommandContext& ctx, std::string& track_id);
     // Run one player action for a chat (shared by /commands and
     // callbacks): pause/resume/replay/skip/stop/mute/unmute/seek±15/
     // autoplay/shuffle/refresh/voldec/volinc. Returns false + error
@@ -956,6 +1332,18 @@ private:
 
     // Handlers: playback / queue.
     void onStart(const CommandContext& ctx);
+    // Step 4 listen rooms (Parlay bot.py companion surface).
+    void onRoom(const CommandContext& ctx);
+    void onRooms(const CommandContext& ctx);
+    void cbListenRoom(const TgCallbackQuery& cq, const std::string& token);
+    std::string listenRoomCallback(int64_t owner_id, const std::string& kind,
+                                   const Json& payload);
+    std::string roomUrlFor(const Json& data, const std::string& room_id);
+    void sendRoomCard(const CommandContext& ctx, const Json& data);
+    // Live TDLib membership/authority for a group user; also caches
+    // the fact in the backend for Mini App gateway checks.
+    void verifiedGroupFacts(int64_t chat_id, int64_t user_id, bool& member,
+                            bool& authority);
     void onHelp(const CommandContext& ctx);
     void onPlay(const CommandContext& ctx);
     void onMix(const CommandContext& ctx);
@@ -964,6 +1352,8 @@ private:
     void onPause(const CommandContext& ctx);
     void onResume(const CommandContext& ctx);
     void onSkip(const CommandContext& ctx);
+    void onPrevious(const CommandContext& ctx);
+    void onRequestVote(const CommandContext& ctx);
     void onAutoplaySkip(const CommandContext& ctx);
     void onQueue(const CommandContext& ctx);
     void onStop(const CommandContext& ctx);
@@ -980,6 +1370,31 @@ private:
     void onBass(const CommandContext& ctx);
     void onMute(const CommandContext& ctx);
     void onJoin(const CommandContext& ctx);
+    // Live voice (unification step 3): /live join|stop|status|
+    // persona|voice|transport and /tem [1-30] over the backend
+    // livevoice.* actions. Status is open to everyone; state
+    // changes go through canManageVc like /join and /mute.
+    void onLive(const CommandContext& ctx);
+    void onTem(const CommandContext& ctx);
+    // One livevoice.* IPC call for a chat (extra fields merged
+    // into the {chat_id} body).
+    IpcResult liveCall(const std::string& action, int64_t chat_id,
+                       const Json& extra = Json());
+    // Rich status card + classic equivalent + styled keyboard
+    // from a livevoice status object.
+    rich_ui::RichCard liveStatusCard(int64_t chat_id, const Json& data);
+    std::string liveStatusHtml(const Json& data);
+    InlineKeyboard liveStatusKeyboard(int64_t chat_id, bool running);
+    // Persona pick card (30 templates) / transport pick card.
+    rich_ui::RichCard livePersonaCard(int64_t chat_id, const Json& data);
+    rich_ui::RichCard liveTransportCard(int64_t chat_id, const Json& data);
+    // Render a status/persona/transport card as a fresh reply;
+    // false (error already replied) on backend failure.
+    bool replyLiveStatus(const CommandContext& ctx, int64_t chat_id,
+                         const IpcResult& r);
+    bool replyLivePersona(const CommandContext& ctx, int64_t chat_id);
+    bool replyLiveTransport(const CommandContext& ctx, int64_t chat_id,
+                            const IpcResult& r);
     // Play a replied-to (or captioned) Telegram file: download via
     // TDLib, then hand it to the backend with vc.play_file (§3.3).
     // The backend owns playback; the core never claims a play it
@@ -988,7 +1403,7 @@ private:
     // already reported); true when the file is playing or queued.
     bool playRepliedFile(const CommandContext& ctx,
                          const std::string& file_id,
-                         const std::string& title, const std::string& kind);
+                         const std::string& title, const std::string& kind, bool force = false);
     // Shared post-play rendering for onPlay and playRepliedFile (the
     // vc.play / vc.play_file response is the same shape): duration-
     // limit stop, call-active marking, last-track bookkeeping, logger
@@ -1016,12 +1431,25 @@ private:
     // PlayProgress events so the core can route them to the right
     // in-flight /play status message; 0 omits the field.
     Json vcPlayBody(int64_t chat, const std::string& query,
-                    int64_t requested_by, int64_t play_status_id = 0);
+                    int64_t requested_by, int64_t play_status_id = 0,
+                    bool video = false, bool force = false, bool play_next = false);
     void onReplay(const CommandContext& ctx);
     void onPlayer(const CommandContext& ctx);
     void onLyrics(const CommandContext& ctx);
     // Handlers: search / download / radio / share / engine.
     void onSearch(const CommandContext& ctx);
+    // /genre [name|id]: Deezer genre browse (beetube providers/music.js).
+    void onGenre(const CommandContext& ctx);
+    // Typed collection card (lemonic createSearchResults): fetch
+    // search.query type=collection, render tracklist + Play all /
+    // Download all, store tracks as the search session.
+    bool renderCollectionCard(const TgCallbackQuery& cq,
+                              const std::string& kind,
+                              const std::string& id);
+    void deliverDeezerCollection(const TgCallbackQuery& cq,
+                                 const std::string& kind,
+                                 const std::string& id,
+                                 const std::string& mode);
     void onDownload(const CommandContext& ctx);
     // The blocking download.* POST runs here, on a worker thread —
     // never on the main thread, which must keep pumping TDLib
@@ -1072,7 +1500,36 @@ private:
     void onAutoplay(const CommandContext& ctx);
     void onChannelplay(const CommandContext& ctx);
     void onUserbot(const CommandContext& ctx);
+    void onClearAss(const CommandContext& ctx);
+    void onLeaveAll(const CommandContext& ctx);
+    // NoxBeats ensure_assistant: membership check, unban, invite link,
+    // assistant joins, approve join request. False = message sent.
+    bool ensureAssistant(const CommandContext& ctx, int64_t vc);
+    // Generalized ensure for one pool assistant with join
+    // recovery (TODO1-B): invite-hash-expired refetch once,
+    // join-request self-approve, CHANNELS_TOO_MUCH leave-5-
+    // inactive + retry once, flood <=10s sleep+retry same /
+    // >10s surface for backend rotation. quiet = no user reply
+    // (join-request path; error carries the reason).
+    bool ensureAssistantClient(TdLibClient& client, int64_t account_id,
+                               int64_t vc, std::string& error,
+                               const CommandContext* ctx = nullptr);
+    int leaveInactiveChats(TdLibClient& client, int64_t keep_chat,
+                           int max_leave);
     void onDownloadSettings(const CommandContext& ctx);
+    // Handlers: ML companion (step 6, ml.* via backend broker).
+    void onMood(const CommandContext& ctx);
+    void onNever(const CommandContext& ctx);
+    void onAnchor(const CommandContext& ctx);
+    void onAdventurous(const CommandContext& ctx);
+    void onWhy(const CommandContext& ctx);
+    void onDigest(const CommandContext& ctx);
+    void onJournal(const CommandContext& ctx);
+    void onFeelLike(const CommandContext& ctx);
+    void onListenTo(const CommandContext& ctx);
+    void sendMlRecs(int64_t chat_id, int64_t reply_to,
+                    const std::string& heading, const Json& data);
+    void onMlEvent(const std::string& event, const Json& data);
     // Handlers: named playlists (Parvati/TgMusicBot model, §17).
     void onCreatePlaylist(const CommandContext& ctx);
     void onDeletePlaylist(const CommandContext& ctx);
@@ -1088,11 +1545,60 @@ private:
     void onStatus(const CommandContext& ctx);
     void onNow(const CommandContext& ctx);
     void onRepo(const CommandContext& ctx);
+    // Step 5: /compass on|off|reset|delete|count [1-10]|suggestions
+    // (Parlay companion-bot command, now on the core bot session).
+    void onCompass(const CommandContext& ctx);
     // Handlers: admin / sudo / broadcast / tools.
     void onAuth(const CommandContext& ctx);
     void onAuthlist(const CommandContext& ctx);
     void onAdmincache(const CommandContext& ctx);
     void onRmcache(const CommandContext& ctx);
+    void onCleanup(const CommandContext& ctx);
+    void onSoulseekChat(const CommandContext& ctx);
+    void cbCleanup(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    // Port group B (items 9-16): profile-audio bare /play, NetEase
+    // QR login, file-id cache + cache chat, library browse /
+    // maintain / retag, cross-service /resolve, upload/import.
+    bool playProfileAudios(const CommandContext& ctx, bool force);
+    void onNelogin(const CommandContext& ctx);
+    void onSetCacheChat(const CommandContext& ctx);
+    void onLibrary(const CommandContext& ctx);
+    void onMaintain(const CommandContext& ctx);
+    void onRetag(const CommandContext& ctx);
+    void onResolve(const CommandContext& ctx);
+    void onUpload(const CommandContext& ctx);
+    void onImport(const CommandContext& ctx);
+    void cbLib(const TgCallbackQuery& cq,
+               const std::vector<std::string>& parts);
+    void cbUpload(const TgCallbackQuery& cq,
+                  const std::vector<std::string>& parts);
+    void cbNelogin(const TgCallbackQuery& cq,
+                   const std::vector<std::string>& parts);
+    std::vector<int64_t> sudoIds();
+    void dmSudoers(const std::string& text, const InlineKeyboard& kb);
+    // Report a just-sent audio message's file_id to the backend
+    // song cache (cache.song.put). Best-effort, never blocks UX.
+    void captureFileId(int64_t chat_id, int64_t message_id,
+                       const Json& track, int64_t user_id,
+                       const std::string& file_path);
+    // Inline audio: known cached_file_id, else pre-upload the
+    // local file (cache chat, else requester DM + delete) and
+    // cache the file_id (music-bot _ensure_cached). "" on failure.
+    std::string ensureCachedFileId(const Json& track, int64_t user_id);
+    Json inlineCachedAudioResult(const Json& track, const std::string& id,
+                                 const std::string& file_id,
+                                 const InlineKeyboard& kb);
+    // Short callback token -> track id (inline del buttons; raw
+    // ids can exceed the 64-byte callback limit).
+    std::string mintTrackToken(const std::string& track_id);
+    // Post download.prefs to the backend (step 7 wiring: the
+    // /download-settings UI previously kept prefs only in the
+    // core store, so downloads never saw them). False = backend
+    // refused/unreachable; caller must not claim success.
+    bool syncDownloadPrefs(int64_t user_id, const std::string& format,
+                           bool use_youtube, const std::string& tpl,
+                           std::string& error);
     void onScan(const CommandContext& ctx);
     void onShareScan(const CommandContext& ctx);
     void onBlacklist(const CommandContext& ctx);
@@ -1101,6 +1607,7 @@ private:
     void onListSudo(const CommandContext& ctx);
     void onActiveVc(const CommandContext& ctx);
     void onBroadcast(const CommandContext& ctx);
+    void onStopBroadcast(const CommandContext& ctx);
     void onMaintenance(const CommandContext& ctx);
     void onAutoleave(const CommandContext& ctx);
     void onJson(const CommandContext& ctx);
@@ -1108,12 +1615,41 @@ private:
     void onBug(const CommandContext& ctx);
     void onPrivacy(const CommandContext& ctx);
     void onPing(const CommandContext& ctx);
+    void onStreamStats(const CommandContext& ctx);
     void onStats(const CommandContext& ctx);
     void onEval(const CommandContext& ctx);
     void onLogs(const CommandContext& ctx);
     void onLogger(const CommandContext& ctx);
     void onRestart(const CommandContext& ctx);
     // Handlers: RTMP.
+    // --- TODO1 group D (optional locales/moderation/etc) ---
+    void onModeration(const CommandContext& ctx);
+    void onWelcome(const CommandContext& ctx);
+    void onNotes(const CommandContext& ctx);
+    void onFilters(const CommandContext& ctx);
+    void onChatbot(const CommandContext& ctx);
+    void onInbox(const CommandContext& ctx);
+    void onVoteChat(const CommandContext& ctx);
+    void onAntispam(const CommandContext& ctx);
+    void onCompanion(const CommandContext& ctx);  // skippage/magic/profanity
+    void onProgramme(const CommandContext& ctx);  // Music163 programme
+    void onGuest(const CommandContext& ctx);      // Music163 guest info
+    // Plain group text hooks: #note, keyword filters, addressed
+    // chatbot. True when consumed. (Privacy mode: plain text only
+    // reaches the bot when it is admin or privacy is off.)
+    bool handlePlainGroupText(const TgMessage& msg);
+    // DM chatbot text (when /chatbot on). True when consumed.
+    bool handleChatbotText(const TgMessage& msg);
+    std::string chatLang(int64_t chat_id);
+    std::string trChat(int64_t chat_id, const std::string& key);
+    int64_t moderationTarget(const CommandContext& ctx,
+                             std::string& rest_args);
+    void noteRateDenial(const CommandContext& ctx);  // anti-spam
+    bool callbackRateLimited(const TgCallbackQuery& cq);
+    void scheduleRevert(int64_t chat_id, const std::string& kind,
+                        int seconds);
+    void tickReverts();
+    static int parseDurationSec(const std::string& s);
     void onSetRtmp(const CommandContext& ctx);
     void onStream(const CommandContext& ctx);
     void onStreamStop(const CommandContext& ctx);
@@ -1124,9 +1660,12 @@ private:
     IpcClient& ipc_;
     Store& store_;
     TdLibClient& assistant_;
+    TdLibDualSession* pool_ = nullptr;
+    std::map<int, int64_t> assistant_account_ids_;
     RateLimiter& limiter_;
     std::string bot_username_;
     int64_t bot_id_ = 0;
+    int64_t assistant_id_ = 0;  // step 5 membership/activity account
     // Reentrancy guard for reportOwnerError: while an owner
     // notification is in flight, a nested failure only logs.
     bool notifying_owner_ = false;
@@ -1199,24 +1738,84 @@ private:
         int64_t message_id = 0;
         int64_t last_edit_us = 0;
         std::string last_text;
-        std::string found_line;  // "<b>Found:</b> …" line, reused
-                                 // by the later (joining) stages
         std::string pending_text;
         InlineKeyboard pending_kb;
         bool has_pending = false;
     };
     std::map<int64_t, PlayStatus> play_status_;
+    std::map<int64_t, std::string> playnow_handled_;
+    // Last voice error rendered per chat (text, epoch seconds).
+    // Backend emits VoiceError AND returns the vc.play IPC error;
+    // without this the user gets two error bubbles for one failure
+    // (live 2026-12-12). Main thread only.
+    std::map<int64_t, std::pair<std::string, int64_t>> last_voice_error_;
     // Pending duplex JoinRequests, drained by processPendingWork().
     struct PendingJoin {
         int64_t chat_id = 0;
         std::string local_sdp;
+        bool video = false;
         std::shared_ptr<std::promise<Json>> done;
     };
     std::mutex joins_mu_;
     std::vector<PendingJoin> pending_joins_;
 
+    // group_call_id -> chat_id, recorded at joinVideoChat time
+    // so assistant updateGroupCallParticipant updates can be
+    // routed to the chat they belong to (live-voice speaker
+    // detection). Main thread only.
+    std::map<int32_t, int64_t> group_call_chats_;
+    std::map<int64_t, int64_t> vc_participant_count_;
+    std::map<int64_t, int64_t> vc_empty_since_;
+    std::mutex vc_empty_mu_;  // guards both maps (detached thread)
+    std::mutex vote_mu_;      // atomic vote claim in cbVote
+    // Owned by TDLib pump; workers only read their atomic stop flag.
+    std::map<std::pair<int64_t,int64_t>, std::pair<std::shared_ptr<std::atomic<bool>>,std::string>> stats_views_;
+    // user_id -> display name cache for participant feed
+    // (getUserMention is a TDLib round-trip; speaking toggles
+    // must not pay it every time).
+    std::map<int64_t, std::string> live_user_names_;
+    // Profile-audio cache (item 9, TgMusicBot profile_audio.go):
+    // user -> (tracks, expiry); 30 min with tracks, 5 min empty,
+    // flood-wait backoff in profile_retry_at_. Main thread only.
+    struct ProfileCacheEntry {
+        std::vector<ProfileAudio> tracks;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::map<int64_t, ProfileCacheEntry> profile_cache_;
+    std::chrono::steady_clock::time_point profile_retry_at_{};
+    // NetEase QR login session (item 11): one at a time; the poll
+    // worker only does IPC and enqueues caption edits.
+    struct NeloginSession {
+        std::string unikey;
+        int64_t chat_id = 0;
+        int64_t message_id = 0;
+        int64_t user_id = 0;
+        std::string nickname;
+        std::atomic<bool> cancel{false};
+    };
+    std::shared_ptr<NeloginSession> nelogin_;
+    // Inline cache-on-tap guards (music-bot _ensure_cached):
+    // in-flight track ids + failure TTL. Main thread only.
+    std::set<std::string> inline_cache_inflight_;
+    std::map<std::string, std::chrono::steady_clock::time_point>
+        inline_cache_failures_;
+    // TODO1-D state (main thread only): timed pause/mute reverts
+    // (chat -> (kind, deadline)), callback dedupe/budget, anti-spam
+    // rate-denial windows (user -> denial timestamps).
+    std::map<int64_t, std::pair<std::string,
+             std::chrono::steady_clock::time_point>> reverts_;
+    std::map<std::string, std::chrono::steady_clock::time_point>
+        cb_last_;
+    std::map<std::string, std::vector<
+             std::chrono::steady_clock::time_point>> cb_budget_;
+    std::map<int64_t, std::vector<
+             std::chrono::steady_clock::time_point>> spam_denials_;
     std::atomic<bool> bg_stop_{false};
     std::thread bg_thread_;
+    WorkerGroup workers_;
+    std::mutex worker_wait_mu_;
+    std::condition_variable worker_wait_cv_;
+    bool waitForShutdown(std::chrono::seconds duration);
 };
 
 }  // namespace parlay

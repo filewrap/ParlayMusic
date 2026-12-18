@@ -8,16 +8,10 @@
 // the same handler, the same per-chat lock, and the same voice
 // coupling, and answer the same honest errors.
 //
-// AUTH GAP (documented, not hidden): there is no Telegram WebApp
-// initData validation anywhere in-tree — the bot token lives in
-// the core, not the backend, and no helper for it exists — so
-// this server must NOT be exposed directly to the internet. The
-// default listen address is loopback-only (127.0.0.1:8081); a
-// non-loopback address is accepted only behind a reverse proxy
-// the operator trusts, and Start logs a loud warning in that
-// case. Real initData validation (HMAC over the bot token) is a
-// live-test item for the VPS deployment, not something this
-// package fakes with a home-grown scheme.
+// AUTH: the modern listen-room gateway authenticates Telegram sessions. The
+// legacy operator API requires a loopback peer and a separate local operator
+// token; do not expose it or that token to the Mini App. Only the loopback
+// readiness endpoint remains available when the operator API is disabled.
 package httpapi
 
 import (
@@ -29,6 +23,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -46,8 +41,9 @@ type Server struct {
 	index    *library.Index
 	miniApp  string // built Mini App bundle dir; "" = none found
 
-	mux  *http.ServeMux
-	http *http.Server
+	mux     *http.ServeMux
+	http    *http.Server
+	gateway *gatewayState
 }
 
 // New builds the server. dispatch is the UDS server the gui.* /
@@ -63,32 +59,53 @@ func New(dispatch *uds.Server, rooms *room.Manager, index *library.Index, miniAp
 	}
 	s := &Server{dispatch: dispatch, rooms: rooms, index: index, miniApp: miniApp}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/healthz", s.handleHealthz)
-	mux.HandleFunc("GET /api/v1/now-playing", s.handleAction("gui.now_playing"))
-	mux.HandleFunc("GET /api/v1/queue", s.handleAction("gui.queue"))
-	mux.HandleFunc("POST /api/v1/pause", s.handleAction("vc.pause"))
-	mux.HandleFunc("POST /api/v1/resume", s.handleAction("vc.resume"))
-	mux.HandleFunc("POST /api/v1/skip", s.handleAction("vc.skip"))
-	mux.HandleFunc("POST /api/v1/volume", s.handleVolume)
-	mux.HandleFunc("GET /api/v1/stream/{chat_id}/flac", s.handleStreamFLAC)
+	// Disabled by default; this secret stays server-side.
+	operator := legacyOperator(os.Getenv("PARLAY_LEGACY_API_TOKEN"))
+	mux.HandleFunc("GET /api/v1/healthz", loopbackOnly(s.handleHealthz))
+	mux.HandleFunc("GET /api/v1/now-playing", operator(s.handleAction("gui.now_playing")))
+	mux.HandleFunc("GET /api/v1/queue", operator(s.handleAction("gui.queue")))
+	mux.HandleFunc("POST /api/v1/pause", operator(s.handleAction("vc.pause")))
+	mux.HandleFunc("POST /api/v1/resume", operator(s.handleAction("vc.resume")))
+	mux.HandleFunc("POST /api/v1/skip", operator(s.handleAction("vc.skip")))
+	mux.HandleFunc("POST /api/v1/volume", operator(s.handleVolume))
+	mux.HandleFunc("GET /api/v1/stream/{chat_id}/flac", operator(s.handleStreamFLAC))
 	mux.HandleFunc("GET /", s.handleStatic)
 	s.mux = mux
 	return s
+}
+
+// loopbackOnly checks the actual TCP peer, never a forwarded header.
+// This alone is sufficient only for health, never for operator actions.
+func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			writeError(w, http.StatusForbidden, "forbidden", "legacy /api/v1 is loopback-only; use the authenticated /api/* gateway")
+			return
+		}
+		next(w, r)
+	}
 }
 
 // Handler returns the server's handler (tests serve it with
 // httptest; Start wraps it in an http.Server).
 func (s *Server) Handler() http.Handler { return s.mux }
 
-// Start listens on addr and serves until Close or a fatal listen
-// error. A non-loopback address logs a loud warning: the HTTP
-// surface has no initData validation (see the package doc) and
-// must sit behind a trusted reverse proxy in that case.
+// Mux exposes the router for feature packages that own HTTP
+// routes (upload intake web front, port group B item 16). Call
+// before Start.
+func (s *Server) Mux() *http.ServeMux { return s.mux }
+
+// Start listens on addr; keep the gateway behind a TLS reverse proxy.
 func (s *Server) Start(addr string) error {
 	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 			if host != "localhost" {
-				log.Printf("httpapi: WARNING listening on non-loopback %s with NO Telegram WebApp initData validation in-tree; put this behind a trusted reverse proxy", addr)
+				log.Printf("httpapi: WARNING listening on non-loopback %s; /api/* gateway is initData-authenticated but private /api/v1 requires loopback and its separate operator token", addr)
 			}
 		}
 	}
@@ -126,10 +143,18 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 func writeHandlerError(w http.ResponseWriter, err error) {
 	var herr *uds.HandlerError
 	if errors.As(err, &herr) {
-		writeError(w, httpStatus(herr.Code), string(herr.Code), herr.Message)
+		status := httpStatus(herr.Code)
+		message := http.StatusText(status)
+		// Only fixed operator hints can cross this boundary. Provider errors
+		// can contain authenticated HTTP URLs or local filenames.
+		switch herr.Message {
+		case "nothing playing in this chat", "volume is required", "chat_id is required":
+			message = herr.Message
+		}
+		writeError(w, status, string(herr.Code), message)
 		return
 	}
-	writeError(w, http.StatusInternalServerError, string(uds.ErrInternal), err.Error())
+	writeError(w, http.StatusInternalServerError, string(uds.ErrInternal), "operation failed")
 }
 
 // httpStatus maps a UDS error code to the HTTP status the core
@@ -189,8 +214,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // handleAction serves a read or control endpoint by dispatching
 // the named UDS action with a {"chat_id": ...} payload — the
 // exact action the core invokes over the socket. The response
-// data is written verbatim: the Mini App sees the same shape
-// Telegram commands see ({"now_playing": ...}, {"queue": ...}).
+// data is projected before leaving the private IPC boundary.
 func (s *Server) handleAction(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		chatID, err := parseChatID(w, r)
@@ -206,7 +230,7 @@ func (s *Server) handleAction(action string) http.HandlerFunc {
 			writeHandlerError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, data)
+		writeLegacyResponse(w, data)
 	}
 }
 
@@ -239,7 +263,7 @@ func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {
 		writeHandlerError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, data)
+	writeLegacyResponse(w, data)
 }
 
 // handleStatic serves the built Mini App bundle. The bundle is

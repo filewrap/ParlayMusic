@@ -222,3 +222,19 @@ func TestSocketPathSplitWarning(t *testing.T) {
 		t.Errorf("env path: unexpected warning %q", w)
 	}
 }
+
+func TestExplicitBlankOwnerDisablesConfiguredOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "parlay.toml")
+	if err := os.WriteFile(path, []byte("[telegram]\nowner_id = 123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OWNER_ID", "")
+	t.Setenv("PARLAY_OWNER_ID", "456")
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Telegram.OwnerID != 0 {
+		t.Fatal("blank OWNER_ID must disable owner access, not fall through")
+	}
+}

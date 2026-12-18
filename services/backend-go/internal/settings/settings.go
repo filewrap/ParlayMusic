@@ -55,34 +55,74 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
+	"sync"
 
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/model"
+	"parlay/backend-go/internal/room"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
 )
 
+// settingsMu serialises every settings read-modify-write (the
+// chat.settings handler and SetAutoplayPreference): two
+// concurrent sets used to read the same snapshot and the second
+// Put clobbered the first key.
+var settingsMu sync.Mutex
+
 // Service owns the chat.settings handler.
 type Service struct {
 	store *store.Store
+	room  *room.Manager
 }
 
 // Register registers chat.settings on s.
 func Register(s *uds.Server, d *app.Deps) {
-	if d == nil || d.Store == nil {
+	if d == nil || d.Store == nil || d.Room == nil {
 		panic("settings: Register called with nil deps")
 	}
-	svc := &Service{store: d.Store}
+	svc := &Service{store: d.Store, room: d.Room}
 	s.Register("chat.settings", svc.handleSettings)
+}
+
+// SetAutoplayPreference writes the autoplay preference to BOTH
+// homes under the settings lock: the settings record and the
+// room Manager (the single owner of room state). The old
+// write-through edited the stored room record directly, which
+// the Manager never saw — its next persist clobbered the
+// preference back. vc.autoplay uses this too, so the two
+// surfaces can never disagree.
+func SetAutoplayPreference(st *store.Store, rooms *room.Manager, chatID int64, enabled bool) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return setAutoplayPreferenceLocked(st, rooms, chatID, enabled)
+}
+
+func setAutoplayPreferenceLocked(st *store.Store, rooms *room.Manager, chatID int64, enabled bool) error {
+	stored, found, err := st.GetSettings(chatID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		stored = defaults()
+	}
+	stored.Autoplay = enabled
+	stored.AutoplaySet = true
+	if err := st.PutSettings(chatID, stored); err != nil {
+		return err
+	}
+	if rooms != nil {
+		return rooms.SetAutoplayPreference(chatID, enabled)
+	}
+	return nil
 }
 
 var knownKeys = []string{
 	"admin_mode", "play_mode", "cmd_delete", "clean_mode", "clean_delay_min",
 	"thumbnails", "autoplay", "autoplay_lang", "autoplay_mood", "silent_mode",
 	"auto_delete", "auto_delete_min", "language", "paginate_purge_old",
-	"chat_music_download",
+	"chat_music_download", "transport", "autoplay_source", "hourly_picks",
 	"quality_bitrate_bps", "quality_frame_ms", "quality_complexity",
 	"quality_vbr", "quality_fec", "quality_dtx",
 	"quality_dsp_enabled",
@@ -141,7 +181,7 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"clean_mode":          st.CleanMode,
 		"clean_delay_min":     st.CleanDelayMin,
 		"thumbnails":          st.Thumbnails,
-		"autoplay":            st.Autoplay,
+		"autoplay":            st.AutoplayOn(),
 		"autoplay_lang":       st.AutoplayLang,
 		"autoplay_mood":       st.AutoplayMood,
 		"silent_mode":         st.SilentMode,
@@ -150,6 +190,9 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"language":            st.Language,
 		"paginate_purge_old":  st.PaginatePurgeOld,
 		"chat_music_download": st.ChatMusicDownload,
+		"transport":           transportOrDefault(st.Transport),
+		"autoplay_source":     autoplaySourceOrDefault(st.AutoplaySource),
+		"hourly_picks":        st.HourlyPicksOn(),
 		"quality_bitrate_bps": ptrInt(st.QualityBitrateBps),
 		"quality_frame_ms":    ptrInt(st.QualityFrameMs),
 		"quality_complexity":  ptrInt(st.QualityComplexity),
@@ -158,6 +201,22 @@ func settingsMap(st model.ChatSettings) map[string]any {
 		"quality_dtx":         ptrBool(st.QualityDTX),
 		"quality_dsp_enabled": ptrBool(st.QualityDSPEnabled),
 	}
+}
+
+func autoplaySourceOrDefault(s string) string {
+	switch s {
+	case "any", "jiosaavn", "youtube":
+		return s
+	default:
+		return "transport_only"
+	}
+}
+
+func transportOrDefault(t string) string {
+	if t == "youtube" {
+		return t
+	}
+	return "parallel"
 }
 
 // defaults returns the 22-key defaults for a fresh chat.
@@ -276,18 +335,37 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return err
 		}
 		st.Autoplay = b
+		st.AutoplaySet = true
 	case "autoplay_lang":
 		s, err := parseString(raw)
 		if err != nil {
 			return err
 		}
-		st.AutoplayLang = s
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "auto" {
+			s = ""
+		}
+		switch s {
+		case "", "hindi", "english", "punjabi", "tamil", "telugu", "bengali", "marathi":
+			st.AutoplayLang = s
+		default:
+			return fmt.Errorf("autoplay_lang must be one of auto|hindi|english|punjabi|tamil|telugu|bengali|marathi, got %q", s)
+		}
 	case "autoplay_mood":
 		s, err := parseString(raw)
 		if err != nil {
 			return err
 		}
-		st.AutoplayMood = s
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "any" {
+			s = ""
+		}
+		switch s {
+		case "", "happy", "sad", "romantic", "party", "chill", "devotional":
+			st.AutoplayMood = s
+		default:
+			return fmt.Errorf("autoplay_mood must be one of any|happy|sad|romantic|party|chill|devotional, got %q", s)
+		}
 	case "silent_mode":
 		b, err := parseBool(raw)
 		if err != nil {
@@ -381,6 +459,31 @@ func setKey(st *model.ChatSettings, key string, raw json.RawMessage) error {
 			return err
 		}
 		st.QualityDSPEnabled = &b
+	case "hourly_picks":
+		b, err := parseBool(raw)
+		if err != nil {
+			return err
+		}
+		st.HourlyPicks = b
+		st.HourlyPicksSet = true
+	case "transport":
+		v, err := parseString(raw)
+		if err != nil {
+			return err
+		}
+		if v != "parallel" && v != "youtube" {
+			return fmt.Errorf("transport must be parallel or youtube")
+		}
+		st.Transport = v
+	case "autoplay_source":
+		v, err := parseString(raw)
+		if err != nil {
+			return err
+		}
+		if v != "transport_only" && v != "any" && v != "jiosaavn" && v != "youtube" {
+			return fmt.Errorf("autoplay_source must be transport_only, any, jiosaavn or youtube")
+		}
+		st.AutoplaySource = v
 	default:
 		return fmt.Errorf("unknown settings key %q (known: %s)", key, strings.Join(knownKeys, ", "))
 	}
@@ -410,6 +513,8 @@ func clearQualityKey(st *model.ChatSettings, key string) {
 }
 
 func (s *Service) handleSettings(ctx context.Context, req uds.Request) (any, error) {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
 	var body struct {
 		ChatID int64           `json:"chat_id"`
 		Key    string          `json:"key"`
@@ -456,14 +561,12 @@ func (s *Service) handleSettings(ctx context.Context, req uds.Request) (any, err
 		if err := s.store.PutSettings(chatID, st); err != nil {
 			return nil, uds.NewHandlerError(uds.ErrInternal, fmt.Sprintf("settings store failed: %v", err))
 		}
-		// autoplay writes through to the room so the two views
-		// never disagree (§1.10).
-		if body.Key == "autoplay" {
-			room, rfound, rerr := s.store.GetRoom(chatID)
-			if rerr == nil && rfound {
-				room.Autoplay = st.Autoplay
-				room.UpdatedAt = time.Now().Unix()
-				_ = s.store.PutRoom(room)
+		// autoplay writes through to the room Manager (never a
+		// direct store edit the Manager would clobber on its
+		// next persist), including idle chats with no room yet.
+		if body.Key == "autoplay" && s.room != nil {
+			if err := s.room.SetAutoplayPreference(chatID, st.Autoplay); err != nil {
+				return nil, uds.NewHandlerError(uds.ErrInternal, fmt.Sprintf("autoplay room write failed: %v", err))
 			}
 		}
 	} else if body.Key != "" {

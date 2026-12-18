@@ -205,7 +205,7 @@ func TestHandleProgressAndCancel(t *testing.T) {
 func TestRunJobAsyncReturnsImmediately(t *testing.T) {
 	_, svc, _ := testDeps(t)
 	done := make(chan struct{})
-	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "async job", true, func(ctx context.Context, run *Run) (map[string]any, error) {
+	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "async job", true, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		defer close(done)
 		return map[string]any{"file_path": "/tmp/x.mp3"}, nil
 	})
@@ -246,8 +246,18 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dest, "keep.mp3"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run) (map[string]any, error) {
-		if err := os.WriteFile(filepath.Join(dest, "partial.mp3"), []byte("partial"), 0o644); err != nil {
+	// E1: provider writes land in the per-job dest dir; failure
+	// cleanup removes that dir only — a concurrent job's file in
+	// the shared dest (keep.mp3 here) must survive.
+	var jobDest string
+	_, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "failing job", false, func(ctx context.Context, run *Run, staging string) (map[string]any, error) {
+		jobDest = svc.destDirFor(ctx)
+		if err := os.WriteFile(filepath.Join(jobDest, "partial.mp3"), []byte("partial"), 0o644); err != nil {
+			return nil, err
+		}
+		// A concurrent job's finished file landing in the shared
+		// dest mid-job must survive this job's failure cleanup.
+		if err := os.WriteFile(filepath.Join(dest, "concurrent.mp3"), []byte("other"), 0o644); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("provider exploded")
@@ -255,11 +265,37 @@ func TestRunJobFailureCleansPartials(t *testing.T) {
 	if handlerErrCode(t, err) != uds.ErrDownloadFailed {
 		t.Fatalf("failing job: code = %v, want download_failed", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "partial.mp3")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(jobDest, "partial.mp3")); !os.IsNotExist(err) {
 		t.Fatal("partial file was not deleted on failure")
 	}
 	if _, err := os.Stat(filepath.Join(dest, "keep.mp3")); err != nil {
 		t.Fatal("pre-existing file must survive a failed job")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "concurrent.mp3")); err != nil {
+		t.Fatal("concurrent job's file must survive another job's failure cleanup")
+	}
+}
+
+// Success promotes staged files into dest and rewrites paths.
+func TestRunJobPromotesStagedFile(t *testing.T) {
+	_, svc, dataDir := testDeps(t)
+	dest := filepath.Join(dataDir, "downloads")
+	got, err := svc.runJob(context.Background(), uds.Request{}, "download.youtube", "ok job", false, func(ctx context.Context, run *Run, staging string) (map[string]any, error) {
+		path := filepath.Join(staging, "song.mp3")
+		if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+			return nil, err
+		}
+		return map[string]any{"file_path": path}, nil
+	})
+	if err != nil {
+		t.Fatalf("runJob: %v", err)
+	}
+	want := filepath.Join(dest, "song.mp3")
+	if got.(map[string]any)["file_path"] != want {
+		t.Fatalf("file_path = %v, want %v", got.(map[string]any)["file_path"], want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("promoted file missing: %v", err)
 	}
 }
 
@@ -282,8 +318,10 @@ func TestFinishFileRenameAndLibraryRecord(t *testing.T) {
 	if oversize {
 		t.Fatal("11-byte file must not be oversize")
 	}
-	if size != 11 {
-		t.Fatalf("size = %d, want 11", size)
+	// ID3 tagging (item 32) grows the file; the reported size
+	// is the tagged size on disk.
+	if st, err := os.Stat(path); err != nil || size != st.Size() || size <= 11 {
+		t.Fatalf("size = %d, want tagged on-disk size > 11 (stat %v)", size, err)
 	}
 	if filepath.Base(path) != "Rick Astley - Never Gonna Give You Up.mp3" {
 		t.Fatalf("renamed path = %q (path_template not applied)", path)
@@ -296,7 +334,7 @@ func TestFinishFileRenameAndLibraryRecord(t *testing.T) {
 	if !ok {
 		t.Fatal("finished download was not recorded in the library index")
 	}
-	if entry.SizeBytes != 11 || entry.FilePath != path {
+	if entry.SizeBytes != size || entry.FilePath != path {
 		t.Fatalf("library entry = %+v", entry)
 	}
 	// Collision: a second file with the same template name is

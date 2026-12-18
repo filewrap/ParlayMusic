@@ -7,7 +7,9 @@
 // RequestJoin over UDS and a real Telegram group call), so every
 // path that ensures a call fails with the test joinFunc's canned
 // error, and every path that binds audio with no call record
-// skips the bind. The join-success, feed-bind, and live-advance
+// fails the bind (a feed end with no call ends the session —
+// the room never stands Playing with no feed behind it). The
+// join-success, feed-bind, and live-advance
 // paths are therefore NOT covered here; they are flagged as
 // unmeasured in phase3/wave2-a-room.md. The room transitions
 // underneath them are covered by internal/room tests, and the
@@ -335,6 +337,32 @@ func TestVCSkipJoinFailure(t *testing.T) {
 	}
 }
 
+// Skip with empty pending (autoplay off): room goes idle AND the
+// idle path fires — feeding cleared, TrackEnded+QueueEmpty events,
+// voice stop/leave attempted. Regression: fireIdleEvents used to
+// return early on skip, leaving audio playing over empty state.
+func TestSkipEmptyPendingEndsStream(t *testing.T) {
+	e := newTestEnv(t)
+	e.playCurrent(t)
+	e.h.setFeeding(testChatID, trackA.ID)
+	out, snap, err := e.h.advancePlayback(context.Background(), testChatID, "", true)
+	if err != nil {
+		t.Fatalf("advancePlayback skip: %v", err)
+	}
+	if out.Kind != room.AdvanceIdle || snap.Track != nil {
+		t.Fatalf("skip empty: kind=%v track=%+v, want idle/nil", out.Kind, snap.Track)
+	}
+	if _, ok := e.h.getFeeding(testChatID); ok {
+		t.Fatalf("skip empty: feeding record still set")
+	}
+	if env := e.readEvent(t); env["event"] != "TrackEnded" {
+		t.Fatalf("skip empty first event: %v, want TrackEnded", env)
+	}
+	if env := e.readEvent(t); env["event"] != "QueueEmpty" {
+		t.Fatalf("skip empty second event: %v, want QueueEmpty", env)
+	}
+}
+
 func TestVCStop(t *testing.T) {
 	e := newTestEnv(t)
 	e.playCurrent(t)
@@ -377,13 +405,13 @@ func TestVCSeek(t *testing.T) {
 	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 60 {
 		t.Fatalf("vc.seek 60: position=%d", got)
 	}
-	// Clamped to the duration (300).
+	// End guard: clamped to duration-5 (295), never onto the end.
 	resp, err = e.call(e.h.vcSeek, `{"position_sec":9999}`)
 	if err != nil {
 		t.Fatalf("vc.seek 9999: %v", err)
 	}
-	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 300 {
-		t.Fatalf("vc.seek 9999: position=%d, want 300", got)
+	if got := resp.(map[string]any)["now_playing"].(model.NowPlaying).PositionSec; got != 295 {
+		t.Fatalf("vc.seek 9999: position=%d, want 295", got)
 	}
 	// Seek to 0 replays the clock (no call record: no rebind).
 	resp, err = e.call(e.h.vcSeek, `{"position_sec":0}`)
@@ -572,6 +600,10 @@ func TestVCNowPlayingProgress(t *testing.T) {
 		t.Fatalf("vc.progress queue-only: next=%v", m["next"])
 	}
 	// With a current track: now set, duration from the track.
+	// Duplicate admission: the queued copy goes first.
+	if _, err := e.h.rooms.Remove(testChatID, 0); err != nil {
+		t.Fatalf("Remove queued: %v", err)
+	}
 	e.playCurrent(t)
 	resp, err = e.call(e.h.vcProgress, `{}`)
 	if err != nil {
@@ -781,7 +813,7 @@ func TestVCPlayFileVoiceState(t *testing.T) {
 	if vs["streaming"] != false {
 		t.Fatalf("voice_state streaming: %v, want false for a local file", vs)
 	}
-	if vs["detail"] != "local file — audio path lands with the DSP" {
+	if vs["detail"] != "No audio is playing" {
 		t.Fatalf("voice_state detail: %q", vs["detail"])
 	}
 }
@@ -859,30 +891,37 @@ func TestFeedEndAdvance(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	// No autoplay pick in this test: the stub returns "no pick".
-	e.h.rooms.SetPicker(func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
+	e.h.rooms.SetPicker(func(ctx context.Context, req room.PickRequest) (model.Track, error) {
 		return model.Track{}, nil
 	})
 	e.h.setFeeding(testChatID, trackA.ID)
-	// The feeder's EOF: advance to B, fire TrackAdvanced +
-	// TrackStarted (in that order), clear the feeding record (no
-	// call record exists, so no feed is bound for B).
+	// The feeder's EOF advances A -> B, but this env has no call
+	// record (a real feed end implies the call existed; here it
+	// is gone), so B cannot bind. The advance must NOT park B as
+	// Playing with no feed behind it (the ghost track) and must
+	// NOT drain the queue into the dead call: it ends the
+	// session — VoiceError for the failed bind, then
+	// TrackEnded(call_ended) + QueueEmpty, room idle, feeding
+	// record cleared. (The bind-success advance to B needs a
+	// live call and is covered by the room tests + live test.)
 	e.h.onFeedEnd(testChatID, nil)
 	e.waitSnapshot(t, func(snap model.NowPlaying, ok bool) bool {
-		return ok && snap.Track != nil && snap.Track.ID == trackB.ID
-	}, "current track B after feed end")
+		return !ok || (snap.Track == nil && len(snap.Queue) == 0)
+	}, "session ended after feed end with no call")
 	if _, ok := e.h.getFeeding(testChatID); ok {
 		t.Fatalf("feed-end advance left a stale feeding record")
 	}
 	env := e.readEvent(t)
-	if env["event"] != "TrackAdvanced" {
-		t.Fatalf("feed-end first event: %v, want TrackAdvanced", env)
-	}
-	if env["data"].(map[string]any)["previous_track_id"] != trackA.ID {
-		t.Fatalf("feed-end TrackAdvanced data: %v", env["data"])
+	if env["event"] != "VoiceError" || env["data"].(map[string]any)["code"] != "stream_error" {
+		t.Fatalf("feed-end first event: %v, want VoiceError stream_error", env)
 	}
 	env = e.readEvent(t)
-	if env["event"] != "TrackStarted" {
-		t.Fatalf("feed-end second event: %v, want TrackStarted", env)
+	if env["event"] != "TrackEnded" || env["data"].(map[string]any)["reason"] != "call_ended" {
+		t.Fatalf("feed-end second event: %v, want TrackEnded call_ended", env)
+	}
+	env = e.readEvent(t)
+	if env["event"] != "QueueEmpty" {
+		t.Fatalf("feed-end third event: %v, want QueueEmpty", env)
 	}
 	e.expectNoEvent(t)
 }
@@ -890,7 +929,7 @@ func TestFeedEndAdvance(t *testing.T) {
 func TestFeedEndErrorGoesIdle(t *testing.T) {
 	e := newTestEnv(t)
 	e.playCurrent(t)
-	e.h.rooms.SetPicker(func(ctx context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
+	e.h.rooms.SetPicker(func(ctx context.Context, req room.PickRequest) (model.Track, error) {
 		return model.Track{}, nil
 	})
 	e.h.setFeeding(testChatID, trackA.ID)
@@ -917,33 +956,11 @@ func TestFeedEndErrorGoesIdle(t *testing.T) {
 
 // --- mix picker parsing -------------------------------------------------------
 
-func TestParseMixJSON(t *testing.T) {
-	body := `{"contents":{"twoColumnWatchNextResults":{"playlist":{"playlist":{"contents":[
-		{"playlistPanelVideoRenderer":{"videoId":"aaa111aaa11"}},
-		{"playlistPanelVideoRenderer":{"videoId":"bbb222bbb22"}},
-		{"otherRenderer":{"videoId":"ccc333ccc33"}},
-		{"playlistPanelVideoRenderer":{}},
-		{"playlistPanelVideoRenderer":{"videoId":"ddd444ddd44"}}
-	]}}}}}`
-	ids, err := parseMixJSON([]byte(body), "aaa111aaa11")
-	if err != nil {
-		t.Fatalf("parseMixJSON: %v", err)
-	}
-	want := []string{"aaa111aaa11", "bbb222bbb22", "ddd444ddd44"}
-	if len(ids) != len(want) {
-		t.Fatalf("parseMixJSON: %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Fatalf("parseMixJSON: %v, want %v", ids, want)
-		}
-	}
-	if _, err := parseMixJSON([]byte(`{"contents":{}}`), "x"); err == nil {
-		t.Fatalf("parseMixJSON missing playlist: want an error")
-	}
-	if _, err := parseMixJSON([]byte(`not json`), "x"); err == nil {
-		t.Fatalf("parseMixJSON bad JSON: want an error")
-	}
+// The discontinued RD mix parser is not a playback source. Selecting
+// YouTube must not consume search quota or try alternate transports.
+func TestYouTubeAutoplayNeedsOfficialPlayer(t *testing.T) {
+	got, err := fetchAutoplayCandidates(t.Context(), nil, room.PickRequest{}, 5, "youtube")
+	if !errors.Is(err, resolver.ErrYouTubePlayerOnly) || len(got) != 0 { t.Fatalf("got %v, %v",got,err) }
 }
 
 func TestMixVideoID(t *testing.T) {

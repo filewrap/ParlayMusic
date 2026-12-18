@@ -12,9 +12,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,11 +177,18 @@ inline std::string cbPlayForce(int64_t chat_id,
                                const std::string& token) {
     return "pl:play:force:" + std::to_string(chat_id) + ":" + token;
 }
+inline std::string cbQueueShuffle(int64_t chat_id){return "pl:queue:shuffle:"+std::to_string(chat_id);}
 inline std::string cbQueueMore(int64_t chat_id) {
     return "pl:queue:more:" + std::to_string(chat_id);
 }
-inline std::string cbQueueDel(int64_t chat_id, const std::string& token) {
-    return "pl:queue:del:" + std::to_string(chat_id) + ":" + token;
+inline std::string cbQueueDel(int64_t chat_id, const std::string& token,
+                              bool show_all = false) {
+    // The trailing ":all" carries the expanded view through a
+    // delete (Yukki queue.go qdel carries the shown count), so
+    // deleting from the show-more list does not collapse it back
+    // to the first page.
+    return "pl:queue:del:" + std::to_string(chat_id) + ":" + token +
+           (show_all ? ":all" : "");
 }
 inline std::string cbSet(const std::string& key) { return "pl:set:" + key; }
 inline std::string cbSetInfo(const std::string& key) {
@@ -217,7 +226,9 @@ inline std::string cbDlFx(const std::string& run_id,
 }
 inline std::string cbVote(const std::string& verdict,
                           const std::string& track_id) {
-    return "pl:vote:" + verdict + ":" + track_id;
+    // Token, never the raw id: raw ids can bust the 64-byte
+    // callback limit and carry ':' separators.
+    return "pl:vote:" + verdict + ":" + trackToken(track_id);
 }
 inline std::string cbDel(const std::string& verdict, const std::string& id) {
     return "pl:del:" + verdict + ":" + id;
@@ -236,6 +247,7 @@ inline const char* kCbHelpMain = "pl:help:main";
 inline const char* kCbLangSelect = "pl:lang:select";
 inline const char* kCbLangEn = "pl:lang:en";
 inline const char* kCbBcastCancel = "pl:bcast:cancel";
+inline const char* kCbBcastCleanup = "pl:bcast:cleanup";
 inline const char* kCbSetMain = "pl:set:main";
 
 // --- §2 /start --------------------------------------------------------------
@@ -245,27 +257,37 @@ inline const char* kCbSetMain = "pl:set:main";
 inline const char* kStartPm =
     "<h1>Parlay</h1>\n"
     "\n"
-    "Hey {user} — I stream music in your Telegram voice &amp; video chats "
-    "from YouTube, Spotify, SoundCloud, Apple Music, NetEase and more. "
-    "Queue, loop, shuffle, seek and control speed with a live queue.\n"
+    "<b>Hey {user}.</b> Music for your voice chats — YouTube, "
+    "JioSaavn, Spotify, Apple Music, SoundCloud, Tidal and more.\n"
     "\n"
-    "<b>Enjoy high-quality audio, fast downloads and smooth playback "
-    "everywhere.</b>\n"
-    "\n"
-    "<i>Tap the buttons below to add me or explore commands.</i>";
+    "<b>Queue. Loop. Seek. Rooms. Mini App.</b> All in the call.";
 
 // Group start card (Yukki wins, §2).
 inline const char* kStartGroup =
-    "<b>Parlay</b>\n"
+    "<h2>Parlay</h2>\n"
     "\n"
-    "I stream music in your Telegram voice &amp; video chats from YouTube, "
-    "Spotify, SoundCloud, Apple Music, NetEase and more — with queue, loop, "
-    "shuffle, seek and speed control.\n"
+    "<b>Music for this group's voice chat.</b> Queue, loop, seek, "
+    "rooms and a Mini App player.\n"
     "\n"
-    "<i>Try a command… if you think you can handle me.</i>";
+    "<ul>"
+    "<li><b>/play</b> &lt;song or link&gt; — play or queue a track</li>"
+    "<li><b>/queue</b> — upcoming tracks</li>"
+    "<li><b>/room</b> — shared listening room</li>"
+    "<li><b>/help</b> — every command, by section</li>"
+    "</ul>";
 
 inline const char* kBotAdded =
-    "Thanks for adding me! Use /play [song] to start playing music.";
+    "<h2>Thanks for adding me</h2>\n"
+    "\n"
+    "I stream music in your voice chat. Start a voice chat, then:\n"
+    "\n"
+    "<ul>"
+    "<li><b>/play</b> &lt;song or link&gt; — play or queue a track</li>"
+    "<li><b>/queue</b> — see what is coming next</li>"
+    "<li><b>/skip</b> — jump to the next track</li>"
+    "<li><b>/room</b> — shared listening room in the Mini App</li>"
+    "<li><b>/help</b> — every command, by section</li>"
+    "</ul>";
 inline const char* kDemoted =
     "<h2>Permission Lost</h2>\n"
     "\n"
@@ -294,11 +316,11 @@ inline const char* kPrivateBotNotice =
 inline const char* kAbout =
     "<h2>About</h2>\n"
     "\n"
-    "Parlay is an open source bot developed to give users access to "
-    "unlimited free music downloads and streaming from within Telegram.\n"
+    "<b>Open-source music</b> — streaming and downloads inside "
+    "Telegram.\n"
     "\n"
-    "Official channel: @{channel}\n"
-    "Github: <a href=\"https://github.com/filewrap/ParlayMusic\">"
+    "<b>Channel:</b> @{channel}\n"
+    "<b>GitHub:</b> <a href=\"https://github.com/filewrap/ParlayMusic\">"
     "filewrap/ParlayMusic</a>\n"
     "For bug reports create an <a href=\"https://github.com/filewrap/"
     "ParlayMusic/issues\">issue</a>\n"
@@ -311,39 +333,24 @@ inline const char* kAbout =
 // Start-card keyboards (§2, §13). Rows are built by the dispatcher so
 // the Updates/Support/Source buttons can be omitted when unconfigured.
 inline InlineKeyboard startPmKeyboard(const std::string& bot_username,
-                                      const std::string& updates_url,
-                                      const std::string& support_url,
-                                      const std::string& source_url) {
+                                      const std::string& /*updates_url*/,
+                                      const std::string& /*support_url*/,
+                                      const std::string& /*source_url*/) {
     InlineKeyboard kb;
-    kb.push_back({InlineButton::link(
-        "Add Me to Your Group",
-        "https://t.me/" + bot_username + "?startgroup&admin=invite_users")});
-    kb.push_back(
-        {InlineButton::callback("Help & Commands", kCbHelpMain)});
-    std::vector<InlineButton> row;
-    if (!updates_url.empty()) row.push_back(InlineButton::link("Updates", updates_url));
-    if (!support_url.empty()) row.push_back(InlineButton::link("Support", support_url));
-    if (!row.empty()) kb.push_back(std::move(row));
-    std::vector<InlineButton> row2;
-    row2.push_back(InlineButton::callback("Language", kCbLangSelect));
-    if (!source_url.empty())
-        row2.push_back(InlineButton::link("Source Code", source_url));
-    kb.push_back(std::move(row2));
-    // Inline shortcuts (navidrome §7.2.2 + lemonic §6.1, §13).
-    kb.push_back({InlineButton::switchInline("Search", "", true),
-                  InlineButton::switchInline("Library", "lib ", true),
-                  InlineButton::switchInline("Delete", "del ", true)});
-    kb.push_back({InlineButton::switchInline("Playing", "np", true),
-                  InlineButton::switchInline("Lyrics", "l", true),
-                  InlineButton::switchInline("Share", "s", true)});
-    kb.push_back(
-        {InlineButton::switchInline("Send playing to…", "np", false)});
+    if (!bot_username.empty())
+        kb.push_back({InlineButton::link(
+            "Add Me to Your Group",
+            "https://t.me/" + bot_username + "?startgroup&admin=invite_users")});
+    kb.push_back({InlineButton::callback("Help & Commands", kCbHelpMain,
+                                         ButtonStyle::Primary)});
     return kb;
 }
 
 inline InlineKeyboard startGroupKeyboard(const std::string& updates_url,
                                          const std::string& support_url) {
     InlineKeyboard kb;
+    kb.push_back({InlineButton::callback("Help & Commands", kCbHelpMain,
+                                         ButtonStyle::Primary)});
     std::vector<InlineButton> row;
     if (!updates_url.empty()) row.push_back(InlineButton::link("Updates", updates_url));
     if (!support_url.empty()) row.push_back(InlineButton::link("Support", support_url));
@@ -354,34 +361,25 @@ inline InlineKeyboard startGroupKeyboard(const std::string& updates_url,
 // --- §3 /help (menu + topics) ----------------------------------------------
 // Menu text (Yukki wins, §3). {support} = support URL.
 inline const char* kHelpMenu =
-    "<h1>Help Menu</h1>\n"
+    "<h1>Help</h1>\n"
     "\n"
-    "Browse commands by category: <b>Public</b> for everyone, plus "
-    "<b>Admin</b>, <b>Sudo</b> and <b>Owner</b> for higher access levels.\n"
+    "<b>Pick a section.</b> Music runs in a group voice chat; "
+    "rooms and settings work in DM too.\n"
     "\n"
-    "<i>Tip: run <code>/help &lt;command&gt;</code> to get detailed help "
-    "for any single command.</i>\n"
-    "\n"
-    "<i>For any issues or support, contact our <a href=\"{support}\">"
-    "support chat</a>.</i>";
+    "<i>Tip: <code>/help &lt;command&gt;</code> shows one command in "
+    "detail.</i>";
 
-// 12 topic buttons (Parvati's breadth, Yukki's 4 are a subset), 3 per
-// row; back row returns to the start card (§3).
 inline InlineKeyboard helpMenuKeyboard() {
     using B = InlineButton;
     return {
-        {B::callback("Admin", cbHelp("admins")),
-         B::callback("Auth", cbHelp("auth")),
-         B::callback("Broadcast", cbHelp("bcast"))},
-        {B::callback("Play", cbHelp("play")),
-         B::callback("Sudo", cbHelp("sudoers")),
-         B::callback("Restrict", cbHelp("restrict"))},
-        {B::callback("Thumbnail", cbHelp("thumb")),
-         B::callback("Start", cbHelp("start")),
-         B::callback("Autoplay", cbHelp("autoplay"))},
-        {B::callback("Playlist", cbHelp("playlist")),
-         B::callback("VC Logs", cbHelp("vclogs")),
-         B::callback("Playback Buttons", cbHelp("inline"))},
+        {B::callback("Basic", cbHelp("start")),
+         B::callback("Music", cbHelp("play"))},
+        {B::callback("Queue", cbHelp("queue")),
+         B::callback("Rooms", cbHelp("rooms"))},
+        {B::callback("Live Voice", cbHelp("live")),
+         B::callback("Compass", cbHelp("compass"))},
+        {B::callback("Settings", cbHelp("settings")),
+         B::callback("Admin", cbHelp("admins"))},
         {B::callback("Back", kCbStart)},
     };
 }
@@ -391,6 +389,73 @@ inline InlineKeyboard helpTopicKeyboard() {
     return {{InlineButton::callback("Back", kCbHelpMain)}};
 }
 
+inline const char* kHelpQueue =
+    "<h2>Queue</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/queue</b> — upcoming tracks</li>"
+    "<li><b>/playing</b> — now playing card</li>"
+    "<li><b>/skip</b> — next track</li>"
+    "<li><b>/loop [0-10]</b> — repeat the current track</li>"
+    "<li><b>/shuffle</b> — shuffle the queue</li>"
+    "<li><b>/move</b> — move a track to another position</li>"
+    "<li><b>/remove</b> — remove a track from the queue</li>"
+    "<li><b>/clear</b> — empty the queue</li>"
+    "<li><b>/seek</b> / <b>/seekback</b> — jump in the track</li>"
+    "<li><b>/speed [0.50-4.00]</b> — playback speed</li>"
+    "<li><b>/autoplay</b> — autoplay similar songs on/off</li>"
+    "<li><b>/askip</b> — skip to next autoplay pick</li>"
+    "</ul>";
+
+inline const char* kHelpRooms =
+    "<h2>Rooms &amp; Mini App</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/room</b> — open a shared listening room</li>"
+    "<li><b>/rooms</b> — your rooms</li>"
+    "</ul>\n"
+    "\n"
+    "A room opens the Mini App player: everyone in the room hears "
+    "the same track, in sync, and can queue together.";
+
+inline const char* kHelpLive =
+    "<h2>Live Voice</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/live join</b> — AI voice joins the voice chat</li>"
+    "<li><b>/live stop</b> — AI voice leaves, music resumes</li>"
+    "<li><b>/live status</b> — transport, model and voice</li>"
+    "<li><b>/tem [1-30]</b> — pick a voice template</li>"
+    "</ul>\n"
+    "\n"
+    "Music pauses while the AI is talking and picks up where it "
+    "left off.";
+
+inline const char* kHelpCompass =
+    "<h2>Compass &amp; Picks</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/compass on</b> / <b>/compass off</b> — recommendations</li>"
+    "<li><b>/compass suggestions</b> — picks for you</li>"
+    "<li><b>/recs</b> — tracks matched to your taste</li>"
+    "<li><b>/mood</b> — picks for the current mood</li>"
+    "<li><b>/why</b> — why the last pick was chosen</li>"
+    "</ul>\n"
+    "\n"
+    "Tap + or - on a pick to teach it your taste.";
+
+inline const char* kHelpSettings =
+    "<h2>Settings</h2>\n"
+    "\n"
+    "<ul>"
+    "<li><b>/settings</b> — group settings panel</li>"
+    "<li><b>/quality</b> — audio quality (bitrate, frame size, DSP)</li>"
+    "<li><b>/lang</b> — your language</li>"
+    "<li><b>/playmode</b> — who can use /play</li>"
+    "<li><b>/auth</b> — authorize a user for playback control</li>"
+    "<li><b>/nothumb</b> — thumbnail on/off</li>"
+    "</ul>";
+
 // Topic pages: Parvati/Yukki merged, small-caps converted to normal
 // English + Bot API HTML (tables → lines), §3. Channel variants note
 // (Yukki): "Channel variants (e.g. /cpause, /cskip) act on the linked
@@ -398,16 +463,21 @@ inline InlineKeyboard helpTopicKeyboard() {
 inline const char* kHelpPlay =
     "<h2>Play &amp; Channel Play</h2>\n"
     "\n"
-    "<blockquote>• <b>/play</b> : start audio streaming in chat.\n"
-    "• <b>/vplay</b> : start video streaming in chat.\n"
-    "• <b>/playforce</b> : instant play (overrides queue).</blockquote>\n"
+    "<ul><li><b>/play</b> : start audio streaming in chat.\n"
+    "</li><li><b>/vplay</b> : start video streaming in chat.\n"
+    "</li><li><b>/playforce</b> : instant play (overrides queue).</li>"
+    "<li><b>/pause</b> / <b>/resume</b> : pause / resume playback.</li>"
+    "<li><b>/end</b> / <b>/stop</b> : stop and leave the voice chat.</li>"
+    "<li><b>/mute</b> / <b>/unmute</b> : mute / unmute playback.</li>"
+    "<li><b>/join</b> : join the assistant to the voice chat.</li>"
+    "<li><b>/position</b> : current track timestamp.</li></ul>\n"
     "\n"
     "<h2>Channel Play</h2>\n"
     "\n"
-    "<blockquote>• <b>/cplay</b> : audio stream in linked channel.\n"
-    "• <b>/cvplay</b> : video stream in linked channel.\n"
-    "• <b>/cplayforce</b> : force stream in linked channel.\n"
-    "• <b>/channelplay [id]</b> : connect channel to this group.</blockquote>\n"
+    "<ul><li><b>/cplay</b> : audio stream in linked channel.\n"
+    "</li><li><b>/cvplay</b> : video stream in linked channel.\n"
+    "</li><li><b>/cplayforce</b> : force stream in linked channel.\n"
+    "</li><li><b>/channelplay [id]</b> : connect channel to this group.</li></ul>\n"
     "\n"
     "Send a music link to download it. Add <b>re</b> after the link to "
     "force re-download. Every download and upload import carries a "
@@ -416,48 +486,32 @@ inline const char* kHelpPlay =
 inline const char* kHelpAdmins =
     "<h2>Admin Commands</h2>\n"
     "\n"
-    "<blockquote><b>Just add c as a prefix to the commands to control "
-    "channel streaming.</b></blockquote>\n"
+    "<ul>"
+    "<li><b>/reload</b> — refresh the admin cache</li>"
+    "<li><b>/cmddelete</b> — toggle automatic deletion of bot commands</li>"
+    "<li><b>/adminmode</b> — admin-only control on/off</li>"
+    "<li><b>/cleanmode</b> — clean mode on/off</li>"
+    "<li><b>/vclogger [on|off]</b> — join / leave alerts</li>"
+    "<li><b>/vcstatus</b> — VC logger state</li>"
+    "</ul>\n"
     "\n"
-    "<blockquote>• <b>/pause</b> : halt the currently active stream.\n"
-    "• <b>/resume</b> : restart the paused playback.\n"
-    "• <b>/skip</b> : play the next track in the queue.\n"
-    "• <b>/askip</b> : play the next track in the autoplay queue.\n"
-    "• <b>/stop</b> : cease the stream and empty queue.\n"
-    "• <b>/mute</b> : mute playback in videochat.\n"
-    "• <b>/unmute</b> : unmute playback in videochat.\n"
-    "• <b>/queue</b> : view the list of upcoming tracks.\n"
-    "• <b>/jump</b> : jump to a given time in track.\n"
-    "• <b>/move</b> : move a queued track to another position.\n"
-    "• <b>/clear</b> : clear all songs from queue.\n"
-    "• <b>/remove</b> : remove a specific track from queue.\n"
-    "• <b>/loop [1-10]</b> : repeat the currently playing song.\n"
-    "• <b>/shuffle</b> : randomize the queued playlist.\n"
-    "• <b>/seek [secs]</b> : forward seek to a specific time.\n"
-    "• <b>/seekback [secs]</b> : reverse seek to a specific time.\n"
-    "• <b>/speed</b> : modify playback speed (0.50x - 4.00x).\n"
-    "• <b>/playmode</b> : control who can use /play cmd.\n"
-    "• <b>/cmddelete</b> : toggle automatic deletion of bot commands.\n"
-    "• <b>/join</b> : join the assistant to the voice chat.\n"
-    "• <b>/reload</b> : refresh the admin cache.</blockquote>\n"
-    "\n"
-    "Channel variants (e.g. /cpause, /cskip) act on the linked channel's "
-    "voice chat.";
+    "Channel variants (e.g. /cpause, /cskip) act on the linked "
+    "channel's voice chat.";
 
 inline const char* kHelpOwner =
     "<h2>Owner Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/addsudo</b> : add a new sudo user to bot.\n"
-    "• <b>/delsudo</b> : remove a user from sudo list.\n"
-    "• <b>/blockuser [username | id]</b> : stop user from using bot.\n"
-    "• <b>/unblockuser [username | id]</b> : allow the blocked user.\n"
-    "• <b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
-    "• <b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
-    "• <b>/blacklisted</b> : show all blacklisted groups &amp; users.\n"
-    "• <b>/broadcast</b> : send a message to all chats.\n"
-    "• <b>/maintenance</b> : [enable | disable] maintenance mode.\n"
-    "• <b>/restart</b> : restart the bot.\n"
-    "• <b>/sh</b> : run shell commands.</blockquote>";
+    "<ul><li><b>/addsudo</b> : add a new sudo user to bot.\n"
+    "</li><li><b>/delsudo</b> : remove a user from sudo list.\n"
+    "</li><li><b>/blockuser [username | id]</b> : stop user from using bot.\n"
+    "</li><li><b>/unblockuser [username | id]</b> : allow the blocked user.\n"
+    "</li><li><b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
+    "</li><li><b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
+    "</li><li><b>/blacklisted</b> : show all blacklisted groups &amp; users.\n"
+    "</li><li><b>/broadcast</b> : send a message to all chats.\n"
+    "</li><li><b>/maintenance</b> : [enable | disable] maintenance mode.\n"
+    "</li><li><b>/restart</b> : restart the bot.\n"
+    "</li><li><b>/sh</b> : run shell commands.</li></ul>";
 
 inline const char* kHelpSudoers =
     "<h2>System &amp; Sudo Management</h2>\n"
@@ -465,24 +519,24 @@ inline const char* kHelpSudoers =
     "<blockquote><b>Manage logs, and administrative privileges of your "
     "bot.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Bot logs &amp; maintenance</b> :\n"
-    "• <b>/logs</b> : get real-time logs of the bot.\n"
-    "• <b>/logger</b> : [enable | disable] bot activity logging.\n"
-    "• <b>/maintenance</b> : [enable | disable] maintenance mode.\n"
-    "• <b>/eval</b> : execute code snippets.\n"
-    "• <b>/sh</b> : run shell commands.</blockquote>\n"
+    "<ul><li><b>Bot logs &amp; maintenance</b> :\n"
+    "</li><li><b>/logs</b> : get real-time logs of the bot.\n"
+    "</li><li><b>/logger</b> : [enable | disable] bot activity logging.\n"
+    "</li><li><b>/maintenance</b> : [enable | disable] maintenance mode.\n"
+    "</li><li><b>/eval</b> : execute code snippets.\n"
+    "</li><li><b>/sh</b> : run shell commands.</li></ul>\n"
     "\n"
     "<h2>Active Streams</h2>\n"
     "\n"
-    "<blockquote>• <b>/activevoice</b> : view ongoing audio sessions.\n"
-    "• <b>/ac</b> : view all combined active streams.</blockquote>\n"
+    "<ul><li><b>/activevoice</b> : view ongoing audio sessions.\n"
+    "</li><li><b>/ac</b> : view all combined active streams.</li></ul>\n"
     "\n"
-    "<blockquote>• <b>Sudo list management</b> :\n"
-    "• <b>/addsudo</b> : add a new sudo user to bot.\n"
-    "• <b>/rmsudo</b> : remove a user from sudo list.\n"
-    "• <b>/sudolist</b> : check all authorized sudo users.\n"
+    "<ul><li><b>Sudo list management</b> :\n"
+    "</li><li><b>/addsudo</b> : add a new sudo user to bot.\n"
+    "</li><li><b>/rmsudo</b> : remove a user from sudo list.\n"
+    "</li><li><b>/sudolist</b> : check all authorized sudo users.\n"
     "\n"
-    "• These commands are highly sensitive, use with care.</blockquote>";
+    "</li><li>These commands are highly sensitive, use with care.</li></ul>";
 
 inline const char* kHelpAuth =
     "<h2>Auth Users</h2>\n"
@@ -490,24 +544,24 @@ inline const char* kHelpAuth =
     "<blockquote><b>Auth users are granted admin privileges without "
     "requiring group admin status to manage streams.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>/auth [user]</b> : add user to authorized list.\n"
-    "• <b>/unauth [user]</b> : remove user from authorized list.\n"
-    "• <b>/authlist</b> : display all authorized members.</blockquote>";
+    "<ul><li><b>/auth [user]</b> : add user to authorized list.\n"
+    "</li><li><b>/unauth [user]</b> : remove user from authorized list.\n"
+    "</li><li><b>/authlist</b> : display all authorized members.</li></ul>";
 
 inline const char* kHelpBcast =
     "<h2>Broadcast Feature [only for sudoers]</h2>\n"
     "\n"
-    "<blockquote>• <b>/broadcast [message or reply]</b> : send to all "
+    "<ul><li><b>/broadcast [message or reply]</b> : send to all "
     "chats.\n"
     "\n"
-    "• <b>Modes</b> :\n"
+    "</li><li><b>Modes</b> :\n"
     "<b>-pin</b> : pin the message\n"
     "<b>-pinloud</b> : pin + notify members\n"
     "<b>-user</b> : broadcast to started users\n"
     "<b>-assistant</b> : send via assistant\n"
     "<b>-nobot</b> : don't send from bot\n"
     "\n"
-    "<b>Example:</b> /broadcast -user -pin testing broadcast</blockquote>";
+    "<b>Example:</b> /broadcast -user -pin testing broadcast</li></ul>";
 
 inline const char* kHelpRestrict =
     "<h2>Blacklist &amp; Global Ban</h2>\n"
@@ -515,65 +569,62 @@ inline const char* kHelpRestrict =
     "<blockquote><b>Restrict specific chats or users from using the bot "
     "globally.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Chat blacklist</b> :\n"
-    "• <b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
-    "• <b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
-    "• <b>/blacklisted</b> : show all blacklisted groups &amp; "
-    "users.</blockquote>\n"
+    "<ul><li><b>Chat blacklist</b> :\n"
+    "</li><li><b>/blacklistchat [chat id]</b> : ban a chat from using bot.\n"
+    "</li><li><b>/unblockchat [chat id]</b> : unban a blacklisted chat.\n"
+    "</li><li><b>/blacklisted</b> : show all blacklisted groups &amp; "
+    "users.</li></ul>\n"
     "\n"
-    "<blockquote>• <b>User block</b> :\n"
-    "• <b>/blockuser [username | id]</b> : stop user from using bot.\n"
-    "• <b>/unblockuser [username | id]</b> : allow the blocked user.\n"
-    "• <b>/blacklisted</b> : view the list of all blocked users.</blockquote>";
+    "<ul><li><b>User block</b> :\n"
+    "</li><li><b>/blockuser [username | id]</b> : stop user from using bot.\n"
+    "</li><li><b>/unblockuser [username | id]</b> : allow the blocked user.\n"
+    "</li><li><b>/blacklisted</b> : view the list of all blocked users.</li></ul>";
 
 inline const char* kHelpThumb =
     "<h2>Thumbnail Settings</h2>\n"
     "\n"
-    "<blockquote>• <b>/nothumb</b> : manage stream visual settings.\n"
+    "<ul><li><b>/nothumb</b> : manage stream visual settings.\n"
     "\n"
     "<b>Toggle album art display. Disabling it reduces data load and "
     "maintains a minimalist chat look.</b>\n"
     "\n"
-    "• <b>Options</b> :\n"
-    "• <b>enable</b> : display artwork with stream info.\n"
-    "• <b>disable</b> : send pure text-based updates.\n"
-    "• <b>close</b> : dismiss the configuration.\n"
+    "</li><li><b>Options</b> :\n"
+    "</li><li><b>enable</b> : display artwork with stream info.\n"
+    "</li><li><b>disable</b> : send pure text-based updates.\n"
+    "</li><li><b>close</b> : dismiss the configuration.\n"
     "\n"
-    "• Settings are saved individually per chat.</blockquote>";
+    "</li><li>Settings are saved individually per chat.</li></ul>";
 
 inline const char* kHelpStart =
     "<h2>Basic Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/start</b> : initialize the music service.\n"
-    "• <b>/help</b> : access the command guidelines.\n"
-    "• <b>/ping</b> : measure system latency and ping.\n"
-    "• <b>/repo</b> : get the source code repo.\n"
-    "• <b>/position</b> : show current track's timestamp.\n"
-    "• <b>/reload</b> : refresh admin data cache.\n"
-    "• <b>/settings</b> : adjust configuration options.\n"
-    "• <b>/lang</b> : select your preferred language.\n"
-    "• <b>/bug</b> : report an issue or problem.\n"
-    "• <b>/json</b> : show message JSON structure.\n"
-    "• <b>/sudolist</b> : view the list of sudo admins.\n"
-    "• <b>/stats</b> : view comprehensive bot metrics.</blockquote>";
+    "<ul>"
+    "<li><b>/start</b> — initialize the music service</li>"
+    "<li><b>/help</b> — command guidelines</li>"
+    "<li><b>/ping</b> — latency and ping</li>"
+    "<li><b>/repo</b> — source code repo</li>"
+    "<li><b>/stats</b> — bot metrics</li>"
+    "<li><b>/bug</b> — report an issue</li>"
+    "<li><b>/json</b> — message JSON structure</li>"
+    "</ul>";
 
 inline const char* kHelpAutoplay =
     "<h2>Autoplay Control</h2>\n"
     "\n"
-    "<blockquote>• <b>/autoplay</b> : toggle the autoplay settings panel.\n"
-    "• <b>/skip</b> : play the next track in the autoplay queue.</blockquote>\n"
+    "<ul><li><b>/autoplay</b> : toggle the autoplay settings panel.\n"
+    "</li><li><b>/skip</b> : play the next track in the autoplay queue.</li></ul>\n"
     "\n"
     "<h2>What is Autoplay?</h2>\n"
     "\n"
-    "<blockquote><b>Autoplay seamlessly adds related tracks to the queue "
+    "<ul><li><b>Autoplay seamlessly adds related tracks to the queue "
     "based on your current playlist for non-stop music.</b>\n"
     "\n"
-    "• <b>Panel options</b> :\n"
-    "• <b>enable</b> : activate smart recommendations.\n"
-    "• <b>disable</b> : deactivate smart recommendations.\n"
-    "• <b>close</b> : exit the control panel.\n"
+    "</li><li><b>Panel options</b> :\n"
+    "</li><li><b>enable</b> : activate smart recommendations.\n"
+    "</li><li><b>disable</b> : deactivate smart recommendations.\n"
+    "</li><li><b>close</b> : exit the control panel.\n"
     "\n"
-    "• <b>Note</b> : requires at least one active song to function.</blockquote>";
+    "</li><li><b>Note</b> : requires at least one active song to function.</li></ul>";
 
 inline const char* kHelpPlaylist =
     "<h2>Playlist Commands</h2>\n"
@@ -581,12 +632,12 @@ inline const char* kHelpPlaylist =
     "<blockquote><b>Create, organize, and manage your personal "
     "playlists.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>/createplaylist</b> : create a new playlist.\n"
-    "• <b>/deleteplaylist</b> : delete one of your playlists.\n"
-    "• <b>/addtoplaylist</b> : add a track to a playlist.\n"
-    "• <b>/removefromplaylist</b> : remove a track from a playlist.\n"
-    "• <b>/playlistinfo</b> : display information about a playlist.\n"
-    "• <b>/myplaylists</b> : list all of your playlists.</blockquote>\n"
+    "<ul><li><b>/createplaylist</b> : create a new playlist.\n"
+    "</li><li><b>/deleteplaylist</b> : delete one of your playlists.\n"
+    "</li><li><b>/addtoplaylist</b> : add a track to a playlist.\n"
+    "</li><li><b>/removefromplaylist</b> : remove a track from a playlist.\n"
+    "</li><li><b>/playlistinfo</b> : display information about a playlist.\n"
+    "</li><li><b>/myplaylists</b> : list all of your playlists.</li></ul>\n"
     "\n"
     "Your personal playlist: <code>/addplaylist [song]</code> saves a song, "
     "<code>/playlist</code> lists it, <code>/playplaylist</code> plays it "
@@ -595,11 +646,11 @@ inline const char* kHelpPlaylist =
 inline const char* kHelpVclogs =
     "<h2>VC Logger Module</h2>\n"
     "\n"
-    "<blockquote>• <b>/vclogger [on|off]</b> : toggle join / leave alerts.\n"
-    "• <b>/vcstatus</b> : verify the current logger state.\n"
+    "<ul><li><b>/vclogger [on|off]</b> : toggle join / leave alerts.\n"
+    "</li><li><b>/vcstatus</b> : verify the current logger state.\n"
     "\n"
-    "• Tracks user IDs during VC activity.\n"
-    "• Alerts are cleaned automatically after 5 sec.</blockquote>";
+    "</li><li>Tracks user IDs during VC activity.\n"
+    "</li><li>Alerts are cleaned automatically after 5 sec.</li></ul>";
 
 inline const char* kHelpInline =
     "<h2>Bot Play Button Details</h2>\n"
@@ -607,39 +658,40 @@ inline const char* kHelpInline =
     "<blockquote><b>Manage your music playback directly through inline "
     "buttons with ease.</b></blockquote>\n"
     "\n"
-    "<blockquote>• <b>Playback controls</b> :\n"
-    "• <b>Resume</b> : resume the paused stream.\n"
-    "• <b>Pause</b> : pause the ongoing stream.\n"
-    "• <b>Replay</b> : replay the current song from start.\n"
-    "• <b>Skip</b> : skip the current track and play next.\n"
-    "• <b>Stop</b> : stop the playback and clear queue.\n"
+    "<ul><li><b>Playback controls</b> :\n"
+    "</li><li><b>Resume</b> : resume the paused stream.\n"
+    "</li><li><b>Pause</b> : pause the ongoing stream.\n"
+    "</li><li><b>Replay</b> : replay the current song from start.\n"
+    "</li><li><b>Skip</b> : skip the current track and play next.\n"
+    "</li><li><b>Stop</b> : stop the playback and clear queue.\n"
     "\n"
-    "• <b>Seek and navigation</b> :\n"
-    "• <b>-15s</b> : seek backward by 15 seconds.\n"
-    "• <b>15s+</b> : seek forward by 15 seconds.\n"
+    "</li><li><b>Seek and navigation</b> :\n"
+    "</li><li><b>-15s</b> : seek backward by 15 seconds.\n"
+    "</li><li><b>15s+</b> : seek forward by 15 seconds.\n"
     "\n"
-    "• All buttons only for group admins.</blockquote>\n"
+    "</li><li>All buttons only for group admins.</li></ul>\n"
     "\n"
     "Send a music link to download it. Add <b>re</b> after the link to "
     "force re-download. In inline mode, type <code>@{bot} </code> followed "
     "by a song name to search, or use <code>np</code> for now playing, "
     "<code>s</code> to share, <code>l</code> for lyrics, <code>lib</code> "
-    "to search the library, <code>del</code> to delete.";
+    "to search the library, <code>del</code> to delete, "
+    "<code>compass</code> for your Compass picks.";
 
 // Radio topic page (openradiobot §2.1, §3/§21; corrected English).
 inline const char* kHelpRadio =
     "<h2>Radio Commands</h2>\n"
     "\n"
-    "<blockquote>• <b>/new</b> : create your radio.\n"
-    "• <b>/destroy</b> : destroy your radio.\n"
-    "• <b>/manage</b> : check your radio status.\n"
-    "• <b>/play [song|URL]</b> : play a song or stream.\n"
-    "• <b>/pause</b> / <b>/resume</b> : pause / resume playback.\n"
-    "• <b>/skip</b> : skip the current song.\n"
-    "• <b>/stop</b> : stop the player.\n"
-    "• <b>/queue</b> : view the radio queue.\n"
-    "• <b>/autoplay [on|off]</b> : toggle autoplay.\n"
-    "• <b>/loop [queue|single|none]</b> : set the loop type.</blockquote>";
+    "<ul><li><b>/new</b> : create your radio.\n"
+    "</li><li><b>/destroy</b> : destroy your radio.\n"
+    "</li><li><b>/manage</b> : check your radio status.\n"
+    "</li><li><b>/play [song|URL]</b> : play a song or stream.\n"
+    "</li><li><b>/pause</b> / <b>/resume</b> : pause / resume playback.\n"
+    "</li><li><b>/skip</b> : skip the current song.\n"
+    "</li><li><b>/stop</b> : stop the player.\n"
+    "</li><li><b>/queue</b> : view the radio queue.\n"
+    "</li><li><b>/autoplay [on|off]</b> : toggle autoplay.\n"
+    "</li><li><b>/loop [queue|single|none]</b> : set the loop type.</li></ul>";
 
 inline const char* kSearchHelp =
     "You can search for tracks, albums and playlists.\n"
@@ -671,6 +723,11 @@ inline std::string helpTopicText(const std::string& topic) {
     if (topic == "vclogs") return kHelpVclogs;
     if (topic == "inline") return kHelpInline;
     if (topic == "radio") return kHelpRadio;
+    if (topic == "queue") return kHelpQueue;
+    if (topic == "rooms") return kHelpRooms;
+    if (topic == "live") return kHelpLive;
+    if (topic == "compass") return kHelpCompass;
+    if (topic == "settings") return kHelpSettings;
     if (topic == "search") return kSearchHelp;
     return "";
 }
@@ -692,25 +749,24 @@ inline std::string helpTopicTitle(const std::string& topic) {
     if (topic == "vclogs") return "VC Logger";
     if (topic == "inline") return "Playback Buttons";
     if (topic == "radio") return "Radio Commands";
+    if (topic == "queue") return "Queue";
+    if (topic == "rooms") return "Rooms & Mini App";
+    if (topic == "live") return "Live Voice";
+    if (topic == "compass") return "Compass & Picks";
+    if (topic == "settings") return "Settings";
     if (topic == "search") return "Search Commands";
     return "";
 }
 
 inline const char* kHelpGroup =
-    "Hi! For bot help and commands, please DM me directly — I'm more "
-    "responsive in private chats!";
+    "<h1>Help</h1>\n"
+    "\n"
+    "Pick a section. Every command works here in the group and "
+    "in DM.";
 inline const char* kHelpUnknownCmd =
     "<i>No help found for command <code>{cmd}</code></i>";
 inline const char* kHelpBackToast = "Returning to main menu...";
 inline const char* kHelpUnknownCategory = "Unknown help category.";
-
-// Unknown command (routing row C92): refined short reply — the
-// command doesn't exist, use /help. No command list: the old card's
-// {list} part is dropped; the call site passes only {command}.
-inline const char* kUnknownCommand =
-    "<b>Command <code>{command}</code> doesn't exist.</b>\n"
-    "\n"
-    "Use /help to see the commands available to you.";
 
 // Unhandled text (rustify §7.1, §3). {list} is the
 // command list for the caller's access level.
@@ -735,7 +791,12 @@ inline const CmdHelp kCmdHelpTable[] = {
      "play_mode (admin-only play needs admin/auth/sudo)",
      "Start music in the voice chat, or queue it when something is playing."},
     {"vplay", "/vplay <song name, link or track id>",
-     "play_mode", "Play a video in the voice chat."},
+     "play_mode",
+     "Stream the exact video in the voice chat at up to 720p. "
+     "Never falls back to audio."},
+    {"chat", "/chat [on|off|status]", "sudo",
+     "Soulseek private messages in DM. Reply to a forwarded "
+     "message to answer that peer."},
     {"playforce", "/playforce <song name, link or track id>",
      "play_mode", "Play immediately, replacing the current track."},
     {"playplaylist", "/playplaylist [-s shuffle] [-v video]",
@@ -763,6 +824,10 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"replay", "/replay", "admin_mode", "Replay the current track from the start."},
     {"player", "/player", "everyone",
      "Re-send the current now-playing card."},
+    {"room", "/room [5m-24h]", "everyone",
+     "Create a personal listening room (reply to someone to invite them), or open this group's room in a group. Opens in the Mini App."},
+    {"rooms", "/rooms", "everyone",
+     "List your active listening rooms."},
     {"queue", "/queue", "everyone",
      "Show the current queue with per-track delete buttons."},
     {"playing", "/playing", "everyone", "Alias of /queue."},
@@ -784,8 +849,31 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"askip", "/askip", "admin_mode", "Alias of /autoplay-skip."},
     {"lyrics", "/lyrics [song]", "everyone",
      "Lyrics for the current track, or the named song."},
-    {"search", "/search <query> (ne: prefix for NetEase)", "everyone",
-     "Search for tracks and pick one to play."},
+    {"mood", "/mood [morning|gym|4am|chill|sad|party|focus]", "everyone",
+     "ML recommendations for you (alias /recs), with Play/+/-/Why buttons."},
+    {"never", "/never [source:id]", "everyone",
+     "Never recommend the current (or named) track again."},
+    {"anchor", "/anchor [source:id|clear]", "everyone",
+     "Anchor recommendations around a track."},
+    {"adventurous", "/adventurous [0-10]", "everyone",
+     "How far ML may stray from your comfort zone; bare shows prefs."},
+    {"why", "/why [source:id]", "everyone",
+     "Why ML picked the current (or named) track."},
+    {"digest", "/digest [on|off]", "everyone",
+     "Your weekly listening digest; on/off toggles the Sunday push."},
+    {"journal", "/journal", "everyone",
+     "Your listening journal by day."},
+    {"feellike", "/feellike <mood or song>", "everyone",
+     "Tracks that feel like the named mood or song."},
+    {"listen", "/listen <song>", "everyone",
+     "ML listens to a song and reports what it hears."},
+    {"search",
+     "/search <query> | /search album|playlist|artist <query>",
+     "everyone",
+     "Search tracks, or albums/playlists/artists with Play all and "
+     "Download all. ne: prefix for NetEase."},
+    {"genre", "/genre [name]", "everyone",
+     "Browse Deezer genres and their top tracks."},
     {"download", "/download <song or link>", "admin_mode",
      "Download the audio file of a song or link."},
     {"radio", "/radio [station]", "admin_mode",
@@ -821,6 +909,12 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"userbot", "/userbot", "admin",
      "Show the assistant (userbot) status for this chat."},
     {"join", "/join", "admin", "Join the voice chat."},
+    {"live", "/live [join|stop|status|persona|transport]", "admin_mode",
+     "Gemini Live AI voice in the voice chat: join/stop, status card, "
+     "voice persona and transport picks. Music pauses while the AI "
+     "speaks and resumes after."},
+    {"tem", "/tem [1-30 | voice name]", "admin_mode",
+     "List or pick one of the 30 live-voice templates (voices)."},
     {"auth", "/auth <user> (or reply)", "admin",
      "Authorize a user to control playback without admin status."},
     {"unauth", "/unauth <user> (or reply)", "admin",
@@ -870,8 +964,10 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"stream", "/stream [name or url]", "admin",
      "Stream a song to the configured RTMP target."},
     {"streamstop", "/streamstop", "admin", "Stop the RTMP stream."},
-    {"streamstatus", "/streamstatus", "admin",
-     "Show the RTMP stream status."},
+    {"streamstatus", "/streamstatus", "everyone",
+     "Show the active RTMP broadcast, otherwise music stream bitrates."},
+    {"streamstats", "/streamstats", "everyone",
+     "Sample music source, configured Opus target and PCM feed every three seconds for one minute."},
     {"start", "/start [help]", "everyone", "Show the start card."},
     {"help", "/help [command]", "everyone",
      "Show the help menu, a topic, or one command's help."},
@@ -884,7 +980,27 @@ inline const CmdHelp kCmdHelpTable[] = {
     {"keyboard", "/keyboard", "everyone",
      "Enable the persistent reply keyboard."},
     {"about", "/about", "everyone", "Show build and version info."},
-    {"status", "/status", "everyone", "Show cached-song statistics."},
+    {"status", "/status", "everyone",
+     "Cached songs, cache counts, NetEase + per-provider health."},
+    {"library", "/library [query]", "everyone",
+     "Browse the library (albums + tracks) with tag previews."},
+    {"maintain", "/maintain [query]", "sudo",
+     "Preview + apply fill-missing tag maintenance (mp3/flac)."},
+    {"retag", "/retag [query]", "sudo",
+     "Preview + apply canonical retagging (mp3/flac)."},
+    {"resolve", "/resolve <url>", "everyone",
+     "Resolve an Apple/Spotify/Tidal/Shazam/YouTube/Deezer link to its canonical Deezer match."},
+    {"nelogin", "/nelogin [status]", "sudo",
+     "NetEase QR login (scan with the NetEase app) or login status."},
+    {"setcachechat", "/setcachechat [chat-id|off]", "sudo",
+     "Set the chat inline audio pre-uploads go to (bare in a group = this chat)."},
+    {"upload", "/upload", "sudo",
+     "Upload/import intake status and pending uploads."},
+    {"import", "/import <pending-id> <url|deezer-album-id>", "sudo",
+     "Manually match a pending upload and file it into the library."},
+    {"compass", "/compass on|off|reset|delete|count [1-10]|suggestions",
+     "everyone",
+     "Opt-in Compass recommendations: hourly picks in your DM, +/- feedback."},
 };
 
 inline const CmdHelp* findCmdHelp(const std::string& cmd) {
@@ -923,7 +1039,29 @@ struct CardTrack {
     // Telegram renders the image preview. Empty when the track has
     // no thumbnail.
     std::string thumb_url;
+    std::string artist;      // escaped, may be empty
+    std::string source;      // raw source id (jiosaavn/netease/...)
+    std::string next_title;  // escaped up-next title / autoplay note
+    int64_t requester_id = 0;  // for the nested profile button
+    std::string quality_line;  // e.g. "320k \u00B7 40ms \u00B7 DSP on"
+    bool from_autoplay = false;  // autoplay pick: badge, no profile
 };
+
+// Pretty source label for cards.
+inline std::string sourceLabel(const std::string& source) {
+    if (source == "jiosaavn") return "JioSaavn";
+    if (source == "netease") return "NetEase";
+    if (source == "deezer") return "Deezer";
+    if (source == "youtube") return "YouTube";
+    if (source == "spotify") return "Spotify";
+    if (source == "soundcloud") return "SoundCloud";
+    if (source == "telegram") return "Telegram file";
+    if (source.empty()) return "";
+    std::string out = source;
+    out[0] = static_cast<char>(std::toupper(
+        static_cast<unsigned char>(out[0])));
+    return out;
+}
 
 inline std::string trackLink(const CardTrack& t) {
     if (!t.url.empty()) return "<a href=\"" + t.url + "\">" + t.title + "</a>";
@@ -933,18 +1071,20 @@ inline std::string trackLink(const CardTrack& t) {
 // Started-streaming card (Yukki wins for text, §4). Title truncated to
 // 25 chars in the card (Yukki ShortTitle).
 inline std::string nowPlayingText(const CardTrack& t) {
-    // Each field is its own <p> block: in Rich HTML a bare "\n"
-    // between inline runs is collapsed to a space, so the old
-    // "\n"-separated fields rendered as one run-on line. The classic
-    // caption path strips <p> back to newlines (see
-    // downgradeHeadingsForClassic), so photo captions keep working.
-    return fmt("<h2>Now Playing</h2>"
-               "<p><b>▫ Track:</b> {track}</p>"
-               "<p><b>▫ Duration:</b> {duration}</p>"
-               "<p><b>▫ Requested by:</b> {by}</p>",
-               {{"track", trackLink(t)},
-                {"duration", t.duration},
-                {"by", htmlEscape(t.requester)}});
+    // Minimal layout (2026-12-12): heading, Track : duration,
+    // requester, small quality line, divider, tagline. Each field
+    // its own <p> (bare newlines collapse in Rich HTML).
+    std::string out = "<h2>Playing</h2>";
+    out += "<p><b>" + trackLink(t) + " : " + t.duration + "</b></p>";
+    if (!t.artist.empty())
+        out += "<p><i>" + t.artist + "</i></p>";
+    if (!t.requester.empty())
+        out += "<p>" + t.requester + "</p>";  // already escaped
+    if (!t.quality_line.empty())
+        out += "<p><b>Quality:</b> " + t.quality_line + "</p>";
+    if (!t.next_title.empty())
+        out += "<p><b>Up next:</b> " + t.next_title + "</p>";
+    return out;
 }
 
 // State cards (TgMusicBot buildTrackMessage template, §4): the same
@@ -968,15 +1108,15 @@ inline std::string stateCardText(const std::string& state,
 }
 
 inline const char* kStoppedCard =
-    "<b>Playback stopped.</b>\nRequested by: {user}";
+    "<b>Playback stopped.</b>\n<b>Left the voice chat.</b>\n"
+    "Requested by: <b>{user}</b>";
 
 // Queued card (Yukki wins, §4).
 inline std::string queuedText(int index, const CardTrack& t) {
-    return fmt("<b>Added to Queue:</b> #{index}\n"
+    return fmt("<b>Queued #{index}</b>\n"
                "\n"
-               "<b>▫ Track:</b> {track}\n"
-               "<b>▫ Duration:</b> {duration}\n"
-               "<b>▫ Requested by:</b> {by}",
+               "<b>{track} : {duration}</b>\n"
+               "<b>{by}</b>",
                {{"index", std::to_string(index)},
                 {"track", trackLink(t)},
                 {"duration", t.duration},
@@ -1032,40 +1172,39 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
                                      bool include_progress,
                                      int64_t pos_sec, int64_t dur_sec,
                                      bool thumbnails_on = true) {
+    // Minimal pill rows (user order 2026-12-12, Stormify
+    // reference): progress, Pause/Skip/Save, Download/Stop, then
+    // one quiet row for seek/replay/autoplay/close. Text icon
+    // glyphs only, never emoji. Save = Add to Playlist (addlist);
+    // Download carries the track token (pl:player:download).
     using B = InlineButton;
     InlineKeyboard kb;
-    if (include_progress) {
-        kb.push_back({B::callback(
-            progressLabel(pos_sec, dur_sec),
-            cbPlayer("progress", chat_id))});
-    }
-    std::string replay = loop_count > 0
-                             ? "Loop ×" + std::to_string(loop_count)
-                             : "Replay";
+    (void)thumbnails_on;  // no Thumbnails button (2026-12-12)
+    // No progress bar row anywhere (user order 2026-12-12,
+    // repeated): the big 0:20 —●—— 4:09 button is gone from
+    // every path, rich and classic alike.
+    (void)include_progress;
+    (void)pos_sec;
+    (void)dur_sec;
+    // Inline controls only (user order 2026-12-13): Pause/Skip,
+    // seek 15s both ways, red close. NO icons except the close
+    // cross; Stop/Save/Download/Loop/Auto removed; nothing
+    // converted to nested.
+    (void)autoplay_on;
+    (void)loop_count;
+    (void)token;
     kb.push_back({
-        B::callback(paused ? "Resume" : "Pause",
-                    cbPlayer(paused ? "resume" : "pause", chat_id)),
-        B::callback(replay, cbPlayer("replay", chat_id)),
-        B::callback("Skip", cbPlayer("skip", chat_id)),
-        B::callback("Stop", cbPlayer("stop", chat_id)),
+        B::callback(paused ? "Play" : "Pause",
+                    cbPlayer(paused ? "resume" : "pause", chat_id),
+                    ButtonStyle::Primary),
+        B::callback("Skip", cbPlayer("skip", chat_id),
+                    ButtonStyle::Primary),
     });
     kb.push_back({
         B::callback("-15s", cbPlayer("seekback15", chat_id)),
-        B::callback("+15s", cbPlayer("seek15", chat_id)),
+        B::callback("15s+", cbPlayer("seek15", chat_id)),
+        B::callback("\u2715\uFE0E", kCbClose, ButtonStyle::Danger),
     });
-    kb.push_back({B::callback(
-        std::string("Autoplay: ") + (autoplay_on ? "Enabled" : "Disabled"),
-        cbPlayer("autoplay", chat_id))});
-    kb.push_back({B::callback(
-        std::string("Thumbnails: ") +
-            (thumbnails_on ? "Enabled" : "Disabled"),
-        cbPlayer("thumb", chat_id))});
-    std::vector<B> row5;
-    row5.push_back(B::callback("Close", kCbClose));
-    if (!token.empty())
-        row5.push_back(
-            B::callback("Add to Playlist", cbPlayerToken("addlist", token)));
-    kb.push_back(std::move(row5));
     return kb;
 }
 
@@ -1076,8 +1215,9 @@ inline InlineKeyboard playerKeyboard(int64_t chat_id, bool paused,
 inline InlineKeyboard queuedKeyboard(int64_t chat_id,
                                      const std::string& token) {
     if (token.empty()) return {};
-    return {{InlineButton::callback("Play Now",
-                                    cbPlayForce(chat_id, token))}};
+    return {{InlineButton::callback("\u25B8 Play Now",
+                                    cbPlayForce(chat_id, token),
+                                    ButtonStyle::Primary)}};
 }
 
 // Callback toasts + edited cards (Parvati wins, corrected English, §4).
@@ -1145,14 +1285,17 @@ inline InlineKeyboard stopConfirmKeyboard(int64_t chat_id, bool paused) {
     if (paused)
         row.push_back(B::callback("Resume",
                                   "pl:player:confirm:resume:" +
-                                      std::to_string(chat_id)));
+                                      std::to_string(chat_id),
+                                  ButtonStyle::Primary));
     else
         row.push_back(B::callback("Unmute",
                                   "pl:player:confirm:unmute:" +
-                                      std::to_string(chat_id)));
+                                      std::to_string(chat_id),
+                                  ButtonStyle::Success));
     row.push_back(B::callback("Stop",
                               "pl:player:confirm:stop:" +
-                                  std::to_string(chat_id)));
+                                  std::to_string(chat_id),
+                              ButtonStyle::Danger));
     return {std::move(row)};
 }
 
@@ -1182,6 +1325,7 @@ inline const char* kCtlAlreadyJoined =
 inline const char* kCtlNotMuted = "<b>Not muted.</b>";
 inline const char* kCtlLoopOn = "<b>Turned loop on.</b>";
 inline const char* kCtlLoopOff = "<b>Turned loop off.</b>";
+inline const char* kCtlLoopQueueOn = "<b>Loop queue on.</b> The whole queue repeats.";
 
 // Control panel /menu (remix §2.3, §4). Admin-only; only the user who
 // sent the replied-to command may press (others silently ignored).
@@ -1211,7 +1355,8 @@ inline InlineKeyboard menuPanelKeyboard(int64_t chat_id) {
     };
     return {
         {B::callback("Shuffle", p("shuffle")), B::callback("Skip", p("skip")),
-         B::callback("Pause", p("pause")), B::callback("Resume", p("resume"))},
+         B::callback("Pause", p("pause"), ButtonStyle::Primary),
+         B::callback("Resume", p("resume"), ButtonStyle::Primary)},
         {B::callback("Mute", p("mute")), B::callback("Unmute", p("unmute")),
          B::callback("Vol -", p("voldec")), B::callback("Vol +", p("volinc"))},
         {B::callback("Refresh", p("refresh"))},
@@ -1275,7 +1420,13 @@ inline std::string queueText(const CardTrack& now,
     std::string out = "<h2>Current Queue</h2>\n\n";
     out += "<b>Now Playing</b>\n";
     out += trackLink(now) + "\n";
-    out += now.duration + "  •  " + now.requester + "\n";
+    auto nameOnly = [](std::string n) {
+        auto at = n.rfind(" (@");
+        if (at != std::string::npos && !n.empty() && n.back() == ')')
+            n = n.substr(0, at);
+        return n;
+    };
+    out += now.duration + "  •  " + nameOnly(now.requester) + "\n";
     out += "\n<b>Up Next • " + std::to_string(total_up_next) +
            " tracks</b>\n";
     if (up_next.empty()) {
@@ -1285,8 +1436,9 @@ inline std::string queueText(const CardTrack& now,
     int i = 0;
     out += "<blockquote expandable>\n";
     for (const auto& t : up_next) {
-        out += std::to_string(++i) + ". " + trackLink(t) + " — " +
-               t.duration + " — " + t.requester + "\n";
+        ++i;
+        out += "• " + trackLink(t) + " — " + t.duration + " — " +
+               nameOnly(t.requester) + "\n";
     }
     out += "</blockquote>";
     return out;
@@ -1294,20 +1446,24 @@ inline std::string queueText(const CardTrack& now,
 
 inline InlineKeyboard queueKeyboard(int64_t chat_id,
                                     const std::vector<CardTrack>& shown,
-                                    bool has_more, size_t remaining) {
+                                    bool has_more, size_t remaining,
+                                    bool show_all = false) {
     using B = InlineButton;
     InlineKeyboard kb;
     for (const auto& t : shown) {
         if (t.token.empty()) continue;
         kb.push_back(
             {B::callback("⨯ " + truncUtf8(t.title, 30),
-                         cbQueueDel(chat_id, t.token))});
+                         cbQueueDel(chat_id, t.token, show_all),
+                         ButtonStyle::Danger)});
     }
     if (has_more) {
         kb.push_back({B::callback("Show " + std::to_string(remaining) +
                                       " more",
-                                  cbQueueMore(chat_id))});
+                                  cbQueueMore(chat_id),
+                                  ButtonStyle::Primary)});
     }
+    kb.push_back({B::callback("Shuffle",cbQueueShuffle(chat_id),ButtonStyle::Primary),B::callback("Close",kCbClose,ButtonStyle::Danger)});
     return kb;
 }
 
@@ -1426,7 +1582,7 @@ inline InlineKeyboard searchKeyboard(
     InlineKeyboard kb;
     std::vector<B> row;
     for (const auto& [n, data] : picks) {
-        row.push_back(B::callback(std::to_string(n), data));
+        row.push_back(B::callback(std::to_string(n), data, ButtonStyle::Primary));
         if (row.size() == 5) {
             kb.push_back(std::move(row));
             row.clear();
@@ -1480,26 +1636,34 @@ inline std::string playTooLongText(int minutes) {
 }
 
 // /play async status flow (NoxBeats cmd/play.cpp play_searching,
-// TgMusicBot play.go "Searching and downloading...", ParvatiMusic
-// play.rs LiveMsg "searching"/"searching_query"): ONE message is
-// sent the moment /play lands and edited in place as each step
-// completes — searching -> found -> joining -> the now-playing /
-// queued card. Errors edit the same message in place, never a new
-// message and never a silent drop.
-inline std::string playSearchingText(const std::string& query) {
-    return fmt("Searching for <b>{query}</b>…",
-               {{"query", htmlEscape(query)}});
+// /play ack (user order 2026-12-12): ONE emoji reply the moment
+// /play lands; find/join/play all happen in background with no
+// step narration, then that same message is edited into the
+// Now Playing (or queued / error) card. MANY different emojis,
+// a different one each time (user correction 2026-12-12) — never
+// the music note, never heart-eyes. Every pool entry is in
+// Telegram's native animated-emoji set, so a lone emoji message
+// animates in clients.
+inline const char* kPlayAckEmojis[] = {
+    "🤩", "🔥", "🥳", "😎", "🤯", "👻",
+    "🎉", "🎊", "🤣", "🙃", "😜", "👏",
+};
+inline constexpr size_t kPlayAckEmojiCount =
+    sizeof(kPlayAckEmojis) / sizeof(kPlayAckEmojis[0]);
+
+// Random ack emoji for a chat, never repeating the previous ack
+// in that same chat.
+inline const char* nextPlayAckEmoji(int64_t chat_id) {
+    static std::map<int64_t, size_t> last_by_chat;
+    static std::mt19937 rng{std::random_device{}()};
+    size_t pick = std::uniform_int_distribution<size_t>(
+        0, kPlayAckEmojiCount - 1)(rng);
+    auto it = last_by_chat.find(chat_id);
+    if (it != last_by_chat.end() && pick == it->second)
+        pick = (pick + 1) % kPlayAckEmojiCount;
+    last_by_chat[chat_id] = pick;
+    return kPlayAckEmojis[pick];
 }
-inline std::string playFoundText(const std::string& title,
-                                 const std::string& artist,
-                                 const std::string& duration) {
-    std::string out = "<b>Found:</b> " + htmlEscape(title);
-    if (!artist.empty()) out += " — " + htmlEscape(artist);
-    if (!duration.empty()) out += "\n<i>" + htmlEscape(duration) + "</i>";
-    return out;
-}
-inline const char* kPlayFetchingFile = "Fetching file…";
-inline const char* kPlayJoining = "Joining voice chat…";
 
 // /mix lifecycle (TgMusicBot mix.go): usage when there is no query
 // and nothing playing to seed from; the fetching line while the
@@ -1508,7 +1672,6 @@ inline const char* kPlayJoining = "Joining voice chat…";
 inline const char* kMixUsage =
     "<b>Usage:</b>\n/mix [song or URL]\n\nOr run /mix while a song is "
     "currently playing to create a mix based on it.";
-inline const char* kMixFetching = "Fetching mix tracks...";
 inline const char* kMixAlreadyQueued =
     "All mix tracks are already in the queue or playing.";
 
@@ -1555,9 +1718,9 @@ inline const char* kLossyPrompt =
 inline InlineKeyboard lossyKeyboard(const std::string& id,
                                     const std::string& summary) {
     using B = InlineButton;
-    return {{B::callback("Accept " + summary, cbLossy("accept", id)),
+    return {{B::callback("Accept " + summary, cbLossy("accept", id), ButtonStyle::Success),
              B::callback("Skip", cbLossy("skip", id)),
-             B::callback("Cancel", cbDlCancel(id))}};
+             B::callback("Cancel", cbDlCancel(id), ButtonStyle::Danger)}};
 }
 inline const char* kToastLossyExpired = "Prompt expired.";
 inline const char* kToastLossySkipped = "Skipped.";
@@ -1602,7 +1765,7 @@ inline std::string dlCollectionButtonText(int count) {
 inline InlineKeyboard dlCollectionCardKeyboard(const std::string& run_id,
                                                int count) {
     using B = InlineButton;
-    return {{B::callback(dlCollectionButtonText(count), cbDlGo(run_id))}};
+    return {{B::callback(dlCollectionButtonText(count), cbDlGo(run_id), ButtonStyle::Primary)}};
 }
 
 // Track-not-available download card (lemonic
@@ -1614,7 +1777,7 @@ inline const char* kToastDlStillProcessing =
     "Track is still being processed. Please try again later";
 inline InlineKeyboard dlRetryKeyboard(const std::string& run_id) {
     using B = InlineButton;
-    return {{B::callback("Check Again", cbDlRetry(run_id))}};
+    return {{B::callback("Check Again", cbDlRetry(run_id), ButtonStyle::Success)}};
 }
 
 // Audio-effect picker (tmb-rust §4.4, §8).
@@ -1651,7 +1814,7 @@ struct ChatSettings {
     bool cmd_delete = false;
     int clean_delay_min = 0;  // 0 = off; the clean delay cycles 15→30→60→5
     bool thumbnails = true;
-    bool autoplay = false;
+    bool autoplay = true;  // default ON (user order 2026-12-12)
     std::string autoplay_lang;   // "" = any language (display "auto")
     std::string autoplay_mood;   // "" = any mood (display "any")
     bool silent = false;
@@ -1660,6 +1823,9 @@ struct ChatSettings {
     std::string language = "en";
     bool paginate_purge_old = true;
     bool chat_music_download = true;
+    std::string transport = "parallel";
+    std::string autoplay_source = "transport_only";
+    bool hourly_picks = true;
 };
 
 inline const char* kSettingsText =
@@ -1670,65 +1836,168 @@ inline const char* kSettingsText =
     "\n"
     "Configure the bot's behavior in this group using the buttons below.";
 
-// Settings panel keyboard (Tina wins, 9 rows + TgMusicBot rows 10–12,
-// §9). Label buttons -> pl:set:info:<key> (explainer alert), value
-// buttons -> pl:set:<key> (toggle/cycle + re-edit in place).
-// Forward: the settings index (Pagination + Music Download sub-screens,
-// §9) is defined below; the panel appends its row.
-inline InlineKeyboard settingsIndexKeyboard();
-
-inline InlineKeyboard settingsKeyboard(const ChatSettings& s) {
-    using B = InlineButton;
+// Settings panel, paginated (user order 2026-12-12): 5 settings
+// per page, each explained in the card text, Back/Next/Close
+// navigation. The page rides in every callback (":pg<n>") so a
+// toggle re-renders the same page and Back from a sub-screen
+// returns exactly where the user left. Classic inline buttons.
+struct SettingsEntry {
+    std::string label;
+    std::string value;
+    std::string callback;  // value button
+    std::string info_key;  // label button -> pl:set:info:<key>
+    std::string explain;
+    bool on = false;       // value renders green
+};
+inline constexpr int kSettingsPerPage = 5;
+inline std::vector<SettingsEntry> settingsEntries(const ChatSettings& s) {
     auto on_off = [](bool v) { return v ? "Enabled" : "Disabled"; };
     std::string admin_mode = s.admin_mode == 1
                                  ? "Admins"
                                  : s.admin_mode == 2 ? "Everyone"
                                                      : "Auth Users";
-    std::string play_mode =
-        s.play_mode == "admins" ? "Admins" : "Everyone";
     std::string delay = s.clean_delay_min == 0
                             ? "15m"
                             : std::to_string(s.clean_delay_min) + "m";
-    std::string timer_label = "Delete after: " +
-                              std::to_string(s.auto_delete_min) +
-                              " minutes";
-    InlineKeyboard kb = {
-        {B::callback("Admin Mode", cbSetInfo("adminmode")),
-         B::callback(admin_mode, cbSet("adminmode"))},
-        {B::callback("Play Mode", cbSetInfo("playmode")),
-         B::callback(play_mode, cbSet("playmode"))},
-        {B::callback("Cmd Delete", cbSetInfo("cmddelete")),
-         B::callback(on_off(s.cmd_delete), cbSet("cmddelete"))},
-        {B::callback("Clean Mode", cbSetInfo("cleanmode")),
-         B::callback(on_off(s.clean_delay_min > 0), cbSet("cleanmode"))},
-        {B::callback("Clean Delay", cbSetInfo("cleanduration")),
-         B::callback(delay, cbSet("cleanduration"))},
-        {B::callback("Thumbnails", cbSetInfo("nothumb")),
-         B::callback(on_off(s.thumbnails), cbSet("nothumb"))},
-        {B::callback("Autoplay", cbSetInfo("autoplay")),
-         B::callback(on_off(s.autoplay), cbSet("autoplay"))},
-        {B::callback("Language", cbSetInfo("lang")),
-         B::callback(s.language, kCbLangSelect)},
-        {B::callback(std::string("Auto-delete: ") + on_off(s.auto_delete),
-                     cbSet("autodelete"))},
-        {B::callback(timer_label, cbSetInfo("timer"))},
-        {B::callback(std::string("Silent mode: ") + on_off(s.silent), cbSet("silent"))},
-        {B::callback("Close", kCbClose)},
+    int next_timer = s.auto_delete_min >= 7 ? 2 : s.auto_delete_min + 1;
+    std::vector<SettingsEntry> e = {
+        {"Admin Mode", admin_mode, cbSet("adminmode"), "adminmode",
+         "Who can manage playback: admins only, admins + authorized "
+         "users, or everyone. Tap the value to cycle.", false},
+        {"Play Mode", s.play_mode == "admins" ? "Admins" : "Everyone",
+         cbSet("playmode"), "playmode",
+         "Who can use /play: admins only, or everyone in the group.",
+         s.play_mode != "admins"},
+        {"Cmd Delete", on_off(s.cmd_delete), cbSet("cmddelete"),
+         "cmddelete",
+         "Deletes command messages after they run, keeping the chat "
+         "clean.", s.cmd_delete},
+        {"Clean Mode", on_off(s.clean_delay_min > 0), cbSet("cleanmode"),
+         "cleanmode",
+         "Auto-deletes the bot's own messages after the clean delay.",
+         s.clean_delay_min > 0},
+        {"Clean Delay", delay, cbSet("cleanduration"), "cleanduration",
+         "How long bot messages stay before Clean Mode deletes them. "
+         "Tap to cycle 15, 30, 60, 5 minutes.", false},
+        {"Thumbnails", on_off(s.thumbnails), cbSet("nothumb"), "nothumb",
+         "Album art on now-playing and queue cards.", s.thumbnails},
+        {"Autoplay", on_off(s.autoplay), cbSet("autoplay"), "autoplay",
+         "When the queue ends, similar songs keep playing on their "
+         "own.", s.autoplay},
+        {"Language", s.language, "pl:lang:select:settings", "lang",
+         "Language of the bot's replies. English only today.", false},
+        {"Auto-delete", on_off(s.auto_delete), cbSet("autodelete"),
+         "autodelete",
+         "Removes the bot's playback messages after the delete-after "
+         "timer.", s.auto_delete},
+        {"Delete after", std::to_string(s.auto_delete_min) + " min",
+         cbSetTimer(next_timer), "timer",
+         "Minutes playback messages stay before auto-delete removes "
+         "them. Tap to cycle 2 to 7.", false},
+        {"Silent mode", on_off(s.silent), cbSet("silent"), "silent",
+         "Hides the final success message of playback commands; "
+         "progress and errors stay visible.", s.silent},
+        {"Pagination", on_off(s.paginate_purge_old),
+         cbSet(std::string("page:") + (s.paginate_purge_old ? "0" : "1")),
+         "page",
+         "Old messages are deleted while paging lists, to ease chat "
+         "scrolling.", s.paginate_purge_old},
+        {"Music Download", on_off(s.chat_music_download),
+         cbSet(std::string("musicdl:") +
+               (s.chat_music_download ? "0" : "1")),
+         "musicdl",
+         "Download music files directly from chat, up to 200 MB.",
+         s.chat_music_download},
+        {"Transport", s.transport == "youtube" ? "YouTube" : "Parallel",
+         cbSet("transport"), "transport",
+         "Parallel: all sources race, fastest full track wins. "
+         "YouTube: our search finds the video, Yuki streams it. "
+         "Tap the value to cycle.", s.transport == "youtube"},
+        {"Autoplay Source",
+         s.autoplay_source == "any" ? "Any"
+         : s.autoplay_source == "jiosaavn" ? "JioSaavn"
+         : s.autoplay_source == "youtube" ? "YouTube"
+                                           : "Transport Only",
+         cbSet("autoplaysource"), "autoplaysource",
+         "Where autoplay fetches from. Transport Only follows "
+         "Transport. YouTube Transport overrides this setting. "
+         "Tap the value to cycle.",
+         s.autoplay_source == "transport_only"},
+        {"Hourly Picks", on_off(s.hourly_picks), cbSet("hourlypicks"),
+         "hourlypicks",
+         "Hourly ML picks by your taste, sent to your DM. Only "
+         "after you have played songs recently.", s.hourly_picks},
+        {"Audio Quality", "Open", cbSet("quality"), "quality",
+         "Bitrate, frame size, DSP and encoder settings. Opens the "
+         "quality screen.", false},
     };
-    // Timer buttons 2–7 min (TgMusicBot §5.7): current value marked.
-    std::vector<B> timers;
-    for (int n = 2; n <= 7; ++n) {
-        timers.push_back(B::callback(
-            (n == s.auto_delete_min ? std::to_string(n) + " (current)"
-                                  : std::to_string(n)),
-            cbSetTimer(n)));
+    for (size_t i = 0; i < e.size(); ++i)
+        if (e[i].callback.rfind("pl:lang:", 0) != 0)
+            e[i].callback += ":pg" +
+                             std::to_string(i / kSettingsPerPage);
+    return e;
+}
+inline int settingsPageCount() {
+    return (17 + kSettingsPerPage - 1) / kSettingsPerPage;
+}
+inline int clampSettingsPage(int page) {
+    if (page < 0) return 0;
+    if (page >= settingsPageCount()) return settingsPageCount() - 1;
+    return page;
+}
+inline InlineKeyboard settingsKeyboard(const ChatSettings& s,
+                                       int page = 0) {
+    using B = InlineButton;
+    page = clampSettingsPage(page);
+    auto entries = settingsEntries(s);
+    InlineKeyboard kb;
+    size_t begin = static_cast<size_t>(page * kSettingsPerPage);
+    size_t end = std::min(begin + kSettingsPerPage, entries.size());
+    for (size_t i = begin; i < end; ++i) {
+        const auto& e = entries[i];
+        kb.push_back(
+            {B::callback(e.label, cbSetInfo(e.info_key)),
+             B::callback(e.value, e.callback,
+                         e.on ? ButtonStyle::Success
+                              : e.info_key == "quality"
+                                    ? ButtonStyle::Primary
+                                    : ButtonStyle::Default)});
     }
-    kb.insert(kb.begin() + 10, std::move(timers));
-    // Pagination + chat-music-download sub-screens (IPC-6 keys, §9):
-    // their buttons live in the settings index row, kept just above Close.
-    auto index_row = settingsIndexKeyboard();
-    kb.insert(kb.end() - 1, index_row.begin(), index_row.end());
+    std::vector<B> nav;
+    if (page > 0)
+        nav.push_back(B::callback(
+            "Back", "pl:set:pg:" + std::to_string(page - 1),
+            ButtonStyle::Primary));
+    nav.push_back(B::callback(std::to_string(page + 1) + "/" +
+                                  std::to_string(settingsPageCount()),
+                              "pl:noop", ButtonStyle::Primary));
+    if (page + 1 < settingsPageCount())
+        nav.push_back(B::callback(
+            "Next", "pl:set:pg:" + std::to_string(page + 1),
+            ButtonStyle::Primary));
+    nav.push_back(
+        B::callback("Close", kCbClose, ButtonStyle::Danger));
+    kb.push_back(std::move(nav));
     return kb;
+}
+// Classic-text twin of one settings page: group, page, and the
+// five explanations (rich card renders the same lines).
+inline std::string settingsPageText(const std::string& title,
+                                    int64_t chat_id,
+                                    const ChatSettings& s, int page) {
+    page = clampSettingsPage(page);
+    auto entries = settingsEntries(s);
+    std::string out = "<h2>Chat Settings</h2>\n\n<b>Group:</b> " +
+                      htmlEscape(title) + "\n<b>Page:</b> " +
+                      std::to_string(page + 1) + "/" +
+                      std::to_string(settingsPageCount()) + "\n\n";
+    size_t begin = static_cast<size_t>(page * kSettingsPerPage);
+    size_t end = std::min(begin + kSettingsPerPage, entries.size());
+    for (size_t i = begin; i < end; ++i)
+        out += "<b>" + entries[i].label + ":</b> " + entries[i].explain +
+               "\n";
+    (void)chat_id;
+    return out;
 }
 
 // Setting explainers (pl:set:info:<key> alerts, §9).
@@ -1768,6 +2037,38 @@ inline std::string settingInfoText(const std::string& key) {
     if (key == "page")
         return "Pagination: previous messages are deleted during pagination "
                "to ease chat scrolling.";
+    if (key == "transport")
+        return "Transport: Parallel races all sources; YouTube searches YouTube and streams via Yuki.";
+    if (key == "autoplaysource")
+        return "Autoplay Source: Transport Only follows Transport; "
+               "Any, JioSaavn or YouTube fetch from there. YouTube "
+               "Transport overrides this setting.";
+    if (key == "hourlypicks")
+        return "Hourly Picks: ML picks by your taste in your DM, "
+               "only after recent plays. Start the bot in DM to "
+               "receive them.";
+    if (key == "quality")
+        return "Audio Quality: bitrate, frame size, DSP and encoder "
+               "settings for this chat.";
+    if (key == "qbitrate")
+        return "Bitrate: audio data per second. Higher is clearer; "
+               "tap the value to cycle.";
+    if (key == "qframe")
+        return "Frame size: length of each audio chunk in ms. 20ms "
+               "is balanced; tap the value to cycle.";
+    if (key == "qcomplexity")
+        return "Complexity: how hard the encoder works. 10 is best "
+               "quality; tap the value to cycle.";
+    if (key == "qdsp")
+        return "DSP: audio processing on/off. Off ignores the other "
+               "quality settings.";
+    if (key == "qvbr")
+        return "VBR: variable bitrate, better quality per data.";
+    if (key == "qfec")
+        return "FEC: repair data that fixes lost packets on weak "
+               "networks.";
+    if (key == "qdtx")
+        return "DTX: sends less data during silence.";
     if (key == "musicdl")
         return "Download music via chat: download music files directly from "
                "chat (max 200 MB).";
@@ -1779,7 +2080,7 @@ inline const char* kSettingsSaveFailed =
     "Could not save settings — the backend is unreachable. Nothing "
     "was changed.";
 inline const char* kSettingsGroupOnly =
-    "These settings are available only in groups.";
+    "Settings for this chat.";
 
 // Autoplay card (Tina wins, §9).
 inline std::string autoplayCardText(bool enabled) {
@@ -1798,7 +2099,9 @@ inline std::string autoplayCardText(bool enabled) {
 inline InlineKeyboard autoplayCardKeyboard(bool enabled) {
     using B = InlineButton;
     return {{B::callback(enabled ? "Turn OFF" : "Turn ON",
-                         cbSet("autoplay")),
+                         cbSet("autoplay"),
+                         enabled ? ButtonStyle::Danger
+                                 : ButtonStyle::Success),
              B::callback("Close", kCbClose)}};
 }
 inline std::string autoplayStatusText(bool on, const std::string& lang,
@@ -1814,7 +2117,7 @@ inline InlineKeyboard langPickerKeyboard(const std::string& origin) {
     using B = InlineButton;
     std::string back = kCbStart;
     if (origin == "help") back = kCbHelpMain;
-    if (origin == "settings") back = kCbSetMain;
+    if (origin == "settings") back = "pl:set:pg:1";
     return {
         {B::callback("English", std::string(kCbLangEn) + ":" + origin)},
         {B::callback("Back", back)},
@@ -1905,9 +2208,9 @@ inline const char* kDlSettingsTemplatePrompt =
 
 inline InlineKeyboard settingsIndexKeyboard() {
     using B = InlineButton;
-    return {{B::callback("Pagination", cbSet("page")),
-             B::callback("Music Download", cbSet("musicdl")),
-             B::callback("Quality", cbSet("quality"))}};
+    return {{B::callback("Pagination", cbSet("page:pg2")),
+             B::callback("Music Download", cbSet("musicdl:pg2")),
+             B::callback("Quality", cbSet("quality:pg2"))}};
 }
 inline const char* kSettingsPageScreen =
     "<h2>Auto delete old messages</h2>\n"
@@ -1919,19 +2222,17 @@ inline const char* kSettingsMusicDlScreen =
     "<b>Note:</b> The actual size is compressed and you can't download a "
     "music file of more than <em>200MB</em> via chat.\n"
     "<b>Supported formats</b>\n"
-    "- MP3\n"
-    "- FLAC\n"
-    "- WMA\n"
-    "- WAV\n"
-    "- OGG\n"
-    "- AIFF\n"
-    "- ALAC";
+    "<ul><li>MP3</li><li>FLAC</li><li>WMA</li><li>WAV</li>"
+    "<li>OGG</li><li>AIFF</li><li>ALAC</li></ul>";
 inline InlineKeyboard settingsToggleKeyboard(const std::string& key,
                                              bool enabled) {
     using B = InlineButton;
     return {{B::callback(enabled ? "Enabled" : "Disabled",
-                         cbSet(key + ":" + (enabled ? "0" : "1"))),
-             B::callback("Back", kCbSetMain)}};
+                         cbSet(key + ":" + (enabled ? "0" : "1")),
+                         enabled ? ButtonStyle::Success
+                                 : ButtonStyle::Default),
+             B::callback("Back", "pl:set:pg:2", ButtonStyle::Primary),
+             B::callback("Close", kCbClose, ButtonStyle::Danger)}};
 }
 
 // --- Opus quality (quality.get surface, 2026-11-05) -----------------------
@@ -1990,12 +2291,16 @@ inline std::string qualityCardText(const QualityInfo& q) {
         return std::to_string(bps) + " bps";
     };
     std::string out = "<h2>Audio Quality</h2>\n\n";
-    // DSP state first: it decides whether any of the values
-    // below are Parlay settings at all. "Off" means stock
-    // encoder behavior — no custom Opus config is applied and
-    // the bitrate / frame / profile settings are ignored until
-    // it is turned back on (applies on next join, like every
-    // other quality setting).
+    // Explanation bullets above the values (user order
+    // 2026-12-12): short, one line each, always visible.
+    out += "<details><summary>What do values do</summary>\n"
+           "\u2022 DSP \u2014 audio processing on/off; off ignores the rest.\n"
+           "\u2022 Bitrate \u2014 data per second; higher is clearer.\n"
+           "\u2022 Frame size \u2014 chunk length in ms; 20ms is balanced.\n"
+           "\u2022 Complexity \u2014 encoder effort; 10 is best quality.\n"
+           "\u2022 VBR \u2014 variable rate, better quality per data.\n"
+           "\u2022 FEC \u2014 repair data for weak networks.\n"
+           "\u2022 DTX \u2014 sends less during silence.\n</details>\n\n";
     if (q.dsp_enabled) {
         out += "<b>DSP:</b> on\n";
     } else {
@@ -2015,9 +2320,6 @@ inline std::string qualityCardText(const QualityInfo& q) {
            src("fec") + ")\n";
     out += "<b>DTX:</b> " + std::string(on_off(q.effective.dtx)) + " (" +
            src("dtx") + ")\n";
-    // Library readback: the values the next encoder will actually use.
-    // In steady state they equal the effective values; when they differ
-    // (a change landed after the last join) say so, honestly.
     bool lib_differs =
         q.library.bitrate_bps != q.effective.bitrate_bps ||
         q.library.frame_ms != q.effective.frame_ms ||
@@ -2029,13 +2331,12 @@ inline std::string qualityCardText(const QualityInfo& q) {
         out += "\n<i>Note: the encoder library currently holds " +
                bitrate(q.library.bitrate_bps) + " / " +
                std::to_string(q.library.frame_ms) +
-               " ms; the values above take effect on next join.</i>\n";
+               " ms; applying live now.</i>\n";
     }
     if (q.active_call) {
         out += "\n<i>A call is live in this chat right now.</i>\n";
     }
-    out += "\n<i>Changes apply on next join — a running call keeps its "
-           "current encoder settings.</i>";
+    out += "\n<i>Tap a value to cycle it. Changes apply live.</i>";
     return out;
 }
 
@@ -2056,59 +2357,79 @@ inline std::string cbSetQualityDsp(bool enabled) {
     return std::string("pl:set:quality:dsp:") + (enabled ? "1" : "0");
 }
 
-// Quality menu keyboard (routing rows A97–A99, A102–A103):
-// voice-profile preset picks, bitrate and frame-size pickers
-// with the current value marked, the DSP on/off toggle, a
-// reset that clears the per-chat overrides, and Back to the
-// settings panel. Shared by the /quality menu and the
-// /settings quality sub-screen, so a tap re-renders the same
-// screen from either entry point.
-inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q) {
+// Quality keyboard (user order 2026-12-12): one row per
+// setting — label button (explainer) + value button. Tapping
+// the value cycles to the next value (bitrate 128→160→192→
+// 256→320, frame 10→20→40→60ms, complexity 5→8→10); DSP/VBR/
+// FEC/DTX toggle, ON green. No row per value. Back returns to
+// the settings page the user came from (":pg<n>"), Close red.
+inline InlineKeyboard settingsQualityKeyboard(const QualityInfo& q,
+                                              int from_page = 2) {
     using B = InlineButton;
-    struct QualityPreset {
-        const char* name;
-        int kbps;
-        const char* label;
+    std::string pg = ":pg" + std::to_string(from_page < 0 ? 9 : clampSettingsPage(from_page));
+    auto next_of = [](int cur, std::initializer_list<int> vals) {
+        bool seen = false;
+        for (int v : vals) {
+            if (seen) return v;
+            if (v == cur) seen = true;
+        }
+        return *vals.begin();
     };
-    static const QualityPreset kQualityPresets[] = {
-        {"ultra_320k", 320, "Ultra 320 kbps"},
-        {"high_256k", 256, "High 256 kbps"},
-        {"standard_192k", 192, "Standard 192 kbps"},
+    int br = q.effective.bitrate_bps / 1000;
+    int next_br = next_of(br, {128, 160, 192, 256, 320});
+    int next_fr = next_of(q.effective.frame_ms, {10, 20, 40, 60});
+    int next_cx = next_of(q.effective.complexity, {5, 8, 10});
+    auto cycle = [&](const std::string& label, const std::string& info,
+                     const std::string& value,
+                     const std::string& data) {
+        (void)info;
+        return std::vector<B>{B::callback(
+            label + " \u00B7 " + value + " \u25B8", data,
+            ButtonStyle::Primary)};
     };
-    std::vector<B> presets;
-    for (const QualityPreset& p : kQualityPresets) {
-        std::string text = p.label;
-        if (q.dsp_enabled && q.effective.bitrate_bps == p.kbps * 1000)
-            text += " (current)";
-        presets.push_back(B::callback(text, cbSetQualityPreset(p.name)));
-    }
-    std::vector<B> bitrates;
-    for (int kbps : {128, 160, 192, 256, 320}) {
-        std::string label = std::to_string(kbps) + " kbps";
-        if (q.effective.bitrate_bps == kbps * 1000) label += " (current)";
-        bitrates.push_back(B::callback(label, cbSetQualityBr(kbps)));
-    }
-    std::vector<B> frames;
-    for (int ms : {10, 20, 40, 60}) {
-        std::string label = std::to_string(ms) + " ms";
-        if (q.effective.frame_ms == ms) label += " (current)";
-        frames.push_back(B::callback(label, cbSetQualityFr(ms)));
-    }
-    return {presets,
-            bitrates,
-            frames,
-            {B::callback(q.dsp_enabled ? "DSP: On — tap to turn off"
-                                       : "DSP: Off — tap to turn on",
-                         cbSetQualityDsp(!q.dsp_enabled))},
-            {B::callback("Reset to config file", cbSet("quality:reset"))},
-            {B::callback("Back", kCbSetMain)}};
+    auto toggle = [&](const std::string& name, const std::string& info,
+                      bool on, const std::string& key) {
+        (void)info;
+        return std::vector<B>{B::callback(
+            name + " \u00B7 " + (on ? "\u2713 On" : "Off") + " \u25B8",
+            "pl:set:quality:" + key + ":" + (on ? "0" : "1") + pg,
+            on ? ButtonStyle::Success : ButtonStyle::Default)};
+    };
+    InlineKeyboard kb;
+    kb.push_back(cycle("Bitrate", "qbitrate",
+                       std::to_string(br) + "k",
+                       cbSetQualityBr(next_br) + pg));
+    kb.push_back(cycle("Frame size", "qframe",
+                       std::to_string(q.effective.frame_ms) + "ms",
+                       cbSetQualityFr(next_fr) + pg));
+    kb.push_back(cycle("Complexity", "qcomplexity",
+                       std::to_string(q.effective.complexity),
+                       "pl:set:quality:cx:" + std::to_string(next_cx) +
+                           pg));
+    kb.push_back(toggle("DSP", "qdsp", q.dsp_enabled, "dsp"));
+    kb.push_back(toggle("VBR", "qvbr", q.effective.vbr, "vbr"));
+    kb.push_back(toggle("FEC", "qfec", q.effective.fec, "fec"));
+    kb.push_back(toggle("DTX", "qdtx", q.effective.dtx, "dtx"));
+    std::vector<B> foot{B::callback("Reset", cbSet("quality:reset") + pg)};
+    if (from_page >= 0)
+        foot.push_back(B::callback(
+            "Back",
+            "pl:set:pg:" + std::to_string(clampSettingsPage(from_page)),
+            ButtonStyle::Primary));
+    foot.push_back(B::callback("Close", kCbClose, ButtonStyle::Danger));
+    kb.push_back(foot);
+    return kb;
 }
 
 // Back-only keyboard for the quality-load failure screen: the user
 // always has a way back to the settings panel (no dead ends, §7.5).
-inline InlineKeyboard qualityBackKeyboard() {
+inline InlineKeyboard qualityBackKeyboard(int from_page = 2) {
     using B = InlineButton;
-    return {{B::callback("Back", kCbSetMain)}};
+    return {{B::callback("Back",
+                         "pl:set:pg:" +
+                             std::to_string(clampSettingsPage(from_page)),
+                         ButtonStyle::Primary),
+             B::callback("Close", kCbClose, ButtonStyle::Danger)}};
 }
 
 inline const char* kQualityLoadFailed =
@@ -2121,13 +2442,11 @@ inline const char* kQualityLoadFailed =
 // a running call keeps its current encoder settings.
 inline const char* kQualityDspOff =
     "Opus DSP off — the encoder now runs stock (no custom Opus "
-    "config applied; bitrate / frame / profile settings are "
-    "ignored until it is turned back on). Applies on next join — "
-    "a running call keeps its current encoder settings.";
+    "config applied; bitrate / frame settings are ignored until "
+    "it is turned back on). Applied immediately.";
 inline const char* kQualityDspOn =
-    "Opus DSP on — the chat's quality settings apply again on "
-    "next join. A running call keeps its current encoder "
-    "settings.";
+    "Opus DSP on — the chat's quality settings apply again, "
+    "immediately.";
 inline const char* kQualityUsage =
     "Usage: /quality — show the audio quality menu.\n"
     "/quality off — turn the Opus DSP off (stock encoder, no "
@@ -2313,7 +2632,8 @@ inline InlineKeyboard authlistKeyboard(
     InlineKeyboard kb;
     for (const auto& [name, id] : users) {
         kb.push_back({B::callback("⨯ " + truncUtf8(name, 30),
-                                  cbAuthDel(chat_id, id))});
+                                  cbAuthDel(chat_id, id),
+                                  ButtonStyle::Danger)});
     }
     return kb;
 }
@@ -2387,7 +2707,10 @@ inline const char* kInlineHelpTitle1 =
     "1. Paste a music share URL or enter a Music ID";
 inline const char* kInlineHelpTitle2 =
     "2. Enter search + keyword to search songs";
-inline const char* kInlineHelpMessage = "Parlay v0.3.1";
+inline const char* kInlineHelpMessage =
+    "Parlay inline: np now playing, s share, l lyrics, "
+    "lib <q> library, audio <q> cached audio, del <q> delete, "
+    "search <q> or just type to search.";
 // Bare "search" with no keyword (Music163bot §6.8).
 inline const char* kInlineNeedKeyword = "Please enter a keyword";
 // A keyword search with no matches (Music163bot §6.8).
@@ -2450,18 +2773,14 @@ inline std::string pingCardText(const std::string& bot,
                                 const std::string& cpu_usage,
                                 const std::string& disk_usage,
                                 const std::string& ntgcalls_ms) {
-    std::string out = fmt("<h2>Pong!</h2> • <code>{lat}ms</code>\n\n<b>"
-                          "{bot}</b>\n<blockquote><b>Uptime:</b> "
-                          "<code>{up}</code>\n<b>RAM:</b> "
-                          "<code>{ram}</code>\n<b>CPU:</b> "
-                          "<code>{cpu}</code>\n<b>Disk:</b> "
-                          "<code>{disk}</code></blockquote>",
-                          {{"lat", latency_ms},
-                           {"bot", bot},
-                           {"up", uptime},
-                           {"ram", ram_info},
-                           {"cpu", cpu_usage},
-                           {"disk", disk_usage}});
+    // latency_ms is a pre-labelled legs block (Telegram roundtrip,
+    // backend IPC, handler) built by onPing from real measurements.
+    std::string out = "<h2>Pong!</h2>\n\n<b>" + bot + "</b>\n" +
+                      latency_ms +
+                      "\n<b>Uptime:</b> <code>" + uptime + "</code>" +
+                      "\n<b>RAM:</b> <code>" + ram_info + "</code>" +
+                      "\n<b>CPU:</b> <code>" + cpu_usage + "</code>" +
+                      "\n<b>Disk:</b> <code>" + disk_usage + "</code>";
     if (!ntgcalls_ms.empty())
         out += "\n<b>NTgCalls latency:</b> <code>" + ntgcalls_ms + "ms</code>";
     return out;
@@ -2594,10 +2913,18 @@ inline const char* kMyPlaylistsHeader = "<b>My Playlists</b>\n\n{name} (<code>{i
 inline const char* kBcastCancelled = "Broadcast Cancelled";
 inline const char* kBcastCancelBtn = "Cancel Broadcast";
 inline InlineKeyboard bcastKeyboard() {
-    return {{InlineButton::callback(kBcastCancelBtn, kCbBcastCancel)}};
+    return {{InlineButton::callback(kBcastCancelBtn, kCbBcastCancel, ButtonStyle::Danger)}};
 }
 inline const char* kBcastCancelOk = "Broadcast cancelled successfully.";
 inline const char* kBcastCancelDone = "Broadcast cancelled.";
+// Broadcast cleanup (port group A item 6 — TgMusicBot broadcast.go
+// cleanup button): deletes the delivered copies of the last
+// broadcast.
+inline const char* kBcastCleanupBtn = "Delete broadcast copies";
+inline InlineKeyboard bcastCleanupKeyboard() {
+    return {{InlineButton::callback(kBcastCleanupBtn, kCbBcastCleanup,
+                                    ButtonStyle::Danger)}};
+}
 
 // --- §19 maintenance --------------------------------------------------------
 inline const char* kMaintUser =
@@ -2761,10 +3088,25 @@ inline InlineKeyboard shareReceivedKeyboard(const std::string& sender,
                          "pl:share:feedback:" + sender + ":" + msg + ":" +
                              file_unique),
              B::callback("Report User",
-                         "pl:share:report:" + sender + ":" + msg)}};
+                         "pl:share:report:" + sender + ":" + msg,
+                         ButtonStyle::Danger)}};
 }
 
 // --- §23 voting --------------------------------------------------------------
+inline std::string voteOpenText(const std::string& requester,
+                                const std::string& title,
+                                int64_t approvals, int64_t declines,
+                                int64_t threshold) {
+    return fmt(
+        "<b>Song request</b>\n{title}\nRequested by {requester}.\n"
+        "Approve to add it to the queue: {approvals}/{threshold} "
+        "approvals, {declines} declines.",
+        {{"title", title},
+         {"requester", requester},
+         {"approvals", std::to_string(approvals)},
+         {"declines", std::to_string(declines)},
+         {"threshold", std::to_string(threshold)}});
+}
 inline std::string voteAcceptedText(const std::string& voter,
                                     const std::string& original) {
     return fmt("{voter} has added to queue:\n{orig}",
@@ -2798,7 +3140,7 @@ inline std::string deleteConfirmTrackText(const std::string& label) {
 }
 inline InlineKeyboard deleteConfirmKeyboard(const std::string& id) {
     using B = InlineButton;
-    return {{B::callback("Delete", cbDel("yes", id)),
+    return {{B::callback("Delete", cbDel("yes", id), ButtonStyle::Danger),
              B::callback("Cancel", cbDel("no", id))}};
 }
 inline const char* kToastDelCancelled = "Cancelled.";

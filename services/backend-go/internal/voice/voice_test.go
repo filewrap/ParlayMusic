@@ -59,6 +59,7 @@ var requiredSymbols = []string{
 	"ntg_send_external_frame",
 	"ntg_on_stream_end_callback",
 	"ntg_on_connection_change_callback",
+	"ntg_on_frames_callback",
 	"ntg_get_version",
 	"ntg_last_error",
 	"ntg_opus_set_config",

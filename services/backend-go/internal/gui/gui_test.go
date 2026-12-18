@@ -100,8 +100,13 @@ func TestQueueIsReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRoom: %v", err)
 	}
-	if room.Current == nil || room.Current.ID != "yt:abc" {
-		t.Fatalf("room mutated by gui reads: %+v", room)
+	// One-list model: playing track is queue[0], then yt:def.
+	queue, err := st.GetQueue(-100)
+	if err != nil {
+		t.Fatalf("GetQueue: %v", err)
+	}
+	if !room.Playing || len(queue) != 2 || queue[0].Track.ID != "yt:abc" || queue[1].Track.ID != "yt:def" {
+		t.Fatalf("room mutated by gui reads: %+v queue=%+v", room, queue)
 	}
 }
 

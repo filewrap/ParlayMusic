@@ -1,6 +1,6 @@
 // tdlib_client.hpp — TDLib JSON client for core-cpp (Phase 2 rewrite).
 //
-// TDLib 1.8.69 (phase4/tdlib-src/build/libtdjson.so.1.8.69) is linked at
+// TDLib 1.8.72 (phase4/tdlib-src/build/libtdjson.so.1.8.72) is linked at
 // BUILD TIME — there is no runtime loading anywhere in this module. The
 // td_json_client_* entry points are declared directly in tdlib_client.cpp
 // (prototypes verified against phase4/tdlib-src/td/telegram/
@@ -62,7 +62,12 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <queue>
+#include <vector>
 #include <string>
 
 #include "json.hpp"
@@ -87,6 +92,10 @@ public:
     TdLibClient& operator=(const TdLibClient&) = delete;
 
     SessionKind kind() const { return kind_; }
+    // Pool assistants (TODO1-B): fixed params (own session dir,
+    // no phone/code creds — pre-authorized dirs only) instead of
+    // re-reading env, which would point every pool member at the
+    // primary dir and fight the TDLib database lock.
     bool isBot() const { return kind_ == SessionKind::Bot; }
 
     // Virtual seam: tests substitute a scripted client (see
@@ -96,7 +105,7 @@ public:
     // only the TDLib side; the offer and the connect call are real.
     virtual bool available() const { return client_ != nullptr; }
     // The linked libtdjson SONAME (PARLAY_TDJSON_SONAME, default
-    // "libtdjson.so.1.8.69"). Not a load-time search path: the library is a
+    // "libtdjson.so.1.8.72"). Not a load-time search path: the library is a
     // link dependency of the binary.
     std::string libPath() const { return lib_path_; }
     virtual std::string lastError() const { return last_error_; }
@@ -160,6 +169,25 @@ public:
     // phone/code/password/token at all. Virtual: see the seam note above.
     virtual bool authorize(double timeout_sec = 60.0);
 
+    // Username from a TDLib user object. Layer 232 has no flat
+    // "username" field: it is usernames.active_usernames[0] (with
+    // editable_username as the settable one). Reading resp["username"]
+    // silently yielded "" live ("add @ to your group", empty
+    // Add-to-Group link). Flat field kept as fallback.
+    static std::string usernameFromUserJson(const Json& user) {
+        if (const Json* un = user.find("username"))
+            if (!un->asString().empty()) return un->asString();
+        const Json* uns = user.find("usernames");
+        if (!uns) return std::string();
+        if (const Json* active = uns->find("active_usernames"))
+            if (active->isArray() && active->size() > 0)
+                if (const Json* first = active->at(0))
+                    if (!first->asString().empty()) return first->asString();
+        if (const Json* ed = uns->find("editable_username"))
+            return ed->asString();
+        return std::string();
+    }
+
     // getMe on this session: fills the account's user id and username
     // from the TDLib user object. False + lastError() on any failure
     // (including a TDLib error object — the exact message is kept).
@@ -203,6 +231,20 @@ public:
                           int64_t reply_to_message_id = 0,
                           const std::string& parse_mode = "",
                           std::string* error_out = nullptr);
+    // Resolve the REAL message id from a sendMessage response.
+    // TDLib returns the just-sent message with a TEMPORARY local id
+    // and a non-null sending_state; the server id arrives later in
+    // updateMessageSendSucceeded (old_message_id -> message.id).
+    // Editing/deleting the temporary id fails 400 "Message not
+    // found" — that is why /ping's placeholder edit fell back to a
+    // second message live. When sending_state is pending this waits
+    // (pumping updates, preserving unrelated ones in order) for the
+    // succeeded/failed update and returns the real id; -1 +
+    // error_out on send failure. Already-final responses return
+    // their id immediately.
+    int64_t resolveSentMessageId(const Json& resp,
+                                 double timeout_sec = 15.0,
+                                 std::string* error_out = nullptr);
     // Edit a text message's content (editMessageText).
     Json editMessage(int64_t chat_id, int64_t message_id,
                      const std::string& text,
@@ -260,6 +302,14 @@ public:
             return api_id != 0 && !api_hash.empty() && !session_dir.empty();
         }
     };
+    // Pool assistants (TODO1-B): fixed params (own session dir,
+    // no phone/code creds — pre-authorized dirs only) instead of
+    // re-reading env, which would point every pool member at the
+    // primary dir and fight the TDLib database lock.
+    void setParamsOverride(const Params& p) {
+        params_override_ = p;
+        has_params_override_ = true;
+    }
 
 private:
     // One pump step: receive up to timeout_sec, record any
@@ -285,6 +335,8 @@ private:
                                      std::string& error_out);
 
     SessionKind kind_ = SessionKind::Assistant;
+    Params params_override_;
+    bool has_params_override_ = false;
     void* client_ = nullptr;
     std::string lib_path_;
     std::string last_error_;
@@ -293,7 +345,14 @@ private:
     Json last_update_;
     std::string last_sent_request_;
     std::queue<Json> pending_updates_;
-    int64_t next_extra_ = 1;
+    // TDLib forbids simultaneous td_json_client_receive calls.
+    // Main thread polls updates while IPC worker threads call()
+    // (join/ensure-assistant); serialize receive and route
+    // responses by @extra so no caller steals another's reply.
+    mutable std::mutex receive_mutex_;
+    mutable std::mutex state_mutex_;
+    std::map<std::string, Json> pending_responses_;
+    std::atomic<int64_t> next_extra_{1};
 };
 
 // Dual TDLib sessions in one process: the bot session (MTProto updates
@@ -316,6 +375,26 @@ public:
     const TdLibClient& bot() const { return bot_; }
     const TdLibClient& assistant() const { return assistant_; }
 
+    // Assistant pool (TODO1-B): primary "assistant" plus extras
+    // "assistant-2".."assistant-10" from TD_ASSISTANT_SESSION_DIRS
+    // (comma-separated pre-authorized session dirs), cap 10 total.
+    // assistantById returns nullptr for an unknown id; "" and
+    // "assistant" are the primary.
+    int assistantCount() const {
+        return 1 + static_cast<int>(extra_assistants_.size());
+    }
+    TdLibClient* assistantById(const std::string& id);
+    std::vector<TdLibClient*> assistants();
+    static std::string assistantIdAt(int index) {
+        return index <= 0 ? "assistant"
+                          : "assistant-" + std::to_string(index + 1);
+    }
+    // Authorize extra pool assistants (best-effort each; a dir
+    // that is not already logged in fails honestly and that
+    // member simply never becomes authorized). Returns how many
+    // extras authorized. Primary uses authorizeAssistant().
+    int authorizeExtraAssistants(double timeout_sec = 60.0);
+
     bool botAvailable() const { return bot_.available(); }
     bool assistantAvailable() const { return assistant_.available(); }
 
@@ -335,6 +414,10 @@ public:
     // consumed for state tracking and never returned.
     bool pollUpdate(Json& out, SessionKind& from,
                     double timeout_sec = 1.0);
+    // As above, plus which assistant delivered it (0 = primary,
+    // -1 = bot) so membership/activity intake can attribute it.
+    bool pollUpdate(Json& out, SessionKind& from, int& assistant_index,
+                    double timeout_sec = 1.0);
 
     // Best-effort graceful shutdown of both halves.
     void close(double timeout_sec = 10.0);
@@ -342,6 +425,7 @@ public:
 private:
     TdLibClient bot_;
     TdLibClient assistant_;
+    std::vector<std::unique_ptr<TdLibClient>> extra_assistants_;
 };
 
 }  // namespace parlay

@@ -1,7 +1,2 @@
-// Code generated from refs/YukkiMusic-Go/internal/platforms/youtube.go
-// (innerTubeKey) — the public YouTube InnerTube web-client key shared by
-// YukkiMusic-Go, ParvatiMusic and ArcMusic. It is a public client key,
-// not a user credential.
+// Configure an operator-owned key for optional official Data API metadata. No bundled key.
 package resolver
-
-const innerTubeKey = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"

@@ -13,9 +13,7 @@ import (
 	"parlay/backend-go/internal/uds"
 )
 
-// handleYouTube implements download.youtube (§2.1): bare query ->
-// YouTube search first (the registry resolves it), URL -> direct.
-// Returns an MP3 file via the warm yt-dlp daemon (no per-call fork).
+// Reject before creating a job, touching the cache, or contacting any provider.
 func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, error) {
 	body, err := decodeDownloadRequest(req)
 	if err != nil {
@@ -24,48 +22,42 @@ func (s *Service) handleYouTube(ctx context.Context, req uds.Request) (any, erro
 	if strings.TrimSpace(body.Query) == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required")
 	}
-	prefs := s.prefs.Get(body.RequestedBy)
-	if err := checkDaemonFormat(prefs); err != nil {
-		return nil, err
-	}
-	return s.runJob(ctx, req, "download.youtube", body.Query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
-		track, err := s.resolveTrack(ctx, body.Query)
-		if err != nil {
-			return nil, err
-		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
-		if err != nil {
-			return nil, err
-		}
-		path, size, oversize, err := s.finishFile(body.RequestedBy, res, true)
-		if err != nil {
-			return nil, err
-		}
-		return fileResult(path, res.Track, size, oversize), nil
-	})
+	return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, resolver.YouTubePlaybackError(body.Query).Error())
 }
 
 // handleDeezer implements download.deezer (§2.2). Without DEEZER_ARL
 // only 30 s previews download (the resolver falls back honestly);
 // with ARL the full track arrives via the native Go ARL client with
-// in-process Blowfish-CBC decryption. Album input -> ZIP of previews
-// (or full tracks with ARL) — the resolver's Download handles one
-// track; an album query resolves to its first track here and the
-// response notes the count honestly via the track itself.
+// in-process Blowfish-CBC decryption. Collection input (kind+id, or
+// a deezer.com album/playlist/artist URL) downloads every track
+// (cap MaxPlaylistTracks) as one ZIP or per-file list — lemonic
+// download-all (port group C item 19), same response shape as
+// download.spotify_playlist.
 func (s *Service) handleDeezer(ctx context.Context, req uds.Request) (any, error) {
 	body, err := decodeDownloadRequest(req)
 	if err != nil {
 		return nil, err
 	}
+	kind, id := strings.ToLower(strings.TrimSpace(body.Kind)), strings.TrimSpace(body.ID)
+	if kind == "" {
+		if ref := resolver.ExtractDeezerURL(body.Query); ref != "" {
+			if k, i, ok := strings.Cut(ref, ":"); ok && k != "track" {
+				kind, id = k, i
+			}
+		}
+	}
+	if kind != "" {
+		return s.handleDeezerCollection(ctx, req, body, kind, id)
+	}
 	if strings.TrimSpace(body.Query) == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "query is required")
 	}
-	return s.runJob(ctx, req, "download.deezer", body.Query, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.deezer", body.Query, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, body.Query)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -100,12 +92,12 @@ func (s *Service) handleTikTok(ctx context.Context, req uds.Request) (any, error
 	if err := checkDaemonFormat(prefs); err != nil {
 		return nil, err
 	}
-	return s.runJob(ctx, req, "download.tiktok", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.tiktok", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -129,12 +121,12 @@ func (s *Service) handleNavidrome(ctx context.Context, req uds.Request) (any, er
 	if url == "" {
 		return nil, uds.NewHandlerError(uds.ErrBadRequest, "url is required")
 	}
-	return s.runJob(ctx, req, "download.navidrome", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.navidrome", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -202,12 +194,12 @@ func (s *Service) handleSpotify(ctx context.Context, req uds.Request) (any, erro
 	if !prefs.UseYouTube {
 		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, "Spotify audio comes from the YouTube ladder, which is disabled in your download preferences (use_youtube=false); no Spotify audio source is available")
 	}
-	return s.runJob(ctx, req, "download.spotify", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.spotify", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		track, err := s.resolveTrack(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.downloadTrack(ctx, run, track, s.destDir())
+		res, err := s.downloadTrack(ctx, run, track, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -264,6 +256,7 @@ func (s *Service) handleCancel(_ context.Context, req uds.Request) (any, error) 
 	}
 	return map[string]any{
 		"cancelled": cancelled,
+		"found":     true,
 		"run_id":    body.RunID,
 		"phase":     string(phase),
 	}, nil

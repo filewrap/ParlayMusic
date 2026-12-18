@@ -15,6 +15,8 @@
 package library
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +113,25 @@ func (idx *Index) Record(track model.Track, filePath string, size int64) {
 	}
 	idx.byID[track.ID] = e
 	idx.byPath[filePath] = e
+	idx.persistLocked(e)
+}
+
+// MovePath re-points the entry recorded at oldPath to newPath
+// (download staging promotion): byPath, the entry itself, and
+// the persisted record all follow the file.
+func (idx *Index) MovePath(oldPath, newPath string) {
+	if oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	e, ok := idx.byPath[oldPath]
+	if !ok {
+		return
+	}
+	delete(idx.byPath, oldPath)
+	e.FilePath = newPath
+	idx.byPath[newPath] = e
 	idx.persistLocked(e)
 }
 
@@ -252,6 +273,26 @@ func fileExists(path string) bool {
 type Service struct {
 	deps  *app.Deps
 	index *Index
+	// maintain/retag previews (browse.go, item 14): scoped,
+	// expiring, fingerprint-checked before apply.
+	// previews live in the package registry (browse.go) so
+	// download/import paths can invalidate them (E20).
+}
+
+// libraryDir is the imported-library root (items 14/16):
+// [backend] library_dir, else <data_dir>/library.
+func (s *Service) libraryDir() string {
+	if s.deps != nil && s.deps.Config != nil &&
+		strings.TrimSpace(s.deps.Config.Backend.LibraryDir) != "" {
+		return s.deps.Config.Backend.LibraryDir
+	}
+	return filepath.Join(s.dataDir(), "library")
+}
+
+// LibraryDirFor is libraryDir for other packages (upload intake
+// files into the same root).
+func LibraryDirFor(d *app.Deps) string {
+	return (&Service{deps: d}).libraryDir()
 }
 
 // NewService builds a Service over deps with the process-wide index.
@@ -272,6 +313,22 @@ func Register(s *uds.Server, d *app.Deps) {
 	s.Register("library.scan", svc.handleScan)
 	s.Register("library.sharescan", svc.handleShareScan)
 	s.Register("cache.clear", svc.handleCacheClear)
+	s.Register("library.stats", svc.handleStats)
+	// Port group B: file-id song cache + cache chat (item 12),
+	// library browse/tags/maintain/retag (item 14).
+	s.Register("cache.song.put", svc.handleCacheSongPut)
+	s.Register("cache.song.get", svc.handleCacheSongGet)
+	s.Register("cache.song.delete", svc.handleCacheSongDelete)
+	s.Register("cache.song.counts", svc.handleCacheSongCounts)
+	s.Register("cache.chat.set", svc.handleCacheChatSet)
+	s.Register("cache.chat.get", svc.handleCacheChatGet)
+	s.Register("library.browse", svc.handleBrowse)
+	s.Register("library.tags", svc.handleTags)
+	s.Register("library.maintain.preview", svc.handleMaintainPreview)
+	s.Register("library.maintain.apply", svc.handleMaintainApply)
+	s.Register("library.retag.preview", svc.handleRetagPreview)
+	s.Register("library.retag.apply", svc.handleRetagApply)
+	s.Register("library.retag.stop", svc.handleRetagStop)
 }
 
 // dataDir returns the Parlay data directory for path validation.
@@ -295,4 +352,45 @@ func (s *Service) underDataDir(path string) bool {
 		return false
 	}
 	return absPath != absData && strings.HasPrefix(absPath, absData+string(os.PathSeparator))
+}
+
+// Stats is the library.stats response: indexed-file count and
+// total bytes, stale entries (file gone) excluded. Backs the
+// core /status card with real counts (Navidrome-bot /status idea,
+// step 7) instead of the old hardcoded zeros.
+func (idx *Index) Stats() (count int, bytes int64) {
+	for _, e := range idx.Search("") {
+		count++
+		bytes += e.SizeBytes
+	}
+	return count, bytes
+}
+
+func (s *Service) handleStats(ctx context.Context, req uds.Request) (any, error) {
+	count, bytes := s.index.Stats()
+	// Real /status counts (item 12): file-id cache total and,
+	// when the core passes user/chat, its per-user/per-chat
+	// counts (Music163 store.Counts) instead of hardcoded zeros.
+	var body struct {
+		UserID int64 `json:"user_id"`
+		ChatID int64 `json:"chat_id"`
+	}
+	if len(req.Payload) > 0 {
+		_ = json.Unmarshal(req.Payload, &body)
+	}
+	total, byUser, byChat := s.songCache().Counts(body.UserID, body.ChatID)
+	out := map[string]any{
+		"cached_songs": count, "cached_bytes": bytes,
+		"file_id_songs": total, "file_id_by_user": byUser,
+		"file_id_by_chat": byChat,
+		"cache_chat_id":   s.songCache().CacheChatID(),
+	}
+	// Real provider health (port group C item 17, music-bot
+	// /status+/provider): credential presence, slskd live probe,
+	// ladder outcome history. Absent only when no registry is wired
+	// (tests) — the core then says providers unknown, never ok.
+	if s.deps != nil && s.deps.Registry != nil {
+		out["providers"] = s.deps.Registry.ProviderHealth(ctx)
+	}
+	return out, nil
 }

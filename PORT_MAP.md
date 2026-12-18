@@ -1,5 +1,11 @@
 # Parlay — Port Map
 
+> **Historical document.** Describes an earlier phase/topology.
+> Current truth: `CURRENT-STATE.md` + `ARCHITECTURE.md` (117 IPC
+> actions, core+backend+ml-python, no Mongo/Redis). Do not use
+> counts, ports, or process lists below as current.
+
+
 Port map for the behaviour ported from the reference repos into
 `services/` (re-implemented, not copied — see the license warning
 below). Porting means **re-implementing the behaviour** behind Parlay's

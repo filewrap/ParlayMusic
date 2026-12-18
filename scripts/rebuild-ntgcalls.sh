@@ -9,16 +9,25 @@
 # factory. See patches/ntgcalls-opus-encoder/README.md.
 #
 # Layout: refs/ is gitignored in the outer repo, so a fresh clone
-# has no ntgcalls checkout at all. This script clones it (or reuses
-# an existing checkout), checks out the pinned base rev, applies the
-# patch, and builds. The build writes straight to
+# has no ntgcalls checkout at all. Two source modes, one build path:
+#   * scripts/fetch-deps.sh (the fresh-clone/Docker route) extracts a
+#     checksum-verified tarball of the pinned commit, fills the
+#     oboe/pybind11 submodules, applies the patch, drops a
+#     .parlay-deps-pin marker, then calls this script — no .git, so
+#     the clone/checkout/submodule/patch steps below are skipped.
+#   * Run standalone, this script clones ntgcalls (or reuses an
+#     existing checkout), checks out the pinned base rev, and
+#     applies the patch itself.
+# The build writes straight to
 # refs/ntgcalls/shared-output/lib/libntgcalls.so — the exact path
 # the Go cgo link uses.
 #
-# Prerequisites: cmake, make, a C++20 toolchain, and the ALSA +
-# PulseAudio dev headers (the build fails at ~74% on
-# alsa/asoundlib.h and at ~78% on pulse/pulseaudio.h without them:
-#   apt-get install -y libasound2-dev libpulse-dev
+# Prerequisites: cmake, make, python3, a C++20 toolchain, and the
+# ALSA + PulseAudio + X11 dev headers (the build fails mid-compile
+# on alsa/asoundlib.h, pulse/pulseaudio.h, then the X11 family
+# without them — scripts/fetch-deps.sh checks all of these up
+# front; standalone, install:
+#   apt-get install -y cmake make python3 libasound2-dev libpulse-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev
 # On Ubuntu 24.04 libpulse-dev may require downgrading libpulse0 to
 # the exact version it depends on; same SONAME, no ABI change.)
 #
@@ -48,7 +57,16 @@ UPSTREAM="https://github.com/pytgcalls/ntgcalls.git"
 [ -f "$PATCH" ] || { echo "ERROR: patch missing: $PATCH" >&2; exit 1; }
 command -v cmake >/dev/null 2>&1 || { echo "ERROR: cmake not found" >&2; exit 1; }
 
-if [ ! -d "$NTG_DIR/.git" ]; then
+# Tarball mode: fetch-deps.sh already extracted the pinned commit,
+# filled submodules and applied the patch; its marker is the proof.
+TARBALL_MODE=0
+if [ ! -d "$NTG_DIR/.git" ] && [ -f "$NTG_DIR/.parlay-deps-pin" ] \
+   && [ -f "$NTG_DIR/deps/oboe/LICENSE" ] && [ -f "$NTG_DIR/deps/pybind11/LICENSE" ]; then
+    TARBALL_MODE=1
+    echo "==> ntgcalls source from fetch-deps.sh tarball ($(cat "$NTG_DIR/.parlay-deps-pin"))"
+fi
+
+if [ "$TARBALL_MODE" -eq 0 ] && [ ! -d "$NTG_DIR/.git" ]; then
     echo "==> cloning ntgcalls $BASE_REV (refs/ is gitignored; fresh clone has no checkout)"
     mkdir -p "$ROOT/refs"
     # --recurse-submodules: deps/oboe and deps/pybind11 are submodules
@@ -60,21 +78,32 @@ if [ ! -d "$NTG_DIR/.git" ]; then
 fi
 
 cd "$NTG_DIR"
-git fetch --quiet origin || true
-git checkout --quiet "$BASE_REV"
-# oboe + pybind11 are git submodules; a fresh clone has EMPTY dirs
-# and configure later fails in ThirdPartyNotices.cmake reading
-# deps/oboe/LICENSE and deps/pybind11/LICENSE. Initialise them here.
-# (No-op when already initialised.)
-echo "==> submodules (oboe, pybind11)"
-git submodule update --init -- deps/oboe deps/pybind11
+if [ "$TARBALL_MODE" -eq 0 ]; then
+    git fetch --quiet origin || true
+    git checkout --quiet "$BASE_REV"
+    # oboe + pybind11 are git submodules; a fresh clone has EMPTY dirs
+    # and configure later fails in ThirdPartyNotices.cmake reading
+    # deps/oboe/LICENSE and deps/pybind11/LICENSE. Initialise them here.
+    # (No-op when already initialised.)
+    echo "==> submodules (oboe, pybind11)"
+    git submodule update --init -- deps/oboe deps/pybind11
+fi
 # The patch must apply cleanly to the pristine base. Detect "already
 # applied" from the TREE (reverse-apply check), not from an existing
 # .so: after `git checkout -- .` the tree is pristine but a stale
 # patched .so may still sit in shared-output, and trusting the .so
 # would skip the apply and build unpatched sources (caught only by
 # the nm check at the end). The tree is the truth.
-if git apply --check --reverse "$PATCH" >/dev/null 2>&1; then
+if [ "$TARBALL_MODE" -eq 1 ]; then
+    # fetch-deps.sh applied the patch with `patch -p1`; prove it from
+    # the tree the same way (reverse dry-run), never trust the marker.
+    if patch --dry-run -R -p1 < "$PATCH" >/dev/null 2>&1; then
+        echo "NOTE: patch already applied in tarball tree (verified by reverse dry-run)"
+    else
+        echo "ERROR: tarball tree is not patched; re-run scripts/fetch-deps.sh ntgcalls" >&2
+        exit 1
+    fi
+elif git apply --check --reverse "$PATCH" >/dev/null 2>&1; then
     echo "NOTE: patch already applied in tree; skipping git apply"
 elif git diff --quiet && [ -z "$(git status --porcelain -- wrtc targets ntgcalls | grep -v '^?? build-c')" ]; then
     echo "==> applying $PATCH"
@@ -125,8 +154,8 @@ fi
 # Dev headers: a wiped build host lacks them and the build dies
 # mid-compile at ~74% (alsa/asoundlib.h) / ~78% (pulse/pulseaudio.h);
 # fail early with the exact fix instead (2026-11-05).
-for header in /usr/include/alsa/asoundlib.h /usr/include/pulse/pulseaudio.h; do
-    [ -f "$header" ] || { echo "ERROR: $header not found; install with: apt-get install -y libasound2-dev libpulse-dev" >&2; exit 1; }
+for header in /usr/include/alsa/asoundlib.h /usr/include/pulse/pulseaudio.h /usr/include/X11/Xlib.h /usr/include/X11/extensions/Xext.h /usr/include/X11/extensions/Xfixes.h /usr/include/X11/extensions/Xdamage.h /usr/include/X11/extensions/Xrandr.h /usr/include/X11/extensions/Xcomposite.h /usr/include/X11/Xcursor/Xcursor.h /usr/include/X11/extensions/XInput2.h /usr/include/X11/extensions/XTest.h; do
+    [ -f "$header" ] || { echo "ERROR: $header not found; install with: apt-get install -y libasound2-dev libpulse-dev libx11-dev libxext-dev libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libxcursor-dev libxi-dev libxtst-dev" >&2; exit 1; }
 done
 
 echo "==> configure"

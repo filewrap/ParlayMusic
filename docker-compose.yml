@@ -1,23 +1,22 @@
 # Parlay — docker-compose.yml
 #
-# The 2-process engine (FINAL-ARCHITECTURE.md): the Go unified
-# backend + the C++ core, talking over one persistent UDS socket in
-# the shared data volume. No inter-service HTTP, no Mongo/Redis,
-# no per-service ports.
+# The unified stack (steps 0-6, cleanup step 8): the Go unified
+# backend + the C++ core + ml-python (NeuroSync/Gate), talking over
+# persistent UDS sockets in
+# the shared data volume, with a private loopback chat bridge.
+# No Mongo/Redis and no public service ports.
 #
 #   backend-go  Go unified backend (services/backend-go/cmd/backend):
 #               bbolt store data/parlay.db, UDS socket
-#               data/parlay-backend.sock. Spawns the persistent
-#               yt-dlp daemon itself at boot (scripts/yt_dlp_worker.py
-#               on the image's scripts/yt-dlp-venv python). No TCP
-#               port; health = socket file present.
+#               data/parlay-backend.sock. Mini App gateway on :8081,
+#               published to host loopback; ready when UDS is present.
+#               Optional media worker does not handle YouTube.
 #   core-cpp    C++ core (services/core-cpp): dual TDLib sessions
-#               (bot data/tdlib-bot, assistant data/tdlib), HTTP API
-#               on :8080 (GET /healthz). Depends on backend-go healthy.
+#               (bot data/tdlib-bot, assistant data/tdlib), legacy
+#               HTTP on 127.0.0.1:8080 in the backend network
+#               namespace. Private routes are used by the authenticated
+#               gateway and require PARLAY_TOKEN. No host binding.
 #   slskd       optional Soulseek daemon on :5030 (profile: full).
-#               The backend reaches it at http://slskd:5030
-#               (SLSKD_URL); the service is NOT started by a default
-#               `docker compose up`.
 #
 # DATA: one shared volume (parlay-data, mounted at /data in both
 # containers). Both processes MUST share PARLAY_DATA_DIR=/data: the
@@ -32,9 +31,14 @@
 # at /app/parlay.toml (ro) in both containers.
 #
 # Spotify OAuth: the redirect URI is http://127.0.0.1:8080/callback
-# (SPOTIFY_REDIRECT_URI in .env); the callback is completed manually
-# via the backend's spotify auth action — no local listener.
+# (SPOTIFY_REDIRECT_URI in .env); nothing listens for that callback
+# — the user copies the code from the browser address bar and
+# completes it via the backend's spotify auth action. The core's
+# :8080 server does not serve /callback.
 #
+# Native deps are fetched+built inside the images from pinned,
+# checksum-verified sources (scripts/fetch-deps.sh; parlay-dsp via
+# cargo), so a fresh clone builds with no prebuilt .so in the tree.
 # Docker is NOT installed in the sandbox, so `docker compose up` has
 # never run here; validate with `docker compose config` on a host
 # with Docker before trusting it end to end.
@@ -47,18 +51,46 @@ services:
     build:
       context: .
       dockerfile: services/backend-go/Dockerfile
+      args:
+        # Proxy passthrough for fetch-deps.sh/apt/cargo/go inside the
+        # image builds (no-op when unset on the host).
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
     env_file:
       - .env
     environment:
       - PARLAY_DATA_DIR=/data
+      # Mini App gateway HTTP (step 4): listen on all interfaces
+      # INSIDE the container, published to host loopback only
+      # below. Put a trusted HTTPS reverse proxy in front for the
+      # Telegram Mini App; the proxy must forward the static
+      # bundle + /api/* (initData-authenticated) and must NOT
+      # expose the optional local-only /api/v1 operator surface.
+      - PARLAY_HTTP_ADDR=0.0.0.0:8081
+      - PARLAY_ML_SOCKET=/data/parlay-ml.sock
       # slskd (opt-in): the backend talks to the slskd service when
       # it is up; with the default profile it is absent and Soulseek
       # answers engine_unavailable honestly.
+      # Optional official YouTube Data API metadata only. Never mount account cookies.
+      - PARLAY_YOUTUBE_DATA_API_KEY=${PARLAY_YOUTUBE_DATA_API_KEY:-}
       - SLSKD_URL=http://slskd:5030
-      - SLSKD_USER=${SLSKD_SLSK_USERNAME:-}
-      - SLSKD_PASS=${SLSKD_SLSK_PASSWORD:-}
+      # Soulseek account credentials go to slskd, not its API client.
+      - SLSKD_SLSK_USERNAME=
+      - SLSKD_SLSK_PASSWORD=
+    ports:
+      - "127.0.0.1:8081:8081"
     volumes:
       - parlay-data:/data
+    depends_on:
+      # service_started, not healthy: ML down degrades ml.* to
+      # engine_unavailable (outbox keeps recording), never blocks
+      # backend startup or playback.
+      ml-python:
+        condition: service_started
     healthcheck:
       test: ["CMD", "test", "-S", "/data/parlay-backend.sock"]
       interval: 5s
@@ -70,16 +102,31 @@ services:
     build:
       context: .
       dockerfile: services/core-cpp/Dockerfile
+      args:
+        # Proxy passthrough for fetch-deps.sh/apt/cargo/go inside the
+        # image builds (no-op when unset on the host).
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
     env_file:
       - .env
     environment:
       - PARLAY_DATA_DIR=/data
       - PORT=8080
-    ports:
-      - "8080:8080"
+      - PARLAY_LEGACY_API_TOKEN=
+      - PARLAY_YOUTUBE_DATA_API_KEY=
+      - SLSKD_SLSK_USERNAME=
+      - SLSKD_SLSK_PASSWORD=
+    # The token-gated gateway-to-core bridge uses localhost. Keep
+    # core bound to loopback and publish no separate host port.
+    network_mode: "service:backend-go"
     depends_on:
       backend-go:
         condition: service_healthy
+        restart: true
     volumes:
       - parlay-data:/data
     healthcheck:
@@ -89,6 +136,44 @@ services:
       retries: 5
       start_period: 10s
 
+  # ml-python (step 6): NeuroSync recommender + Gate + Compass
+  # (step 5 worker in-process in this same service — one process,
+  # one socket). Third process, own UDS socket
+  # /data/parlay-ml.sock, backend-go is the sole client/broker for
+  # BOTH ml.* and compass.*. NO env_file: ML must never see
+  # BOT_TOKEN or any Telegram credential; pushes leave as
+  # RecReady / CompanionMessage / CompassDelivery events via
+  # backend -> core rich cards. Compass chart discovery stays
+  # inert without YOUTUBE_API_KEY (not passed here on purpose).
+  ml-python:
+    build:
+      context: .
+      dockerfile: services/ml-python/Dockerfile
+      args:
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        no_proxy: ${no_proxy:-}
+        NO_PROXY: ${NO_PROXY:-}
+    environment:
+      - PARLAY_DATA_DIR=/data
+      - PARLAY_ML_SOCKET=/data/parlay-ml.sock
+      - PARLAY_OWNER_ID=${PARLAY_OWNER_ID:-0}
+      - PARLAY_ML_DISCOVERY=${PARLAY_ML_DISCOVERY:-1}
+      # Compass state in the shared data volume (defaults in
+      # main.py already point here; explicit for operators).
+      - COMPASS_DB_PATH=/data/compass.sqlite3
+      - COMPASS_MODEL_DIR=/data/compass-models
+    volumes:
+      - parlay-data:/data
+    healthcheck:
+      test: ["CMD", "test", "-S", "/data/parlay-ml.sock"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
   # Soulseek daemon for the backend's Soulseek resolver.
   # Opt-in: only started with --profile full. No healthcheck: slskd
   # has no stable unauthenticated health endpoint to probe.
@@ -96,9 +181,13 @@ services:
     image: slskd/slskd:latest
     environment:
       - SLSKD_API_KEY=${SLSKD_API_KEY:-}
+      - SLSKD_SLSK_USERNAME=${SLSKD_SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSKD_SLSK_PASSWORD:-}
     ports:
-      - "5030:5030"   # web UI + API (SLSKD_URL), HTTP
-      - "5031:5031"   # web UI, HTTPS
+      # Host loopback only: the slskd web UI/API is not a public
+      # surface; the backend reaches it over the compose network.
+      - "127.0.0.1:5030:5030"   # web UI + API (SLSKD_URL), HTTP
+      - "127.0.0.1:5031:5031"   # web UI, HTTPS
     volumes:
       - slskd-data:/app
     profiles: [full]

@@ -67,21 +67,38 @@ import (
 	"parlay/backend-go/internal/app"
 	"parlay/backend-go/internal/dsp"
 	"parlay/backend-go/internal/events"
+	"parlay/backend-go/internal/livevoice"
 	"parlay/backend-go/internal/lyrics"
 	"parlay/backend-go/internal/model"
 	"parlay/backend-go/internal/prefetch"
+	"parlay/backend-go/internal/quality"
+	"parlay/backend-go/internal/resolver"
 	"parlay/backend-go/internal/room"
+	"parlay/backend-go/internal/replymedia"
 	"parlay/backend-go/internal/uds"
 	"parlay/backend-go/internal/voice"
 )
 
 // Handlers owns the vc.* actions and the playback orchestration.
+// mlRecorder is the ml-python interaction sink (step 6), nil-safe
+// via the record* helpers: playback never blocks on ML.
+type mlRecorder interface {
+	RecordStarted(chatID int64, t model.Track, requestedBy int64, source string)
+	RecordAdvanced(chatID int64, t model.Track, requestedBy int64, previousID string)
+	RecordEnded(chatID int64, t model.Track, requestedBy, positionSec int64, reason string)
+}
+
 type Handlers struct {
-	deps     *app.Deps
-	rooms    *room.Manager
+	deps  *app.Deps
+	ml    mlRecorder
+	rooms *room.Manager
+	// live is the Gemini Live voice service (unification step
+	// 3), built in New over the shared voice/room managers.
+	live     *livevoice.Service
 	events   *events.Emitter
 	lyrics   *lyrics.Fetcher
 	picker   room.Picker
+	autoplay *autoplayBuffer
 	prefetch *prefetch.Prefetcher
 
 	mu        sync.Mutex
@@ -109,6 +126,21 @@ type Handlers struct {
 	// changes, or when the session ends.
 	stuckMu sync.Mutex
 	stuck   map[int64]string
+
+	// healMu guards heal: chatID -> the premature-EOF heal budget
+	// spent on the current track (port group A item 2, Parvati
+	// monitor.rs stream self-heal). A track change or an expired
+	// window resets the budget, so a later track never inherits a
+	// spent one.
+	healMu sync.Mutex
+	heal   map[int64]healState
+}
+
+// healState is one chat's premature-EOF heal budget for one track.
+type healState struct {
+	trackID string
+	count   int
+	last    time.Time
 }
 
 // watchdogState is one chat's watchdog streak.
@@ -137,8 +169,22 @@ func New(d *app.Deps) *Handlers {
 		feeding:        map[int64]string{},
 		watchdogStreak: map[int64]watchdogState{},
 		stuck:          map[int64]string{},
+		heal:           map[int64]healState{},
 	}
-	h.picker = newMixPicker(d.Registry)
+	h.live = h.newLiveVoiceService()
+	if d.ML != nil {
+		h.ml = d.ML
+	}
+	h.autoplay = newAutoplayBuffer(
+		func(ctx context.Context, req room.PickRequest, want int) ([]model.Track, error) {
+			return fetchAutoplayCandidates(ctx, d.Registry, req, want, h.autoplaySourceFor(req.ChatID))
+		},
+		func(t model.Track) {
+			if t.StreamURL != "" && !resolver.IsYouTubeMedia(t) {
+				voice.WarmAudioCache(t.StreamURL)
+			}
+		})
+	h.picker = h.autoplay.Pick
 	d.Room.SetPicker(h.picker)
 	// Phase 4 lookahead prefetch: N+1 is pre-resolved and
 	// pre-buffered when a track starts. A zero lead time disables
@@ -177,28 +223,45 @@ func Register(s *uds.Server, d *app.Deps) {
 	go h.watchdogLoop()
 
 	for action, fn := range map[string]uds.Handler{
-		"vc.play":          h.vcPlay,
-		"vc.pause":         h.vcPause,
-		"vc.resume":        h.vcResume,
-		"vc.skip":          h.vcSkip,
-		"vc.stop":          h.vcStop,
-		"vc.seek":          h.vcSeek,
-		"vc.queue":         h.vcQueue,
-		"vc.play_next":     h.vcPlayNext,
-		"vc.loop":          h.vcLoop,
-		"vc.shuffle":       h.vcShuffle,
-		"vc.autoplay":      h.vcAutoplay,
-		"vc.autoplay_skip": h.vcAutoplaySkip,
-		"vc.volume":        h.vcVolume,
-		"vc.now_playing":   h.vcNowPlaying,
-		"vc.progress":      h.vcProgress,
-		"vc.panel":         h.vcPanel,
-		"vc.lyrics":        h.vcLyrics,
-		"vc.join":          h.vcJoin,
-		"vc.mute":          h.vcMute,
-		"vc.radio":         h.vcRadio,
-		"vc.play_file":     h.vcPlayFile,
-		"vc.card":          h.vcCard,
+		"vc.play":               h.vcPlay,
+		"vc.pause":              h.vcPause,
+		"vc.resume":             h.vcResume,
+		"vc.skip":               h.vcSkip,
+		"vc.previous":           h.vcPrevious,
+		"vc.stop":               h.vcStop,
+		"vc.seek":               h.vcSeek,
+		"vc.queue":              h.vcQueue,
+		"vc.play_next":          h.vcPlayNext,
+		"vc.quality_live":       h.vcQualityLive,
+		"vc.loop":               h.vcLoop,
+		"vc.shuffle":            h.vcShuffle,
+		"vc.autoplay":           h.vcAutoplay,
+		"vc.autoplay_skip":      h.vcAutoplaySkip,
+		"vc.volume":             h.vcVolume,
+		"vc.speed":              h.vcSpeed,
+		"vc.bass":               h.vcBass,
+		"tools.speedtest":       h.toolsSpeedtest,
+		"vc.now_playing":        h.vcNowPlaying,
+		"vc.stream_stats":       h.vcStreamStats,
+		"vc.progress":           h.vcProgress,
+		"vc.panel":              h.vcPanel,
+		"vc.lyrics":             h.vcLyrics,
+		"vc.join":               h.vcJoin,
+		"vc.mute":               h.vcMute,
+		"vc.radio":              h.vcRadio,
+		"vc.play_file":          h.vcPlayFile,
+		"vc.card":               h.vcCard,
+		"po.status":             h.poStatus,
+		"livevoice.join":        h.liveJoin,
+		"livevoice.leave":       h.liveLeave,
+		"livevoice.status":      h.liveStatus,
+		"livevoice.persona":     h.livePersona,
+		"livevoice.transport":   h.liveTransport,
+		"livevoice.participant": h.liveParticipant,
+		"link.resolve":          h.linkResolve,
+		"vc.clearass":           h.vcClearAss,
+		"vc.leaveall":           h.vcLeaveAll,
+		"vc.assistants":         h.vcAssistants,
 	} {
 		s.Register(action, fn)
 	}
@@ -230,10 +293,11 @@ func errInternal(format string, args ...any) error {
 // already carry the honest message.
 func mapRoomErr(err error) error {
 	switch {
-	case errors.Is(err, room.ErrNothingPlaying):
+	case errors.Is(err, room.ErrNothingPlaying), errors.Is(err, room.ErrNoPrevious):
 		return uds.NewHandlerError(uds.ErrNotFound, err.Error())
 	case errors.Is(err, room.ErrPositionOutOfRange),
 		errors.Is(err, room.ErrQueueFull),
+		errors.Is(err, room.ErrDuplicateTrack),
 		errors.Is(err, room.ErrInvalid):
 		return uds.NewHandlerError(uds.ErrBadRequest, err.Error())
 	case errors.Is(err, room.ErrNoPick), errors.Is(err, room.ErrPickerFailed):
@@ -360,6 +424,14 @@ func (h *Handlers) ensureCall(ctx context.Context, chatID int64) error {
 // degrades to the normal rebind path). Callers must hold no locks
 // the prefetcher needs (it takes none).
 func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
+	// Autoplay candidate buffer refill on every track start
+	// (NoxBeats: refill below 2 ready), independent of the N+1
+	// stream prefetch config.
+	if snap.Autoplay && snap.Track != nil {
+		if req, ok := h.rooms.AutoplayContext(chatID); ok {
+			h.autoplay.Refill(req)
+		}
+	}
 	if h.prefetch == nil {
 		return
 	}
@@ -369,11 +441,15 @@ func (h *Handlers) maybePrefetch(chatID int64, snap model.NowPlaying) {
 		next = *snap.Track
 	} else {
 		if len(snap.Queue) == 0 {
+			// Nothing queued: the autoplay buffer refill above
+			// is the lookahead; no N+1 stream to prefetch.
 			return
 		}
 		next = snap.Queue[0].Track
 	}
-	if next.IsLive {
+	if next.IsLive || next.Video || resolver.IsYouTubeMedia(next) {
+		// Video tracks bind from their downloaded file; there
+		// is no audio prefetch substitute.
 		return
 	}
 	switch next.Source {
@@ -460,11 +536,30 @@ func (h *Handlers) prefetchCancel(chatID int64) {
 // advance path still classifies the final error (Fatal/Rotate
 // end the session, anything else advances past the track).
 func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Track) (bool, error) {
+	return h.bindTrackAt(ctx, chatID, track, 0)
+}
+
+// bindTrackAt is bindTrack starting at startSec seconds (seek).
+func (h *Handlers) bindTrackAt(ctx context.Context, chatID int64, track model.Track, startSec int64) (bool, error) {
+	if resolver.IsYouTubeMedia(track) { return false, resolver.YouTubePlaybackError(track.URL) }
+	// Video leg: a video track needs a video-enabled call and
+	// the camera file set before the bind; an audio track
+	// clears any camera from a previous video track. Failure
+	// to get a video call fails the bind — never audio-only.
+	if track.Video {
+		if err := h.deps.Voice.EnsureVideoCall(ctx, chatID); err != nil {
+			h.clearFeeding(chatID)
+			return false, fmt.Errorf("video call unavailable: %w", err)
+		}
+		h.deps.Voice.SetCameraFile(chatID, track.VideoFile, startSec)
+	} else {
+		h.deps.Voice.SetCameraFile(chatID, "", 0)
+	}
 	if !h.hasLiveCall(chatID) {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("no active voice call in this chat")
 	}
-	if track.StreamURL == "" {
+	if track.StreamURL == "" && track.Source != "file" {
 		h.clearFeeding(chatID)
 		return false, fmt.Errorf("track %s has no playable stream URL", track.ID)
 	}
@@ -484,11 +579,11 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 				return false, lastErr
 			}
 		}
-		if err := h.tryBindOnce(ctx, chatID, track, opts); err == nil {
+		if err := h.tryBindOnceAt(ctx, chatID, track, opts, startSec); err == nil {
 			// Do not call this a successful bind until the DSP has sent
 			// at least one real PCM frame to ntgcalls. A connected call or
 			// a running decoder goroutine alone can still produce silence.
-			frameCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			frameCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)
 			cancel()
 			if frameErr != nil {
@@ -505,6 +600,38 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 		}
 		log.Printf("handlers: bind chat %d track %s attempt %d failed (%v); retrying", chatID, track.ID, attempt, lastErr)
 	}
+	if errors.Is(lastErr, voice.ErrMediaAccessDenied) || errors.Is(lastErr, resolver.ErrYouTubePlayerOnly) { return false,lastErr }
+	if lastErr != nil && !track.Video && track.Source != "file" && track.Source != "radio" && h.deps.Registry != nil && startSec == 0 {
+		// Bind/probe failure: fall back to next source candidate
+		// automatically (e.g. Deezer preview probe died -> JioSaavn
+		// full track). Error only after every source fails.
+		h.deps.Registry.Invalidate(track)
+		query := track.Title
+		if track.Artist != "" && track.Artist != "Unknown" {
+			query = track.Artist + " " + track.Title
+		}
+		fresh, rerr := h.deps.Registry.LadderFallback(ctx, query, resolver.Source(track.Source))
+		if rerr != nil || fresh.StreamURL == "" || resolver.IsPreviewURL(fresh.StreamURL) {
+			// Same-source fresh URL (stale signed URL / 403).
+			fresh, rerr = h.deps.Registry.ResolveTrack(ctx, track)
+		}
+		if resolver.IsYouTubeMedia(fresh) || errors.Is(rerr,resolver.ErrYouTubePlayerOnly) { return false,resolver.YouTubePlaybackError(fresh.URL) }
+		if rerr == nil && fresh.StreamURL != "" && fresh.StreamURL != track.StreamURL && !resolver.IsPreviewURL(fresh.StreamURL) {
+			log.Printf("handlers: bind chat %d track %s failed (%v); falling back to %s stream", chatID, track.ID, lastErr, fresh.Source)
+			if err := h.tryBindOnceAt(ctx, chatID, fresh, opts, startSec); err == nil {
+				frameCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				frameErr := h.deps.Voice.WaitForFrames(frameCtx, chatID)
+				cancel()
+				if frameErr == nil {
+					h.setFeeding(chatID, track.ID)
+					return true, nil
+				}
+				lastErr = frameErr
+			} else {
+				lastErr = err
+			}
+		}
+	}
 	h.clearFeeding(chatID)
 	return false, lastErr
 }
@@ -515,8 +642,18 @@ func (h *Handlers) bindTrack(ctx context.Context, chatID int64, track model.Trac
 // attempt rather than failing the track — the prefetch is an
 // optimisation, never a gate. It returns nil when a feed is
 // running; the feeding record is the caller's job.
-func (h *Handlers) tryBindOnce(ctx context.Context, chatID int64, track model.Track, opts dsp.Options) error {
-	if h.prefetch != nil {
+func (h *Handlers) tryBindOnceAt(ctx context.Context, chatID int64, track model.Track, opts dsp.Options, startSec int64) error {
+	if !track.Video && !track.IsLive {
+		ctx = voice.WithSourceDuration(ctx, track.DurationSec)
+	}
+	if track.Source=="file" {
+		f,err:=replymedia.Open(h.deps.Store,h.deps.Config.Backend.DataDir,chatID,track.ID)
+		if err!=nil { return errors.New("replied media file is unavailable") }
+		opts.StartSec=float64(startSec)
+		if err=h.deps.Voice.PlayStream(ctx,chatID,f,opts);err!=nil { _=f.Close() }
+		return err
+	}
+	if startSec == 0 && !track.Video && h.prefetch != nil {
 		if stream, ok := h.prefetch.Take(chatID, track.ID); ok {
 			if err := h.deps.Voice.PlayStream(ctx, chatID, stream.Reader(), opts); err != nil {
 				// Prefetched handle failed: fall back to the
@@ -528,7 +665,7 @@ func (h *Handlers) tryBindOnce(ctx context.Context, chatID int64, track model.Tr
 			}
 		}
 	}
-	return h.deps.Voice.Play(ctx, chatID, track.StreamURL, opts)
+	return h.deps.Voice.PlayAt(ctx, chatID, track.StreamURL, opts, startSec)
 }
 
 // sleepCtx sleeps d, or returns false early when ctx is done. A
@@ -565,6 +702,14 @@ func (h *Handlers) applyMuteIfNeeded(chatID int64) {
 // is rolled back to paused and the error is returned, so the room
 // never claims to be playing with no audio behind it.
 func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
+	if h.live.HoldsOutput(chatID) {
+		// The AI holds the call output and music is
+		// arbiter-paused behind it: a user resume unfreezes
+		// the room clock (caller did) but must not bind or
+		// unpause the feed over the AI. livevoice.leave
+		// resumes the feed through the arbiter.
+		return nil
+	}
 	current, ok := h.rooms.Current(chatID)
 	if !ok {
 		return nil // nothing to feed; the room is idle
@@ -589,7 +734,14 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 		_, _ = h.rooms.Pause(chatID) // undo the resume
 		return errEngineUnavailable("no active voice call in this chat — use vc.join first")
 	}
-	if _, berr := h.bindTrack(ctx, chatID, current); berr != nil {
+	// Bind at the room clock position: a feed that died mid-track
+	// must resume where the clock stands, not restart the audio
+	// at 0 under a mid-track position.
+	pos := int64(0)
+	if snap, ok := h.rooms.Snapshot(chatID); ok && snap.PositionSec > 0 {
+		pos = snap.PositionSec
+	}
+	if _, berr := h.bindTrackAt(ctx, chatID, current, pos); berr != nil {
 		_, _ = h.rooms.Pause(chatID) // undo the resume
 		h.events.VoiceError(chatID, "stream_error", berr.Error())
 		return errEngineUnavailable("voice bind failed: %v", berr)
@@ -607,7 +759,7 @@ func (h *Handlers) resumeFeed(ctx context.Context, chatID int64) error {
 // track whose bind just failed, marked stuck for the watchdog
 // (item 14), which advances past it on its next tick — the queue
 // drains one broken track per watchdog tick instead of wedging.
-const maxBindAttempts = 3
+const maxBindAttempts = 4
 
 // advancePlayback runs one room Advance and drives voice + events
 // from the outcome. It is the single advance path for vc.skip,
@@ -652,12 +804,13 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 			if !rebind {
 				// Gapless path: the DSP is already playing
 				// the promoted track; events only.
-				h.fireAdvanceEvents(chatID, out)
+				h.fireAdvanceEvents(chatID, out, fromSkip)
 				snap, _ := h.rooms.Snapshot(chatID)
 				h.maybePrefetch(chatID, snap)
 				return out, snap, nil
 			}
 			binds++
+
 			if berr := h.bindAfterAdvance(ctx, chatID, *out.Track); berr != nil {
 				// Classified end-of-the-line first: a
 				// Fatal bind error (GROUPCALL_INVALID,
@@ -670,54 +823,57 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 				// in place, so a Retryable error here
 				// means its retries are spent — it
 				// advances past the track like Unknown.
+				// Bind failure must not drain pending (2026-12-14):
+				// with pending songs waiting, park on this track and
+				// leave the queue untouched. Advancing past / ending
+				// session is only for autoplay-only (no pending).
+				snap0, _ := h.rooms.Snapshot(chatID)
+				preserve := len(snap0.Queue) > 0
+				park := func() (room.AdvanceOutcome, model.NowPlaying, error) {
+					h.markStuck(chatID, out.Track.ID)
+					h.events.VoiceError(chatID, "stream_error", "voice bind failed; pending preserved")
+					snap, _ := h.rooms.Snapshot(chatID)
+					return out, snap, errEngineUnavailable("voice bind failed")
+				}
 				switch voice.Classify(berr) {
 				case voice.ClassFatal:
+					if preserve {
+						return park()
+					}
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				case voice.ClassRotate:
-					evicted := h.deps.Voice.EvictCurrentAssistant(berr.Error())
-					log.Printf("handlers: advance chat %d bind failed with rotate-class error (%v); evicted assistant %q, ending session", chatID, berr, evicted)
+					evicted := h.deps.Voice.EvictAssistantForChat(chatID, berr.Error())
+					log.Printf("handlers: advance chat %d bind rotate (%v); evicted %q preserve=%v", chatID, berr, evicted, preserve)
+					if preserve {
+						return park()
+					}
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				}
-				if binds >= maxBindAttempts {
-					// Budget spent: park on this track
-					// — it WAS tried (the budget is
-					// checked on failure, never before
-					// a first attempt) — and mark it
-					// stuck so the watchdog rescues it
-					// on its next tick (item 14).
-					h.markStuck(chatID, out.Track.ID)
-					h.events.VoiceError(chatID, "stream_error", "voice bind failed repeatedly; track left standing for the watchdog")
-					snap, _ := h.rooms.Snapshot(chatID)
-					return out, snap, errEngineUnavailable("voice bind failed")
+				if binds >= maxBindAttempts || preserve {
+					return park()
 				}
 				if !h.hasLiveCall(chatID) {
-					// The call is gone: end the session
-					// (item 5) instead of draining the
-					// queue into a dead call.
 					h.endSession(chatID, out)
 					snap, _ := h.rooms.Snapshot(chatID)
 					return out, snap, berr
 				}
-				// Advance past the broken track and try the
-				// next one. The pop is consumed; the broken
-				// track never fired TrackStarted.
-				log.Printf("handlers: advance chat %d track %s failed to bind (%v); advancing past it", chatID, out.Track.ID, berr)
+				log.Printf("handlers: advance chat %d autoplay track %s bind failed (%v); next candidate", chatID, out.Track.ID, berr)
 				out, err = h.rooms.Advance(ctx, chatID, out.Track.ID, false)
 				if err != nil {
 					return out, model.NowPlaying{}, mapRoomErr(err)
 				}
 				continue
 			}
-			h.fireAdvanceEvents(chatID, out)
+			h.fireAdvanceEvents(chatID, out, fromSkip)
 			snap, _ := h.rooms.Snapshot(chatID)
 			h.maybePrefetch(chatID, snap)
 			return out, snap, nil
 		case room.AdvanceIdle:
-			h.fireIdleEvents(chatID, out)
+			h.fireIdleEvents(chatID, out, fromSkip)
 			snap, _ := h.rooms.Snapshot(chatID)
 			h.prefetchCancel(chatID)
 			return out, snap, nil
@@ -728,15 +884,41 @@ func (h *Handlers) advancePlaybackMode(ctx context.Context, chatID int64, endedI
 // fireAdvanceEvents fires the §4.5 events for a track that just
 // started playing. A loop replay fires TrackStarted only — never
 // TrackAdvanced.
-func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome) {
+func (h *Handlers) recordStarted(chatID int64, t model.Track, by int64, source string) {
+	if h.ml != nil {
+		h.ml.RecordStarted(chatID, t, by, source)
+	}
+}
+
+func (h *Handlers) recordEnded(chatID int64, out room.AdvanceOutcome, reason string) {
+	if h.ml != nil && out.EndedTrack != nil {
+		h.ml.RecordEnded(chatID, *out.EndedTrack, out.EndedRequestedBy,
+			out.EndedPositionSec, reason)
+	}
+}
+
+func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome, fromSkip bool) {
+	endReason := "natural"
+	if fromSkip {
+		endReason = "skip"
+	}
 	switch out.Kind {
 	case room.AdvanceReplayed:
+		h.recordEnded(chatID, out, "loop_replay")
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, out.RequestedBy, "loop_replay")
 	case room.AdvanceNext:
+		h.recordEnded(chatID, out, endReason)
 		h.events.TrackAdvanced(chatID, *out.Track, out.PreviousTrackID)
+		if h.ml != nil {
+			h.ml.RecordAdvanced(chatID, *out.Track, out.RequestedBy, out.PreviousTrackID)
+		}
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, out.RequestedBy, "queue")
 	case room.AdvanceAutoplay:
+		h.recordEnded(chatID, out, endReason)
 		h.events.TrackStarted(chatID, *out.Track)
+		h.recordStarted(chatID, *out.Track, 0, "autoplay_pick")
 	}
 }
 
@@ -745,12 +927,29 @@ func (h *Handlers) fireAdvanceEvents(chatID int64, out room.AdvanceOutcome) {
 // Best effort; the room is idle either way. The feeding record is
 // cleared whether or not a call record exists: an idle room has
 // no feed.
-func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
+func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome, fromSkip bool) {
+	// Skip to idle (empty pending, autoplay off or pick failed):
+	// the stream must actually end and leave VC. Returning early
+	// here left the feed playing while state/message said empty
+	// (user report 2026-12-14, CO2 skip). Pending-preserving
+	// skip failure never reaches idle: it parks/restores instead.
 	if out.EndedTrack != nil {
+		reason := "natural"
+		if fromSkip || out.Reason == "skipped" {
+			reason = "skip"
+		}
+		h.recordEnded(chatID, out, reason)
 		h.events.TrackEnded(chatID, *out.EndedTrack, out.Reason)
 	}
 	h.events.QueueEmpty(chatID)
 	h.clearFeeding(chatID)
+	if h.live.Engaged(chatID) {
+		// Music drained while the AI was arbiter-paused
+		// behind it: hand the output back to the AI and keep
+		// the call joined instead of leaving it.
+		h.live.MusicRelease(chatID)
+		return
+	}
 	if _, ok := h.deps.Voice.Get(chatID); ok {
 		if err := h.deps.Voice.Stop(chatID); err != nil {
 			log.Printf("handlers: leave idle call chat %d: %v", chatID, err)
@@ -765,13 +964,18 @@ func (h *Handlers) fireIdleEvents(chatID int64, out room.AdvanceOutcome) {
 // or ends the session — it never leaves a track standing with no
 // call behind it (queue-port Tier 1, item 5).
 func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
+	// The call is gone: the live-voice session must not
+	// outlive it.
+	h.live.Leave(chatID)
 	if out.EndedTrack != nil {
+		h.recordEnded(chatID, out, "call_ended")
 		h.events.TrackEnded(chatID, *out.EndedTrack, "call_ended")
 	}
 	h.events.QueueEmpty(chatID)
 	h.clearFeeding(chatID)
 	h.clearStuck(chatID)
 	h.prefetchCancel(chatID)
+	h.autoplay.Invalidate(chatID)
 	if _, err := h.rooms.Stop(chatID); err != nil {
 		log.Printf("handlers: end session chat %d room stop: %v", chatID, err)
 	}
@@ -788,7 +992,11 @@ func (h *Handlers) endSession(chatID int64, out room.AdvanceOutcome) {
 func (h *Handlers) bindAfterAdvance(ctx context.Context, chatID int64, track model.Track) error {
 	_, err := h.bindTrack(ctx, chatID, track)
 	if err != nil {
-		h.events.VoiceError(chatID, "stream_error", err.Error())
+		// No error bubble for advance-internal failures: the
+		// advance loop tries the next candidate (autoplay chain
+		// resilience, 2026-12-12). Log only.
+		h.deps.Registry.Invalidate(track)
+		log.Printf("handlers: bind after advance chat %d track %s failed (%v); cache invalidated, trying next candidate", chatID, track.ID, err)
 		return errEngineUnavailable("%v", err)
 	}
 	h.applyMuteIfNeeded(chatID)
@@ -809,14 +1017,109 @@ func (h *Handlers) onFeedEnd(chatID int64, feedErr error) {
 	go h.advanceFromFeedEnd(chatID, endedID, feedErr)
 }
 
+// Premature-EOF heal bounds (port group A item 2): a feed that
+// ends more than healToleranceSec before the track's known
+// duration did not finish the song — the stream died early (the
+// autoplay chain death: one early EOF advanced, the next pick
+// failed, the assistant left). Parvati monitor.rs restarts the
+// source at the current position under a bounded per-track heal
+// budget and only advances when the budget is spent; same here.
+const (
+	healToleranceSec = 5
+	healBudget       = 3
+	healWindow       = 10 * time.Minute
+)
+
+// prematureEOF reports whether a feed end at positionSec is a
+// premature end of a track with the given duration, rather than a
+// natural finish. Unknown duration (radio/live) never heals: there
+// is no position to restart toward.
+func prematureEOF(positionSec, durationSec int64) bool {
+	return durationSec > 0 && positionSec+healToleranceSec < durationSec
+}
+
+// healBudgetSpend consumes one heal for (chatID, trackID) if the
+// budget allows it. The budget resets when the track changes or
+// the window since the last heal expires.
+func (h *Handlers) healBudgetSpend(chatID int64, trackID string, now time.Time) bool {
+	h.healMu.Lock()
+	defer h.healMu.Unlock()
+	if h.heal == nil {
+		h.heal = map[int64]healState{}
+	}
+	st := h.heal[chatID]
+	if st.trackID != trackID || now.Sub(st.last) > healWindow {
+		st = healState{trackID: trackID}
+	}
+	if st.count >= healBudget {
+		h.heal[chatID] = st
+		return false
+	}
+	st.count++
+	st.last = now
+	h.heal[chatID] = st
+	return true
+}
+
+// tryHealPrematureEOF restarts the current track's stream at its
+// current position when the feed ended prematurely. It reports
+// whether playback was healed (the caller then does NOT advance).
+// The stream URL is re-resolved first — an early EOF is often a
+// stale/expired signed URL, and restarting the same dead URL at
+// the same position would just EOF again and burn the budget.
+func (h *Handlers) tryHealPrematureEOF(ctx context.Context, chatID int64, endedID string) bool {
+	snap, ok := h.rooms.Snapshot(chatID)
+	if !ok || snap.Track == nil || snap.Track.ID != endedID || snap.Paused {
+		return false
+	}
+	if !h.hasLiveCall(chatID) {
+		// No call to restart the stream into: advancing (which
+		// ends the session honestly) is the only move, and a
+		// heal attempt would only delay it behind resolve/bind
+		// retries.
+		return false
+	}
+	if !prematureEOF(snap.PositionSec, snap.Track.DurationSec) {
+		return false
+	}
+	if !h.healBudgetSpend(chatID, endedID, time.Now()) {
+		log.Printf("handlers: feed end chat %d track %s premature at %ds/%ds but heal budget spent; advancing",
+			chatID, endedID, snap.PositionSec, snap.Track.DurationSec)
+		return false
+	}
+	track := *snap.Track
+	if h.deps != nil && h.deps.Registry != nil && track.Source != "file" && !resolver.IsYouTubeMedia(track) {
+		h.deps.Registry.Invalidate(track)
+		if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil && fresh.StreamURL != "" {
+			track = fresh
+		}
+	}
+	pos := snap.PositionSec
+	if pos < 0 {
+		pos = 0
+	}
+	if _, err := h.bindTrackAt(ctx, chatID, track, pos); err != nil {
+		log.Printf("handlers: premature-EOF heal chat %d track %s at %ds failed (%v); advancing",
+			chatID, endedID, pos, err)
+		return false
+	}
+	h.applyMuteIfNeeded(chatID)
+	log.Printf("handlers: premature-EOF heal chat %d track %s restarted at %ds/%ds",
+		chatID, endedID, pos, snap.Track.DurationSec)
+	return true
+}
+
 func (h *Handlers) advanceFromFeedEnd(chatID int64, endedID string, feedErr error) {
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
-	if feedErr != nil {
-		h.events.VoiceError(chatID, "stream_error", feedErr.Error())
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
+	if h.tryHealPrematureEOF(ctx, chatID, endedID) {
+		return
+	}
+	if feedErr != nil {
+		log.Printf("handlers: feed end chat %d with error (%v); advancing", chatID, feedErr)
+	}
 	// Errors are already surfaced via VoiceError; the room
 	// transition (or NoOp, when the user already skipped or
 	// stopped) is the outcome.
@@ -831,7 +1134,7 @@ func (h *Handlers) advanceFromFeedEnd(chatID int64, endedID string, feedErr erro
 func (h *Handlers) advanceFromTrigger(chatID int64, endedID string) {
 	h.chatLock(chatID).Lock()
 	defer h.chatLock(chatID).Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	_, _, _ = h.advancePlayback(ctx, chatID, endedID, false)
 }
@@ -886,7 +1189,112 @@ func (h *Handlers) onConnectionChange(chatID int64, state voice.ConnectionState,
 	if !ok || call.State != voice.StateFailed || call.FailedStage != "connection" {
 		return // join noise, a stale event, or already rejoined
 	}
-	go h.endSessionFromCallEnd(chatID)
+	if state == voice.ConnectionClosed {
+		// The call itself ended (admin ended VC / assistant
+		// removed): recreating it would fight the user.
+		go h.endSessionFromCallEnd(chatID)
+		return
+	}
+	// Failed/Timeout is a transport drop, not a call ending:
+	// reconnect preserving room+queue (TODO1-B, deep-audit V4;
+	// TgMusicBot rotates/retries instead of clearing).
+	go h.reconnectPreservingQueue(chatID)
+}
+
+// reconnectAttempts bounds rejoin tries after a transport drop.
+const reconnectAttempts = 2
+
+// reconnectPreservingQueue rejoins the call (pool failover
+// inside Voice.Join) and rebinds the current track at its
+// snapshot position, queue untouched. Only when every attempt
+// fails does the session end (the old clear-everything path).
+func (h *Handlers) reconnectPreservingQueue(chatID int64) {
+	h.chatLock(chatID).Lock()
+	defer h.chatLock(chatID).Unlock()
+	call, ok := h.deps.Voice.Get(chatID)
+	if !ok || call.State != voice.StateFailed || call.FailedStage != "connection" {
+		return // already rejoined / superseded
+	}
+	snap, hasRoom := h.rooms.Snapshot(chatID)
+	if !hasRoom || snap.Track == nil {
+		// Nothing playing: no queue to preserve, end cleanly.
+		var ended *model.Track
+		h.endSession(chatID, room.AdvanceOutcome{EndedTrack: ended})
+		return
+	}
+	track := *snap.Track
+	pos := snap.PositionSec
+	if pos < 0 {
+		pos = 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for attempt := 1; attempt <= reconnectAttempts; attempt++ {
+		// Drop the dead call record/feed; Join creates a fresh
+		// handshake (possibly on another assistant).
+		_ = h.deps.Voice.Stop(chatID)
+		if _, err := h.deps.Voice.Join(ctx, chatID); err != nil {
+			log.Printf("handlers: reconnect chat %d attempt %d join failed: %v", chatID, attempt, err)
+			continue
+		}
+		// Room may have moved while joining (skip/stop under
+		// the same chat lock cannot, but a stale snapshot can):
+		cur, ok := h.rooms.Snapshot(chatID)
+		if !ok || cur.Track == nil || cur.Track.ID != track.ID {
+			log.Printf("handlers: reconnect chat %d rejoined; track changed, not rebinding stale %s", chatID, track.ID)
+			return
+		}
+		bindTrack := track
+		if bindTrack.StreamURL == "" && bindTrack.Source != "file" && !resolver.IsYouTubeMedia(bindTrack) && h.deps.Registry != nil {
+			if fresh, err := h.deps.Registry.ResolveTrack(ctx, track); err == nil {
+				bindTrack = fresh
+			}
+		}
+		if _, err := h.bindTrackAt(ctx, chatID, bindTrack, pos); err != nil {
+			log.Printf("handlers: reconnect chat %d attempt %d rebind at %ds failed: %v", chatID, attempt, pos, err)
+			continue
+		}
+		h.applyMuteIfNeeded(chatID)
+		if snap.Paused {
+			_, _ = h.deps.Voice.Pause(chatID)
+		}
+		log.Printf("handlers: reconnect chat %d preserved queue (%d waiting), rebound %s at %ds", chatID, len(cur.Queue), track.ID, pos)
+		return
+	}
+	log.Printf("handlers: reconnect chat %d failed after %d attempts; ending session", chatID, reconnectAttempts)
+	ended := track
+	h.endSession(chatID, room.AdvanceOutcome{EndedTrack: &ended})
+}
+
+// vcClearAss: /clearass backend half (core command is sudo).
+func (h *Handlers) vcClearAss(ctx context.Context, req uds.Request) (any, error) {
+	dropped := h.deps.Voice.ClearAssistants()
+	return map[string]any{"cleared_assignments": dropped, "assistants": assistantViews(h)}, nil
+}
+
+// vcLeaveAll: /leaveall backend half — stop every live call;
+// the core additionally walks assistant dialogs.
+func (h *Handlers) vcLeaveAll(ctx context.Context, req uds.Request) (any, error) {
+	stopped := h.deps.Voice.LeaveAllCalls()
+	return map[string]any{"calls_stopped": stopped, "assistants": assistantViews(h)}, nil
+}
+
+// vcAssistants lists the pool for /clearass//leaveall replies.
+func (h *Handlers) vcAssistants(ctx context.Context, req uds.Request) (any, error) {
+	return map[string]any{"assistants": assistantViews(h)}, nil
+}
+
+func assistantViews(h *Handlers) []map[string]any {
+	var out []map[string]any
+	for _, a := range h.deps.Voice.Assistants() {
+		v := map[string]any{"id": a.ID, "evicted": a.Evicted, "joins": a.Joins}
+		if a.Evicted {
+			v["evict_reason"] = a.EvictReason
+			v["evicted_until_unix"] = a.EvictedUntil.Unix()
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 // endSessionFromCallEnd clears the whole chat state after the
@@ -954,6 +1362,13 @@ func (h *Handlers) watchdogTick() {
 		// consults it, so it can never advance a fresh track.
 		h.clearStuckIfNot(snap.ChatID, trackID)
 		if snap.Track == nil || snap.IsPaused {
+			h.watchdogReset(snap.ChatID)
+			continue
+		}
+		if h.live.HoldsOutput(snap.ChatID) {
+			// Music is arbiter-paused behind the AI (room
+			// clock may have been user-resumed): never
+			// advance/bind over the AI from the watchdog.
 			h.watchdogReset(snap.ChatID)
 			continue
 		}
@@ -1090,4 +1505,55 @@ func (h *Handlers) advanceFromTransition(chatID int64, trackID string) {
 		return
 	}
 	h.setFeeding(chatID, out.Track.ID)
+}
+
+// autoplaySourceFor: Transport overrides. YouTube transport forces
+// YouTube autoplay regardless of Autoplay Source. Parallel transport
+// does not dictate a source, so the dedicated setting applies;
+// transport_only there means the parallel ladder.
+func (h *Handlers) autoplaySourceFor(chatID int64) string {
+	if h.transportFor(chatID) == "youtube" {
+		return "youtube"
+	}
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil {
+			switch st.AutoplaySource {
+			case "any", "jiosaavn", "youtube":
+				return st.AutoplaySource
+			}
+		}
+	}
+	return "parallel"
+}
+
+func (h *Handlers) transportFor(chatID int64) string {
+	if h.deps.Store != nil {
+		if st, _, err := h.deps.Store.GetSettings(chatID); err == nil && st.Transport == "youtube" {
+			return "youtube"
+		}
+	}
+	return "parallel"
+}
+
+func (h *Handlers) resolveForChat(ctx context.Context, chatID int64, query string) (model.Track, error) {
+	if h.transportFor(chatID) == "youtube" { return model.Track{}, resolver.YouTubePlaybackError(query) }
+	return h.deps.Registry.Resolve(ctx, query)
+}
+
+func (h *Handlers) vcStreamStats(ctx context.Context, req uds.Request) (any, error) {
+	chatID, err := h.mustChatID(req)
+	if err != nil {
+		return nil, err
+	}
+	if h.deps.Voice == nil {
+		return nil, errEngineUnavailable("voice statistics unavailable")
+	}
+	status := h.deps.Voice.StreamStats(chatID)
+	if h.deps.Store != nil && h.deps.Config != nil {
+		if settings, _, e := h.deps.Store.GetSettings(chatID); e == nil {
+			cfg, _, _ := quality.Effective(h.deps.Config, settings)
+			status.OpusTargetBPS = cfg.BitrateBps
+		}
+	}
+	return status, nil
 }

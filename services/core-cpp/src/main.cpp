@@ -6,8 +6,12 @@
 // it in the same process for voice-chat signaling. Updates from the bot
 // session are translated from TDLib JSON into the dispatcher's existing
 // entry points (handleMessage / handleCallback / handleMyChatMember /
-// handleInlineQuery); assistant-session updates are pumped and dropped
-// (the assistant is not a command surface). There is no Bot API polling
+// handleInlineQuery); assistant-session updates feed membership/
+// activity intake (step 5, dispatchAssistantUpdate) AND
+// Dispatcher::onAssistantUpdate, which acts only on
+// updateGroupCallParticipant (step 3 live-voice speaker
+// detection) — the assistant is still not a command surface.
+// There is no Bot API polling
 // loop in this file and no Bot API traffic on the update path.
 //
 // Config comes from parlay.toml (file) + environment (see config.hpp);
@@ -52,36 +56,49 @@ void onSignal(int) { g_stop = 1; }
 // state. In HTTP-only mode (no BOT_TOKEN) the dispatcher is still built,
 // so the API can proxy real engine state.
 struct DispatcherProvider : parlay::VcStateProvider {
-    parlay::Dispatcher* dispatcher = nullptr;
+    std::atomic<parlay::Dispatcher*> dispatcher{nullptr};
     bool nowPlaying(int64_t chat_id, parlay::Json& out,
                     std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->apiNowPlaying(chat_id, out, err);
+        return active->apiNowPlaying(chat_id, out, err);
     }
     bool queueList(int64_t chat_id, parlay::Json& out,
                    std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->apiQueueList(chat_id, out, err);
+        return active->apiQueueList(chat_id, out, err);
     }
     bool joinVoice(int64_t chat_id, std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->joinVoice(chat_id, err);
+        return active->joinVoice(chat_id, err);
     }
     bool muteVoice(int64_t chat_id, bool muted, std::string& err) override {
-        if (!dispatcher) {
+        auto* active = dispatcher.load();
+        if (!active) {
             err = "telegram stack not started";
             return false;
         }
-        return dispatcher->muteVoice(chat_id, muted, err);
+        return active->muteVoice(chat_id, muted, err);
+    }
+    bool chatOp(const std::string& op, const parlay::Json& args,
+                parlay::Json& out, std::string& err) override {
+        auto* active = dispatcher.load();
+        if (!active) {
+            err = "telegram stack not started";
+            return false;
+        }
+        return active->apiChat(op, args, out, err);
     }
 };
 
@@ -92,7 +109,7 @@ void waitForSignal() {
 // --- TDLib update -> dispatcher translation -------------------------------
 // The dispatcher speaks the plain Telegram shapes (TgMessage etc.,
 // tg_types.hpp); the sends behind them run over the TDLib bot session
-// (TdLibTelegramSender). This layer translates TDLib 1.8.69 update JSON
+// (TdLibTelegramSender). This layer translates TDLib 1.8.72 update JSON
 // into those shapes and nothing else: no command logic lives here, and
 // anything TDLib reports that has no dispatcher entry (message edits,
 // chosen inline results, ...) is ignored, never invented.
@@ -155,8 +172,9 @@ parlay::TgUser tdUser(parlay::TdLibClient& bot, int64_t user_id,
     if (!resp.isNull() && !parlay::TdLibClient::isError(resp)) {
         const parlay::Json* fn = resp.find("first_name");
         if (fn) user.first_name = fn->asString();
-        const parlay::Json* un = resp.find("username");
-        if (un) user.username = un->asString();
+        const parlay::Json* ln = resp.find("last_name");
+        if (ln) user.last_name = ln->asString();
+        user.username = parlay::TdLibClient::usernameFromUserJson(resp);
         const parlay::Json* ty = resp.find("type");
         const parlay::Json* tt = ty ? ty->find("@type") : nullptr;
         user.is_bot = tt && tt->asString() == "userTypeBot";
@@ -295,6 +313,8 @@ parlay::TgMessage tdMessage(parlay::TdLibClient& bot,
     parlay::TgMessage msg;
     const parlay::Json* id = m.find("id");
     msg.message_id = id ? id->asInt() : 0;
+    const parlay::Json* thread_id = m.find("message_thread_id");
+    msg.thread_id = thread_id ? thread_id->asInt() : 0;
     const parlay::Json* chat_id = m.find("chat_id");
     int64_t cid = chat_id ? chat_id->asInt() : 0;
     msg.chat = tdChat(bot, cid, cache);
@@ -451,12 +471,13 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         dispatcher.handleMessage(msg);
         return true;
     }
-    if (t == "updateCallbackQuery") {
+    if (t == "updateNewCallbackQuery") {
         parlay::TgCallbackQuery cq;
         const parlay::Json* id = upd.find("id");
         cq.id = tdIdString(id);
         const parlay::Json* uid = upd.find("sender_user_id");
         cq.from.id = uid ? uid->asInt() : 0;
+        if (cq.from.id != 0) cq.from = tdUser(bot, cq.from.id, cache);
         const parlay::Json* chat_id = upd.find("chat_id");
         cq.chat_id = chat_id ? chat_id->asInt() : 0;
         const parlay::Json* mid = upd.find("message_id");
@@ -501,8 +522,15 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         const parlay::Json* om = upd.find("old_chat_member");
         mu.old_status = tdMemberStatus(om ? om->find("status") : nullptr);
         mu.new_status = tdMemberStatus(nm ? nm->find("status") : nullptr);
+        // Step 5 membership audit: actor + chat title.
+        if (const parlay::Json* actor = upd.find("actor_user_id"))
+            mu.actor_user_id = actor->asInt();
+        if (mu.actor_user_id != 0)
+            mu.actor_name = tdUser(bot, mu.actor_user_id, cache).first_name;
+        mu.chat_title = tdChat(bot, mu.chat_id, cache).title;
         if (user_id == bot_id) {
             dispatcher.handleMyChatMember(mu);
+            dispatcher.handleMembershipUpdate(mu, bot_id);
         } else if (mu.old_status == "administrator" ||
                    mu.old_status == "creator" ||
                    mu.new_status == "administrator" ||
@@ -526,9 +554,181 @@ bool dispatchTdUpdate(const parlay::Json& upd, parlay::TdLibClient& bot,
         dispatcher.handleInlineQuery(iq);
         return true;
     }
-    // Everything else (message edits, chosen inline results, chat
-    // updates, ...) has no dispatcher entry and is ignored.
+    if (t == "updateNewChosenInlineResult") {
+        // Chosen-result media upgrade (lemonic
+        // chosen_inline_result.ts): article results are edited
+        // into real audio by the dispatcher.
+        parlay::TgChosenInlineResult chosen;
+        const parlay::Json* uid = upd.find("sender_user_id");
+        chosen.from.id = uid ? uid->asInt() : 0;
+        const parlay::Json* query = upd.find("query");
+        chosen.query = query ? query->asString() : "";
+        const parlay::Json* rid = upd.find("result_id");
+        chosen.result_id = rid ? rid->asString() : "";
+        const parlay::Json* imid = upd.find("inline_message_id");
+        chosen.inline_message_id = imid ? imid->asString() : "";
+        dispatcher.handleChosenInlineResult(chosen);
+        return true;
+    }
+    // Everything else (message edits, chat updates, ...) has no
+    // dispatcher entry and is ignored.
     return true;
+}
+
+// Step 5: assistant-session updates are no longer dropped. The
+// assistant is Parlay's own account: its membership changes feed
+// the audit + owner notice (membership/watcher.py) and its
+// group-call observations feed VC activity (activity.py). The
+// assistant is still not a command surface — messages here are
+// read only for service content (add/remove/video-chat), never
+// dispatched as commands.
+void dispatchAssistantUpdate(const parlay::Json& upd,
+                             parlay::TdLibClient& assistant,
+                             int64_t assistant_id,
+                             parlay::Dispatcher& dispatcher,
+                             LookupCache& cache) {
+    if (assistant_id == 0) return;
+    const parlay::Json* type = upd.find("@type");
+    std::string t = type ? type->asString() : "";
+    if (t == "updateChatMember") {
+        const parlay::Json* nm = upd.find("new_chat_member");
+        const parlay::Json* member_id = nm ? nm->find("member_id") : nullptr;
+        const parlay::Json* uid =
+            member_id ? member_id->find("user_id") : nullptr;
+        if (!uid || uid->asInt() != assistant_id) return;
+        parlay::TgChatMemberUpdate mu;
+        if (const parlay::Json* chat_id = upd.find("chat_id"))
+            mu.chat_id = chat_id->asInt();
+        mu.user_id = assistant_id;
+        const parlay::Json* om = upd.find("old_chat_member");
+        mu.old_status = tdMemberStatus(om ? om->find("status") : nullptr);
+        mu.new_status = tdMemberStatus(nm ? nm->find("status") : nullptr);
+        if (const parlay::Json* actor = upd.find("actor_user_id"))
+            mu.actor_user_id = actor->asInt();
+        if (mu.actor_user_id != 0)
+            mu.actor_name =
+                tdUser(assistant, mu.actor_user_id, cache).first_name;
+        mu.chat_title = tdChat(assistant, mu.chat_id, cache).title;
+        dispatcher.handleMembershipUpdate(mu, assistant_id);
+        return;
+    }
+    if (t == "updateGroupCall") {
+        const parlay::Json* call = upd.find("group_call");
+        if (!call) return;
+        parlay::TgGroupCallUpdate gu;
+        if (const parlay::Json* v = call->find("id"))
+            gu.group_call_id = v->asInt();
+        if (const parlay::Json* v = call->find("is_active"))
+            gu.is_active = v->asBool();
+        if (const parlay::Json* v = call->find("is_joined")) {
+            gu.is_joined = v->asBool();
+            gu.joined_known = true;
+        }
+        if (const parlay::Json* v = call->find("participant_count"))
+            gu.participant_count = v->asInt();
+        if (const parlay::Json* v = call->find("title"))
+            gu.title = v->asString();
+        dispatcher.handleGroupCallUpdate(gu);
+        return;
+    }
+    if (t == "updateChatVideoChat") {
+        parlay::TgGroupCallUpdate gu;
+        if (const parlay::Json* v = upd.find("chat_id"))
+            gu.chat_id = v->asInt();
+        const parlay::Json* vc = upd.find("video_chat");
+        if (vc) {
+            if (const parlay::Json* v = vc->find("group_call_id"))
+                gu.group_call_id = v->asInt();
+        }
+        gu.is_active = gu.group_call_id != 0;
+        dispatcher.handleGroupCallUpdate(gu);
+        return;
+    }
+    if (t == "updateGroupCallParticipant") {
+        const parlay::Json* part = upd.find("participant");
+        if (!part) return;
+        parlay::TgGroupCallParticipantUpdate pu;
+        if (const parlay::Json* v = upd.find("group_call_id"))
+            pu.group_call_id = v->asInt();
+        if (const parlay::Json* v = part->find("is_current_user"))
+            pu.is_current_user = v->asBool();
+        const parlay::Json* pid = part->find("participant_id");
+        if (pid) {
+            if (const parlay::Json* v = pid->find("user_id"))
+                pu.user_id = v->asInt();
+        }
+        if (pu.user_id == assistant_id) pu.is_current_user = true;
+        if (const parlay::Json* v = part->find("is_muted_for_all_users"))
+            pu.is_muted_for_all_users = v->asBool();
+        if (const parlay::Json* v = part->find("can_unmute_self"))
+            pu.can_unmute_self = v->asBool();
+        dispatcher.handleGroupCallParticipant(pu);
+        return;
+    }
+    if (t == "updateNewMessage") {
+        const parlay::Json* m = upd.find("message");
+        if (!m) return;
+        const parlay::Json* content = m->find("content");
+        const parlay::Json* ct = content ? content->find("@type") : nullptr;
+        std::string cts = ct ? ct->asString() : "";
+        int64_t chat_id = 0;
+        if (const parlay::Json* v = m->find("chat_id")) chat_id = v->asInt();
+        int64_t sender_id = 0;
+        const parlay::Json* sender = m->find("sender_id");
+        if (sender) {
+            if (const parlay::Json* v = sender->find("user_id"))
+                sender_id = v->asInt();
+        }
+        if (cts == "messageVideoChatStarted" ||
+            cts == "messageVideoChatEnded") {
+            parlay::TgGroupCallUpdate gu;
+            gu.chat_id = chat_id;
+            gu.is_active = cts == "messageVideoChatStarted";
+            if (content) {
+                if (const parlay::Json* v = content->find("group_call_id"))
+                    gu.group_call_id = v->asInt();
+            }
+            dispatcher.handleGroupCallUpdate(gu);
+            return;
+        }
+        // Service-message membership (basic groups may not send
+        // updateChatMember): add-members / delete-member / join.
+        parlay::TgChatMemberUpdate mu;
+        mu.chat_id = chat_id;
+        mu.user_id = assistant_id;
+        mu.chat_title = tdChat(assistant, chat_id, cache).title;
+        if (cts == "messageChatAddMembers" && content) {
+            const parlay::Json* ids = content->find("member_user_ids");
+            bool includes_self = false;
+            if (ids) {
+                for (size_t i = 0; i < ids->size(); ++i) {
+                    const parlay::Json* uid = ids->at(i);
+                    if (uid && uid->asInt() == assistant_id)
+                        includes_self = true;
+                }
+            }
+            if (!includes_self) return;
+            mu.old_status = "left";
+            mu.new_status = "member";
+            mu.actor_user_id = sender_id;
+            if (sender_id != 0)
+                mu.actor_name =
+                    tdUser(assistant, sender_id, cache).first_name;
+            dispatcher.handleMembershipUpdate(mu, assistant_id);
+        } else if (cts == "messageChatDeleteMember" && content) {
+            const parlay::Json* uid = content->find("user_id");
+            if (!uid || uid->asInt() != assistant_id) return;
+            mu.old_status = "member";
+            mu.new_status = "left";
+            dispatcher.handleMembershipUpdate(mu, assistant_id);
+        } else if (cts == "messageChatJoinByLink" &&
+                   sender_id == assistant_id) {
+            mu.old_status = "left";
+            mu.new_status = "member";
+            dispatcher.handleMembershipUpdate(mu, assistant_id);
+        }
+        return;
+    }
 }
 }  // namespace
 
@@ -570,7 +770,7 @@ int main() {
         if (cfg.parlay_token.empty())
             std::cerr << "parlay-core: WARNING: engine calls go out "
                          "unauthenticated; engines with a token set will "
-                         "refuse them.\n";
+                         "refuse them. Private HTTP routes are disabled.\n";
     }
     std::cout << "parlay-core starting: " << cfg.summary() << "\n";
 
@@ -629,10 +829,17 @@ int main() {
     // holds references to both (bot for sends, assistant for joins);
     // they authorize below, after the dispatcher exists.
     parlay::TdLibDualSession sessions;
-    parlay::TdLibTelegramSender tg(sessions.bot(), cfg.data_dir);
+    // Bot session sender: richMessageSourceHtml is bots-only, so
+    // this sender may use Html + Blocks. The assistant session
+    // never sends messages (VC signalling only); any future
+    // assistant sender must pass sender_is_bot=false, which gates
+    // it to richMessageSourceBlocks + classic fallback.
+    parlay::TdLibTelegramSender tg(sessions.bot(), cfg.data_dir,
+                                   /*sender_is_bot=*/true);
     parlay::RateLimiter limiter(cfg.rate_limit);
     parlay::Dispatcher dispatcher(cfg, tg, ipc, store,
                                   sessions.assistant(), limiter, "");
+    dispatcher.setAssistantPool(&sessions);
     provider.dispatcher = &dispatcher;
     // Backend-driven duplex hooks: events enqueue Telegram work for
     // the main thread; join requests block on the main thread's
@@ -668,13 +875,18 @@ int main() {
         throw std::runtime_error(msg);
     });
     dispatcher.startBackground();
+    auto stop_workers = [&] {
+        provider.dispatcher.store(nullptr);
+        ipc.stop();  // Drop IPC calls and join handlers before their owner.
+        http.stop(); // Drain accepted calls before destroying Dispatcher.
+        dispatcher.stopBackground();
+    };
 
     if (!telegram_up) {
         // No BOT_TOKEN: the HTTP API above is live and can proxy real
         // engine state, but no TDLib session starts.
         waitForSignal();
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         std::cout << "parlay-core: shutting down.\n";
         return 0;
     }
@@ -688,8 +900,7 @@ int main() {
     if (!sessions.authorizeBot(60.0)) {
         std::cerr << "parlay-core: could not authorize the bot session: "
                   << sessions.botError() << "\n";
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         return 1;
     }
     int64_t bot_id = 0;
@@ -698,8 +909,7 @@ int main() {
         std::cerr << "parlay-core: could not reach Telegram (getMe failed: "
                   << sessions.botError() << "). Check BOT_TOKEN and "
                      "network, then restart.\n";
-        dispatcher.stopBackground();
-        http.stop();
+        stop_workers();
         return 1;
     }
     std::cout << "parlay-core: logged in as @"
@@ -708,6 +918,50 @@ int main() {
               << " (" << bot_id << ")\n";
     dispatcher.setBotId(bot_id);
     dispatcher.setBotUsername(bot_username);
+
+    // Register the command menu for every scope (DM + group).
+    // Without this, group clients do not offer /help@bot etc. and
+    // Telegram privacy mode does not deliver plain /help in groups
+    // where the bot is not admin — the commands looked dead.
+    {
+        using parlay::Json;
+        auto cmd = [](const char* c, const char* d) {
+            return Json::objectOf({{"@type", Json("botCommand")},
+                                   {"command", Json(c)},
+                                   {"description", Json(d)},
+                                   {"is_ephemeral", Json(false)}});
+        };
+        Json::Array cmds;
+        cmds.push_back(cmd("start", "Start / welcome card"));
+        cmds.push_back(cmd("help", "All commands, by section"));
+        cmds.push_back(cmd("play", "Play a song in the voice chat"));
+        cmds.push_back(cmd("queue", "Upcoming tracks"));
+        cmds.push_back(cmd("skip", "Next track"));
+        cmds.push_back(cmd("pause", "Pause playback"));
+        cmds.push_back(cmd("resume", "Resume playback"));
+        cmds.push_back(cmd("stop", "Stop playback"));
+        cmds.push_back(cmd("room", "Shared listening room"));
+        cmds.push_back(cmd("live", "Live AI voice in the call"));
+        cmds.push_back(cmd("compass", "Compass picks"));
+        cmds.push_back(cmd("settings", "Chat settings"));
+        cmds.push_back(cmd("status", "Bot status"));
+        cmds.push_back(cmd("ping", "Ping"));
+        for (const char* scope : {"botCommandScopeDefault",
+                                  "botCommandScopeAllPrivateChats",
+                                  "botCommandScopeAllGroupChats"}) {
+            Json resp = sessions.bot().call(
+                Json::objectOf(
+                    {{"@type", Json("setCommands")},
+                     {"scope", Json::objectOf(
+                                   {{"@type", Json(scope)}})},
+                     {"language_code", Json("")},
+                     {"commands", Json(cmds)}}),
+                15.0);
+            const Json* t = resp.find("@type");
+            std::cout << "parlay-core: setCommands " << scope << " -> "
+                      << (t ? t->asString() : std::string("?")) << "\n";
+        }
+    }
 
     if (!sessions.authorizeAssistant(60.0)) {
         std::cerr << "parlay-core: WARNING: assistant session not "
@@ -718,16 +972,70 @@ int main() {
                      "pre-authorized session dir).\n";
     } else {
         std::cout << "parlay-core: assistant session authorized\n";
+        // Step 5: membership/activity intake watches the assistant.
+        int64_t assistant_id = 0;
+        std::string assistant_username;
+        if (sessions.assistant().getMe(assistant_id, assistant_username) &&
+            assistant_id != 0) {
+            dispatcher.setAssistantId(assistant_id);
+            std::cout << "parlay-core: assistant account " << assistant_id
+                      << " (membership/activity intake on)\n";
+        } else {
+            std::cerr << "parlay-core: WARNING: assistant getMe failed; "
+                         "membership/activity intake off\n";
+        }
+    }
+    // Assistant pool extras (TODO1-B): pre-authorized dirs from
+    // TD_ASSISTANT_SESSION_DIRS, best-effort each.
+    if (sessions.assistantCount() > 1) {
+        int ok = sessions.authorizeExtraAssistants(60.0);
+        std::cout << "parlay-core: assistant pool " << (1 + ok) << "/"
+                  << sessions.assistantCount() << " authorized\n";
+        auto clients = sessions.assistants();
+        for (size_t i = 1; i < clients.size(); ++i) {
+            int64_t aid = 0;
+            std::string uname;
+            if (clients[i]->authorized() &&
+                clients[i]->getMe(aid, uname) && aid != 0) {
+                dispatcher.setAssistantAccountId(static_cast<int>(i),
+                                                 aid);
+                std::cout << "parlay-core: pool assistant "
+                          << parlay::TdLibDualSession::assistantIdAt(
+                                 static_cast<int>(i))
+                          << " account " << aid << "\n";
+            }
+        }
     }
 
     LookupCache cache;
     while (!g_stop) {
         parlay::Json upd;
         parlay::SessionKind from = parlay::SessionKind::Assistant;
-        if (sessions.pollUpdate(upd, from, 1.0)) {
+        int assistant_index = 0;
+        if (sessions.pollUpdate(upd, from, assistant_index, 1.0)) {
             if (from == parlay::SessionKind::Bot)
                 dispatchTdUpdate(upd, sessions.bot(), bot_id, dispatcher,
                                  cache);
+            else {
+                // Assistant updates feed BOTH intakes: membership/
+                // activity (step 5) and group-call participant
+                // changes for live-voice speaker detection (step 3,
+                // dropped inside for every other update type).
+                auto clients = sessions.assistants();
+                parlay::TdLibClient& src =
+                    (assistant_index >= 0 &&
+                     assistant_index <
+                         static_cast<int>(clients.size()))
+                        ? *clients[assistant_index]
+                        : sessions.assistant();
+                int64_t src_account =
+                    dispatcher.assistantAccountId(assistant_index);
+                if (src_account == 0)
+                    src_account = dispatcher.assistantId();
+                dispatchAssistantUpdate(upd, src, src_account,
+                                        dispatcher, cache);
+                dispatcher.onAssistantUpdate(upd);
+            }
         }
         // Queued backend events / join requests / sweeper deletes run
         // here, on the main thread (the only thread that may call
@@ -735,9 +1043,8 @@ int main() {
         // until this drain answers it.
         dispatcher.processPendingWork();
     }
+    stop_workers();
     sessions.close();
-    dispatcher.stopBackground();
-    http.stop();
     std::cout << "parlay-core: shutting down.\n";
     return 0;
 }

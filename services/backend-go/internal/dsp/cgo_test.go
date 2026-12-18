@@ -9,7 +9,7 @@
 // nightcore → 162. The bands below allow ±1 engine frame
 // (2 Go frames) of flush variation around the measured value;
 // what they prove is the direction and magnitude (2.0 clearly
-// faster than 1.0, 0.5 clearly slower, nightcore ≈ 1.25×).
+// faster than 1.0, 0.5 clearly slower, nightcore ≈ 1.2×).
 package dsp
 
 import (
@@ -140,16 +140,16 @@ func TestCGOSpeedChangesFrameCount(t *testing.T) {
 	frames, _, _ = cgoDrain(t, nc)
 	nc.Close()
 	t.Logf("nightcore: %d frames", frames)
-	if frames < 158 || frames > 166 {
-		t.Errorf("frames for nightcore = %d, want 158–166", frames)
+	if frames < 164 || frames > 174 {
+		t.Errorf("frames for nightcore = %d, want 164–174", frames)
 	}
 }
 
 func TestCGOCombinedSpeedRejected(t *testing.T) {
 	data := cgoTone(t, 2, "wav")
-	// Room speed 2.0 × nightcore 1.25 = 2.5 > engine limit 2.0.
+	// Room speed 2.0 × nightcore 1.2 = 2.4 > engine limit 2.0.
 	if _, err := newEngine().OpenStream(context.Background(), io.NopCloser(bytes.NewReader(data)), Options{Speed: 2.0, Volume: 100, Effect: "nightcore"}); err == nil {
-		t.Error("OpenStream with combined speed 2.5 succeeded, want rejection")
+		t.Error("OpenStream with combined speed 2.4 succeeded, want rejection")
 	}
 	// Room speed 4.0 alone is over the limit.
 	if _, err := newEngine().OpenStream(context.Background(), io.NopCloser(bytes.NewReader(data)), Options{Speed: 4.0, Volume: 100}); err == nil {

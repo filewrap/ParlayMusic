@@ -197,8 +197,8 @@ func TestSeekClamps(t *testing.T) {
 	if _, err := m.SeekTo(1, -1); !errors.Is(err, ErrPositionOutOfRange) {
 		t.Fatalf("Seek negative: %v", err)
 	}
-	snap, err := m.SeekTo(1, 500) // beyond duration: clamp to 100
-	if err != nil || snap.PositionSec != 100 {
+	snap, err := m.SeekTo(1, 500) // beyond duration: end-guard clamp to duration-5
+	if err != nil || snap.PositionSec != 95 {
 		t.Fatalf("Seek beyond duration: %+v %v", snap, err)
 	}
 	snap, err = m.SeekTo(1, 42)
@@ -356,12 +356,12 @@ func TestAutoplayDrainAndHistoryCap(t *testing.T) {
 		t.Fatalf("SetAutoplay: %v", err)
 	}
 	calls := 0
-	m.SetPicker(func(_ context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
+	m.SetPicker(func(_ context.Context, req PickRequest) (model.Track, error) {
 		calls++
-		if last.ID != "yt:a" {
-			t.Errorf("picker last: %s", last.ID)
+		if req.Last.ID != "yt:a" {
+			t.Errorf("picker last: %s", req.Last.ID)
 		}
-		if !exclude["yt:a"] {
+		if !req.Exclude["yt:a"] {
 			t.Errorf("picker exclude missing last")
 		}
 		return mkTrack("yt:pick1", 200), nil
@@ -400,18 +400,20 @@ func TestAutoplayPickStaleWhenRoomChanges(t *testing.T) {
 	if _, err := m.SetAutoplay(1, true); err != nil {
 		t.Fatalf("SetAutoplay: %v", err)
 	}
-	m.SetPicker(func(_ context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
-		// A /play wins while the pick is in flight: the queue
-		// is no longer empty, so the pick must be discarded.
+	m.SetPicker(func(_ context.Context, req PickRequest) (model.Track, error) {
+		// A track enqueued while the pick is in flight wins:
+		// the pick must be discarded and the enqueued track
+		// starts (the ended track was already popped before
+		// the picker ran, so it cannot come back).
 		_ = m.Enqueue(1, mkTrack("yt:intruder", 100), 9)
 		return mkTrack("yt:pick1", 200), nil
 	})
 	out, err := m.Advance(ctx, 1, "yt:a", false)
-	if err != nil || out.Kind != AdvanceNoOp {
+	if err != nil || out.Kind != AdvanceNext || out.Track == nil || out.Track.ID != "yt:intruder" {
 		t.Fatalf("stale pick advance: %+v %v", out, err)
 	}
 	snap, _ := m.Snapshot(1)
-	if snap.Track == nil || snap.Track.ID != "yt:a" || len(snap.Queue) != 1 {
+	if snap.Track == nil || snap.Track.ID != "yt:intruder" || len(snap.Queue) != 0 {
 		t.Fatalf("room after stale pick: %+v", snap)
 	}
 }
@@ -420,6 +422,10 @@ func TestAutoplaySkipGate(t *testing.T) {
 	m := newTestManager(t)
 	ctx := context.Background()
 	mustPlay(t, m, 1, mkTrack("yt:a", 100))
+	// Autoplay is ON by default; only an explicit disable gates.
+	if _, err := m.SetAutoplay(1, false); err != nil {
+		t.Fatalf("SetAutoplay off: %v", err)
+	}
 	if _, _, err := m.AutoplaySkip(ctx, 1); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("autoplay_skip with autoplay off: %v", err)
 	}
@@ -429,8 +435,8 @@ func TestAutoplaySkipGate(t *testing.T) {
 	if _, err := m.SetLoop(1, 3); err != nil {
 		t.Fatalf("SetLoop: %v", err)
 	}
-	m.SetPicker(func(_ context.Context, last model.Track, exclude map[string]bool) (model.Track, error) {
-		if !exclude["yt:a"] {
+	m.SetPicker(func(_ context.Context, req PickRequest) (model.Track, error) {
+		if !req.Exclude["yt:a"] {
 			t.Errorf("skip picker exclude missing last")
 		}
 		return mkTrack("yt:skip-pick", 180), nil
@@ -444,7 +450,7 @@ func TestAutoplaySkipGate(t *testing.T) {
 		t.Fatalf("room after autoplay_skip: %+v", snap)
 	}
 	// No pick available: the mix is empty.
-	m.SetPicker(func(_ context.Context, _ model.Track, _ map[string]bool) (model.Track, error) {
+	m.SetPicker(func(_ context.Context, _ PickRequest) (model.Track, error) {
 		return model.Track{}, nil
 	})
 	if _, _, err := m.AutoplaySkip(ctx, 1); !errors.Is(err, ErrNoPick) {
@@ -469,9 +475,10 @@ func TestStopKeepsShuffleAndVolumePrunesDefaultRooms(t *testing.T) {
 	if err != nil || snap.Track != nil || len(snap.Queue) != 0 {
 		t.Fatalf("Stop: %+v %v", snap, err)
 	}
-	// Shuffle and volume survive the stop; loop/autoplay reset.
+	// Shuffle, volume and the autoplay preference survive the
+	// stop; loop resets.
 	rs := m.rooms[1]
-	if rs == nil || !rs.st.Shuffle || rs.st.Volume != 150 || rs.st.Autoplay || rs.st.Loop != 0 {
+	if rs == nil || !rs.st.Shuffle || rs.st.Volume != 150 || !rs.st.AutoplayOn() || rs.st.Loop != 0 {
 		t.Fatalf("room after stop: %+v", rs.st)
 	}
 	// Idempotent stop on an unknown chat: 200, empty snapshot.
@@ -479,17 +486,18 @@ func TestStopKeepsShuffleAndVolumePrunesDefaultRooms(t *testing.T) {
 	if err != nil || snap.ChatID != 99 {
 		t.Fatalf("Stop unknown: %+v %v", snap, err)
 	}
-	// A default room is dropped from the store on stop.
+	// A stopped room keeps its play history (the /previous
+	// source), so it is no longer default and is not pruned.
 	m2 := newTestManager(t)
 	mustPlay(t, m2, 5, mkTrack("yt:a", 100))
 	if _, err := m2.Stop(5); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if _, found, _ := m2.store.GetRoom(5); found {
-		t.Fatalf("default room was not pruned from the store")
+	if _, found, _ := m2.store.GetRoom(5); !found {
+		t.Fatalf("stopped room with play history was pruned from the store")
 	}
-	if m2.HasRoom(5) {
-		t.Fatalf("default room was not pruned from memory")
+	if _, prev, err := m2.Previous(5); err != nil || prev.ID != "yt:a" {
+		t.Fatalf("Previous after stop: %v %v", prev, err)
 	}
 }
 

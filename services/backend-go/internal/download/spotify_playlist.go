@@ -265,7 +265,7 @@ func (s *Service) handleSpotifyPlaylist(ctx context.Context, req uds.Request) (a
 	if !prefs.UseYouTube {
 		return nil, uds.NewHandlerError(uds.ErrEngineUnavailable, "Spotify audio comes from the YouTube ladder, which is disabled in your download preferences (use_youtube=false); no Spotify audio source is available")
 	}
-	return s.runJob(ctx, req, "download.spotify_playlist", url, body.Async, func(ctx context.Context, run *Run) (map[string]any, error) {
+	return s.runJob(ctx, req, "download.spotify_playlist", url, body.Async, func(ctx context.Context, run *Run, dest string) (map[string]any, error) {
 		tracks, truncated, err := s.resolveCollection(ctx, url)
 		if err != nil {
 			return nil, err
@@ -278,7 +278,7 @@ func (s *Service) handleSpotifyPlaylist(ctx context.Context, req uds.Request) (a
 			titles[i] = t.Artist + " - " + t.Title
 		}
 		run.SetTitles(titles)
-		dest := s.destDir()
+		dest = s.destDirFor(ctx)
 		var downloaded []string
 		var failed []any
 		for _, track := range tracks {

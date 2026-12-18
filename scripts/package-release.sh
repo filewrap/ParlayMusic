@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Parlay — build the 2-process engine in release mode and pack the
+# Parlay — build the unified stack in release mode and pack the
 # release tarball (FINAL-ARCHITECTURE.md).
 #
 # Output:  release/parlay-<VERSION>-linux-x86_64.tar.gz
 #          release/parlay-<VERSION>-linux-x86_64.tar.gz.sha256
 #          (SHA256SUMS also lives inside the tarball, at its root.)
 #
-# Staged: bin/parlay-core, bin/parlay-backend, lib/libtdjson.so.1.8.69,
+# Staged: bin/parlay-core, bin/parlay-backend, lib/libtdjson.so.1.8.72,
 # lib/libntgcalls.so (PATCHED Phase 5 build — see
 # patches/ntgcalls-opus-encoder/README.md; size-pinned below),
 # lib/libparlay_dsp.so (Phase 5 Rust DSP engine, rebuilt from
 # services/parlay-dsp sources in step 2b — never ship a stale .so:
 # a stale artifact fails exactly at EOS, after all audio played),
-# services/miniapp/dist (Phase 6 TypeScript Mini App bundle, built
-# in step 2c — the backend auto-searches services/miniapp/dist
-# under its working directory, which start.sh sets to the install
-# root), scripts/yt_dlp_worker.py (the yt-dlp daemon the
+# services/miniapp/dist (React Mini App bundle, 2D player + 3D
+# view, built in step 2c — the backend auto-searches
+# services/miniapp/dist under its working directory, which
+# start.sh sets to the install root), services/ml-python sources
+# (NeuroSync + Gate + Compass; its venv is created by install.sh,
+# never bundled), scripts/yt_dlp_worker.py (the yt-dlp daemon the
 # backend spawns at boot; its venv is created by install.sh, never
 # bundled), launchers, parlay.toml.example, .env.example, README,
 # INSTALL.md, VERSION.
@@ -127,39 +129,52 @@ if [ "${PARLAY_PACKAGE_SKIP_MINIAPP:-0}" = "1" ]; then
 else
   command -v node >/dev/null 2>&1 || fail "node is required to build the Mini App (services/miniapp/build.sh)"
   (cd services/miniapp && ./build.sh)
-  need_file services/miniapp/dist/app.js
+  need_file services/miniapp/dist/index.html
   mkdir -p "$STAGE/services/miniapp"
   cp -r services/miniapp/dist "$STAGE/services/miniapp/dist"
 fi
 
 # --- 3. Native voice libs (copy only — NEVER rebuild here) ------------------
 echo "==> native libs (copy only)"
-TDJSON_SRC="phase4/tdlib-src/build/libtdjson.so.1.8.69"
+TDJSON_SRC="phase4/tdlib-src/build/libtdjson.so.1.8.72"
 NTG_SRC="refs/ntgcalls/shared-output/lib/libntgcalls.so"
 DSP_SRC="$DSP_SO"
 need_file "$TDJSON_SRC"; need_file "$NTG_SRC"; need_file "$DSP_SRC"
-# Guard against accidental rebuilds / wrong files: sizes are pinned.
-[ "$(stat -c%s "$TDJSON_SRC")" = "50166944" ] || fail "$TDJSON_SRC has an unexpected size (expected 50166944 B)"
-# NTG size is the PATCHED Phase 5 build. The size varies with the
-# vendored clang revision, so TWO legitimate sizes are known:
-# 98,092,096 B (VPS rebuild 2026-11-05) and 98,123,704 B (sandbox
-# rebuild 2026-11-05). Both probe-verify: 3 ntg_opus_* symbols,
-# defaults 192000 bps / 20 ms, 256k/10ms round-trips. The stock 3.0.5
-# .so is 98,121,040 B — if this pin trips on the stock size, the
-# patch was never applied; rebuild with scripts/rebuild-ntgcalls.sh.
-# If a legitimate rebuild produces a NEW size, add it here (and in
-# patches/ntgcalls-opus-encoder/README.md) — never silently widen
-# the pin to accept any size.
-NTG_SIZE="$(stat -c%s "$NTG_SRC")"
-[ "$NTG_SIZE" = "98092096" ] || [ "$NTG_SIZE" = "98123704" ] || fail "$NTG_SRC has an unexpected size ($NTG_SIZE B; expected 98092096 or 98123704 B)"
-cp "$TDJSON_SRC" "$STAGE/lib/libtdjson.so.1.8.69"
+# File sizes vary with toolchain and are not evidence of an ABI.
+# CMake verifies the TDLib entry points; also require the expected
+# SONAME and the patched Opus API before staging.
+command -v readelf >/dev/null && command -v nm >/dev/null ||
+  fail "binutils (readelf and nm) are required to verify native libraries"
+td_dynamic="$(readelf -d "$TDJSON_SRC")"
+grep -Fq '[libtdjson.so.1.8.72]' <<< "$td_dynamic" ||
+  fail "wrong TDLib library (expected libtdjson.so.1.8.72 SONAME)"
+ntg_symbols="$(nm -D --defined-only "$NTG_SRC")"
+for symbol in ntg_opus_set_config ntg_opus_get_config ntg_opus_set_bitrate; do
+  grep -Eq "[[:space:]]${symbol}$" <<< "$ntg_symbols" ||
+    fail "patched ntgcalls library is missing $symbol; rebuild via scripts/fetch-deps.sh"
+done
+cp "$TDJSON_SRC" "$STAGE/lib/libtdjson.so.1.8.72"
 cp "$NTG_SRC" "$STAGE/lib/libntgcalls.so"
 cp "$DSP_SRC" "$STAGE/lib/libparlay_dsp.so"
+
+# --- 3b. ml-python sources (venv created by install.sh, never bundled) ----
+echo "==> ml-python sources"
+mkdir -p "$STAGE/services/ml-python"
+# Copy sources only: no .venv, __pycache__, data/, or model files.
+tar --exclude='.venv' --exclude='__pycache__' --exclude='data' \
+    --exclude='*.pyc' -cf - -C services/ml-python . \
+  | tar -xf - -C "$STAGE/services/ml-python"
+need_file "$STAGE/services/ml-python/main.py"
+need_file "$STAGE/services/ml-python/requirements.txt"
 
 # --- 4. yt-dlp worker (sources only — the venv is created by install.sh) --
 echo "==> yt-dlp worker"
 cp scripts/yt_dlp_worker.py "$STAGE/scripts/yt_dlp_worker.py"
 need_file "$STAGE/scripts/yt_dlp_worker.py"
+for helper in tdlib_login.py service-pid.py; do
+  cp "$ROOT/scripts/$helper" "$STAGE/scripts/$helper"
+  need_file "$STAGE/scripts/$helper"
+done
 
 # --- 5. Root files -----------------------------------------------------------
 echo "==> root files"
@@ -170,6 +185,9 @@ cp "$ROOT/.env.example" "$STAGE/.env.example"
 cp "$ROOT/parlay.toml.example" "$STAGE/parlay.toml.example"
 cp "$ROOT/README.md" "$STAGE/README.md"
 cp "$ROOT/INSTALL.md" "$STAGE/INSTALL.md"
+cp "$ROOT/CURRENT-STATE.md" "$STAGE/CURRENT-STATE.md"
+cp "$ROOT/ARCHITECTURE.md" "$STAGE/ARCHITECTURE.md"
+cp "$ROOT/COMMANDS.md" "$STAGE/COMMANDS.md"
 cp "$ROOT/VERSION" "$STAGE/VERSION"
 
 # --- 6. Runtime-link check (tarball layout: lib/ next to bin/) -----------
@@ -237,7 +255,7 @@ echo "==> checksums + pack"
 # --owner/--group: the sandbox files are root:nogroup; normalize to root:root
 # so extraction on a VPS (as root, or as a user who then chowns) is sane.
 tar --owner=0 --group=0 --numeric-owner -czf "$ARCHIVE" -C "$STAGE_PARENT" "$DIST"
-sha256sum "$ARCHIVE" > "$ARCHIVE_SHA"
+(cd "$RELEASE_DIR" && sha256sum "$(basename "$ARCHIVE")") > "$ARCHIVE_SHA"
 rm -rf "$STAGE_PARENT"
 
 # --- 9. Report ---------------------------------------------------------------
@@ -247,4 +265,4 @@ echo "Size:  $(du -h "$ARCHIVE" | cut -f1) ($(stat -c%s "$ARCHIVE") bytes)"
 echo "Files: $(tar tzf "$ARCHIVE" | wc -l)"
 echo "SHA256: $(cut -d' ' -f1 "$ARCHIVE_SHA")"
 echo "Top 10 largest files in the tarball:"
-tar -tzvf "$ARCHIVE" | awk '{print $3, $6}' | sort -rn | head -10
+tar -tzvf "$ARCHIVE" | awk '{print $3, $6}' | sort -rn | awk 'NR <= 10'

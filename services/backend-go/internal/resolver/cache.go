@@ -15,6 +15,8 @@
 package resolver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -31,6 +33,9 @@ type Cache struct {
 	st         *store.Store
 	now        func() time.Time
 	defaultTTL time.Duration
+	// maxEntries caps the bucket (janitor evicts expired first,
+	// then oldest CachedAt). <=0 = DefaultCacheMaxEntries.
+	maxEntries int
 }
 
 // NewCache builds a cache over st with the configured fallback TTL
@@ -38,7 +43,45 @@ type Cache struct {
 // "no TTL": entries are stored only when the URL carries its own
 // expire= signature.
 func NewCache(st *store.Store, defaultTTLSeconds int) *Cache {
-	return NewCacheWithClock(st, time.Duration(defaultTTLSeconds)*time.Second, time.Now)
+	ttl := time.Duration(defaultTTLSeconds) * time.Second
+	if ttl <= 0 {
+		// JioSaavn CDN URLs carry no expiry signature; with a
+		// zero fallback nothing was ever cached and every repeat
+		// play refetched (2026-12-12). 6h default; stale entries
+		// invalidate on bind failure and fall back to the ladder.
+		ttl = 6 * time.Hour
+	}
+	return NewCacheWithClock(st, ttl, time.Now)
+}
+
+// QueryKey is the persistent cache key for a free-text query:
+// normalized (lowercase, collapsed whitespace) + hashed.
+func QueryKey(query string) string {
+	norm := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	sum := sha256.Sum256([]byte(norm))
+	return "query:" + hex.EncodeToString(sum[:16])
+}
+
+// GetQuery returns the cached resolve result for a free-text query.
+func (c *Cache) GetQuery(query string) (model.Track, bool) {
+	return c.Get(QueryKey(query))
+}
+
+// PutQuery stores a resolve result under its query key (and the
+// track key) so a repeat play of the same words hits cache.
+func (c *Cache) PutQuery(query string, track model.Track) bool {
+	if !cacheableTrack(track) {
+		return false
+	}
+	now := c.now()
+	exp := ParseStreamExpiry(track.StreamURL, c.defaultTTL, now)
+	if !exp.After(now.Add(ExpiryMargin)) {
+		return false
+	}
+	_ = c.st.PutCacheEntry(QueryKey(query), store.CacheEntry{
+		Track: track, ExpiresAt: exp.Unix(), CachedAt: now.Unix(),
+	})
+	return c.Put(track)
 }
 
 // NewCacheWithClock builds a cache with an explicit clock (tests).
@@ -57,7 +100,12 @@ func (c *Cache) Get(key string) (model.Track, bool) {
 	if err != nil || !found {
 		return model.Track{}, false
 	}
-	if e.ExpiresAt <= c.now().Unix() {
+	if e.Negative {
+		return model.Track{}, false
+	}
+	// Expiry safety margin (deep-audit C3): a URL with <30s of
+	// signature life left must not reach bind/prefetch.
+	if e.ExpiresAt <= c.now().Add(ExpiryMargin).Unix() {
 		_ = c.st.DeleteCacheEntry(key)
 		return model.Track{}, false
 	}
@@ -75,7 +123,7 @@ func (c *Cache) Put(track model.Track) bool {
 	}
 	now := c.now()
 	exp := ParseStreamExpiry(track.StreamURL, c.defaultTTL, now)
-	if !exp.After(now) {
+	if !exp.After(now.Add(ExpiryMargin)) {
 		return false
 	}
 	err := c.st.PutCacheEntry(CacheKeyForTrack(track), store.CacheEntry{
@@ -88,6 +136,13 @@ func (c *Cache) Put(track model.Track) bool {
 
 // Delete drops the cache entry for key.
 func (c *Cache) Delete(key string) error { return c.st.DeleteCacheEntry(key) }
+
+// InvalidateTrack drops every entry for a track (track key +
+// query keys + any entry carrying the same dead stream URL).
+func (c *Cache) InvalidateTrack(track model.Track) {
+	_ = c.st.DeleteCacheEntry(CacheKeyForTrack(track))
+	_, _ = c.st.DeleteCacheEntriesForTrack(track.ID, track.StreamURL)
+}
 
 // cacheableTrack reports whether a resolved track may be cached:
 // it must carry a playable stream URL, must not be live, and must

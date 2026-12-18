@@ -3,9 +3,13 @@
 // the core's only durable store — see store.hpp).
 #include "store.hpp"
 
+#include <cerrno>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unistd.h>
+#include <vector>
 
 #include "json.hpp"
 
@@ -18,7 +22,9 @@ namespace parlay {
 //   sudoers, chats, users, bl_users, bl_chats (sets seeded from env
 //     + learned at runtime; the dispatcher gates on them per command)
 //   auth:<user_id> (sets: per-chat authorized users)
-//   shareblocked (set: reported share senders)
+//   shareblocked (set: reported share senders, legacy global),
+//   shareblockpair (set: "<reporter>:<reported>" pair blocks),
+//   sharehist (set: share log/feedback/report dedup history)
 //   maintenance, maint_reason (kv: owner maintenance mode + reason)
 //   logger_on (kv: log-channel mirroring toggle)
 //   call:<chat_id> (kv: active-call markers; keys("call:") counts
@@ -65,42 +71,69 @@ Store::Store(const Config& cfg) : cfg_(cfg) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     file_path_ = dir + "/state.json";
-    fileLoad();
+    if (ec || !fileLoad()) {
+        std::cerr << "[store] refusing to overwrite unreadable state: "
+                  << file_path_ << "\n";
+        backend_ = "unavailable";
+    }
     std::cout << "[store] backend=" << backend_ << " path=" << file_path_
               << "\n";
 }
 
-void Store::fileLoad() {
-    std::ifstream f(file_path_);
-    if (!f) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                        std::istreambuf_iterator<char>());
-    if (content.empty()) return;
-    Json root;
+bool Store::fileLoad() {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(file_path_, ec);
+    if (status.type() == std::filesystem::file_type::not_found) return true;
+    if (ec || !std::filesystem::is_regular_file(status)) return false;
     try {
-        root = Json::parse(content);
+        std::ifstream f(file_path_);
+        if (!f) return false;
+        std::string content((std::istreambuf_iterator<char>(f)),
+                            std::istreambuf_iterator<char>());
+        if (f.bad()) return false;
+        const auto root = Json::parse(content);
+        if (!root.isObject()) return false;
+        decltype(file_kv_) kvs;
+        decltype(file_sets_) sets;
+        decltype(file_hashes_) hashes;
+        if (const Json* kv = root.find("kv")) {
+            if (!kv->isObject()) return false;
+            for (const auto& [k, v] : kv->asObject()) {
+                if (!v.isString()) return false;
+                kvs[k] = v.asString();
+            }
+        }
+        if (const Json* all_sets = root.find("sets")) {
+            if (!all_sets->isObject()) return false;
+            for (const auto& [k, a] : all_sets->asObject()) {
+                if (!a.isArray()) return false;
+                for (const auto& el : a.asArray()) {
+                    if (!el.isString()) return false;
+                    sets[k].insert(el.asString());
+                }
+            }
+        }
+        if (const Json* all_hashes = root.find("hashes")) {
+            if (!all_hashes->isObject()) return false;
+            for (const auto& [k, h] : all_hashes->asObject()) {
+                if (!h.isObject()) return false;
+                for (const auto& [field, v] : h.asObject()) {
+                    if (!v.isString()) return false;
+                    hashes[k][field] = v.asString();
+                }
+            }
+        }
+        file_kv_.swap(kvs);
+        file_sets_.swap(sets);
+        file_hashes_.swap(hashes);
+        return true;
     } catch (...) {
-        std::cerr << "[store] state.json unparsable; starting empty\n";
-        return;
-    }
-    if (const Json* kv = root.find("kv")) {
-        for (const auto& [k, v] : kv->asObject()) file_kv_[k] = v.asString();
-    }
-    if (const Json* sets = root.find("sets")) {
-        for (const auto& [k, arr] : sets->asObject()) {
-            for (const auto& el : arr.asArray())
-                file_sets_[k].insert(el.asString());
-        }
-    }
-    if (const Json* hashes = root.find("hashes")) {
-        for (const auto& [k, h] : hashes->asObject()) {
-            for (const auto& [field, v] : h.asObject())
-                file_hashes_[k][field] = v.asString();
-        }
+        return false;
     }
 }
 
 void Store::fileSave() {
+    if (!ok()) return;
     Json kv = Json::objectOf({});
     for (auto& [k, v] : file_kv_) kv.set(k, Json(v));
     Json sets = Json::objectOf({});
@@ -117,17 +150,29 @@ void Store::fileSave() {
     }
     Json root = Json::objectOf(
         {{"kv", kv}, {"sets", sets}, {"hashes", hashes}});
-    std::string tmp = file_path_ + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) return;
-        f << root.dump();
+    const auto data = root.dump();
+    const auto pattern = file_path_ + ".tmp.XXXXXX";
+    std::vector<char> tmp(pattern.begin(), pattern.end());
+    tmp.push_back(0);
+    int fd = ::mkstemp(tmp.data());
+    if (fd < 0) {
+        std::cerr << "[store] cannot stage state.json (previous state kept)\n";
+        return;
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp, file_path_, ec);
-    if (ec)
-        std::cerr << "[store] state.json rename failed: " << ec.message()
-                  << "\n";
+    size_t offset = 0;
+    while (offset < data.size()) {
+        const auto n = ::write(fd, data.data() + offset, data.size() - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        offset += static_cast<size_t>(n);
+    }
+    bool ready = offset == data.size() && ::fsync(fd) == 0;
+    if (::close(fd) != 0) ready = false;
+
+    if (!ready || ::rename(tmp.data(), file_path_.c_str()) != 0) {
+        ::unlink(tmp.data());
+        std::cerr << "[store] cannot persist state.json (previous state kept)\n";
+    }
 }
 
 std::optional<std::string> Store::get(const std::string& key) {
@@ -147,6 +192,37 @@ void Store::del(const std::string& key) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     file_kv_.erase(key);
     fileSave();
+}
+
+void Store::setExpiring(const std::string& key, const std::string& value,
+                        int ttl_sec) {
+    int64_t exp = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count() +
+                  ttl_sec;
+    set(key, "exp:" + std::to_string(exp) + "\n" + value);
+}
+
+std::optional<std::string> Store::getExpiring(const std::string& key) {
+    auto raw = get(key);
+    if (!raw) return std::nullopt;
+    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+    if (raw->rfind("exp:", 0) == 0) {
+        size_t nl = raw->find('\n');
+        if (nl != std::string::npos) {
+            int64_t exp = 0;
+            try {
+                exp = std::stoll(raw->substr(4, nl - 4));
+            } catch (...) {
+                exp = 0;
+            }
+            if (exp > now) return raw->substr(nl + 1);
+        }
+    }
+    del(key);  // expired or legacy non-expiring entry
+    return std::nullopt;
 }
 
 std::set<std::string> Store::smembers(const std::string& key) {

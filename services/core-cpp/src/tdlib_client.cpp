@@ -1,14 +1,18 @@
-// tdlib_client.cpp — TDLib 1.8.69 JSON client, BUILD-TIME linked.
+// tdlib_client.cpp — TDLib 1.8.72 JSON client, BUILD-TIME linked.
 //
 // See tdlib_client.hpp. No runtime loading: the td_json_client_* entry points are
 // called directly (prototypes below, verified against
 // phase4/tdlib-src/td/telegram/td_json_client.h) and resolved by the
-// linker against phase4/tdlib-src/build/libtdjson.so.1.8.69. A missing
+// linker against phase4/tdlib-src/build/libtdjson.so.1.8.72. A missing
 // .so fails the link; a missing .so at runtime fails process start.
 // No network is touched until authorize() is called with real
 // credentials; merely creating the client and calling
 // getOption/setLogVerbosityLevel works fully offline.
 #include "tdlib_client.hpp"
+
+#include <iostream>
+
+#include "rich_message.hpp"  // rich sends + per-sender gate
 
 #include <algorithm>
 #include <chrono>
@@ -33,7 +37,7 @@ void td_set_log_verbosity_level(int verbosity_level);
 }
 
 #ifndef PARLAY_TDJSON_SONAME
-#define PARLAY_TDJSON_SONAME "libtdjson.so.1.8.69"
+#define PARLAY_TDJSON_SONAME "libtdjson.so.1.8.72"
 #endif
 
 std::string envStr(const char* name, const std::string& fallback = "") {
@@ -152,7 +156,10 @@ void TdLibClient::send(const std::string& json) {
 
 std::string TdLibClient::receive(double timeout_sec) {
     if (!client_) return "";
-    const char* r = td_json_client_receive(client_, timeout_sec);
+    std::lock_guard<std::mutex> lock(receive_mutex_);
+    if (!client_) return "";
+    const char* r = td_json_client_receive(
+        client_, std::min(timeout_sec, 0.25));
     return r ? std::string(r) : std::string();
 }
 
@@ -191,40 +198,51 @@ std::string TdLibClient::pump(double timeout_sec, bool* was_update) {
             }
         }
         if (was_update) *was_update = true;
-        last_update_ = parsed;
+        { std::lock_guard<std::mutex> lock(state_mutex_);
+          last_update_ = parsed; }
         return raw;
     }
     if (type && type->asString().rfind("update", 0) == 0) {
         if (was_update) *was_update = true;
+        std::lock_guard<std::mutex> lock(state_mutex_);
         last_update_ = parsed;
         pending_updates_.push(parsed);
+    } else if (const Json* ex = parsed.find("@extra")) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        pending_responses_[ex->asString()] = parsed;
     }
     return raw;
 }
 
 bool TdLibClient::pollUpdate(Json& out, double timeout_sec) {
-    if (!pending_updates_.empty()) {
+    auto take = [&]() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (pending_updates_.empty()) return false;
         out = pending_updates_.front();
         pending_updates_.pop();
         return true;
-    }
+    };
+    if (take()) return true;
     bool was_update = false;
     pump(timeout_sec, &was_update);
-    if (!pending_updates_.empty()) {
-        out = pending_updates_.front();
-        pending_updates_.pop();
-        return true;
-    }
-    return false;
+    return take();
 }
 
 Json TdLibClient::call(const Json& req_in, double timeout_sec) {
     if (!client_) return Json();
     Json req = req_in;
     std::string extra = "parlay-" + nowStamp() + "-" +
-                        std::to_string(next_extra_++);
+                        std::to_string(next_extra_.fetch_add(1));
     req.set("@extra", Json(extra));
     send(req.dump());
+    auto take_response = [&]() -> Json {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = pending_responses_.find(extra);
+        if (it == pending_responses_.end()) return Json();
+        Json r = it->second;
+        pending_responses_.erase(it);
+        return r;
+    };
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::duration<double>(timeout_sec);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -233,6 +251,7 @@ Json TdLibClient::call(const Json& req_in, double timeout_sec) {
                                           std::chrono::steady_clock::now())
                 .count();
         if (remaining <= 0) break;
+        if (Json ready = take_response(); !ready.isNull()) return ready;
         bool was_update = false;
         std::string raw = pump(std::min(remaining, 1.0), &was_update);
         if (raw.empty()) continue;
@@ -244,8 +263,11 @@ Json TdLibClient::call(const Json& req_in, double timeout_sec) {
             continue;
         }
         const Json* ex = parsed.find("@extra");
-        if (ex && ex->asString() == extra) return parsed;
-        // A response for another (concurrent) request: ignore.
+        if (ex && ex->asString() == extra) {
+            take_response();
+            return parsed;
+        }
+        // Another request's response: pump() stored it by @extra.
     }
     return Json();  // timeout: null
 }
@@ -295,7 +317,8 @@ bool TdLibClient::handleAuthState(const std::string& state,
     // Re-read env on every call: tests drive states by changing env
     // after construction, and a long-running process picks up creds
     // set between restarts the same way.
-    Params p = Params::fromEnvFor(kind_);
+    Params p = has_params_override_ ? params_override_
+                                    : Params::fromEnvFor(kind_);
     if (state == "authorizationStateWaitTdlibParameters") {
         if (!p.configured()) {
             error_out =
@@ -474,7 +497,7 @@ bool TdLibClient::handleAuthState(const std::string& state,
     }
     if (state == "authorizationStateReady") return true;
     // The one state this client cannot drive headless: an in-store
-    // Premium purchase. Everything else TDLib 1.8.69 can present is
+    // Premium purchase. Everything else TDLib 1.8.72 can present is
     // handled above; an unknown future state fails honestly.
     error_out = "not authorized: unsupported authorization state " + state +
                 " (authorizationStateWaitPremiumPurchase is an in-store "
@@ -569,8 +592,7 @@ bool TdLibClient::getMe(int64_t& id_out, std::string& username_out) {
         return false;
     }
     id_out = id->asInt();
-    const Json* username = resp.find("username");
-    username_out = username ? username->asString() : std::string();
+    username_out = usernameFromUserJson(resp);
     return true;
 }
 
@@ -692,8 +714,44 @@ Json localError(int64_t code, const std::string& message) {
 Json TdLibClient::sendMessage(int64_t chat_id, const std::string& text,
                               int64_t reply_to_message_id,
                               const std::string& parse_mode) {
+    // Rich first (DESIGN-UNIFY §4): plain text = Blocks (valid for
+    // bot AND assistant), HTML = Html source on the bot session
+    // only — the assistant path never emits richMessageSourceHtml
+    // (bots-only), it falls through to classic below. Markdown
+    // stays classic (richMessageSourceMarkdown is also bots-only
+    // and no production caller uses it). Rich failure logs and
+    // resends classic.
+    if (parse_mode.empty() || (parse_mode == "HTML" && isBot())) {
+        rich::RichMessage msg =
+            parse_mode.empty() ? rich::plainTextMessage(text)
+                               : rich::RichMessage::fromHtml(text);
+        std::string rerr;
+        Json content = msg.buildContentForSender(isBot(), &rerr);
+        if (!content.isNull()) {
+            Json req = Json::objectOf({
+                {"@type", Json("sendMessage")},
+                {"chat_id", Json(chat_id)},
+                {"input_message_content", content},
+            });
+            if (reply_to_message_id != 0) {
+                req.set("reply_to", Json::objectOf({
+                    {"@type", Json("inputMessageReplyToMessage")},
+                    {"message_id", Json(reply_to_message_id)},
+                }));
+            }
+            Json resp = call(req, 30.0);
+            if (!resp.isNull() && !isError(resp)) return resp;
+            std::cerr << "[rich] TdLibClient rich send failed in chat "
+                      << chat_id << ": "
+                      << (resp.isNull() ? "timeout" : errorMessage(resp))
+                      << "; resending classic\n";
+        }
+    }
     std::string err;
-    Json content = inputMessageText(text, parse_mode, err);
+    std::string classic_text =
+        parse_mode == "HTML" ? rich::downgradeRichHtmlForClassic(text)
+                             : text;
+    Json content = inputMessageText(classic_text, parse_mode, err);
     if (content.isNull()) return localError(400, err);
     Json req = Json::objectOf({
         {"@type", Json("sendMessage")},
@@ -709,6 +767,66 @@ Json TdLibClient::sendMessage(int64_t chat_id, const std::string& text,
     return call(req, 30.0);
 }
 
+int64_t TdLibClient::resolveSentMessageId(const Json& resp,
+                                          double timeout_sec,
+                                          std::string* error_out) {
+    const Json* id = resp.find("id");
+    if (!id) {
+        if (error_out) *error_out = "sendMessage: no id in response";
+        return -1;
+    }
+    int64_t temp_id = id->asInt();
+    const Json* sending = resp.find("sending_state");
+    if (!sending || sending->isNull()) return temp_id;  // already final
+    const Json* chat = resp.find("chat_id");
+    int64_t chat_id = chat ? chat->asInt() : 0;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::duration<double>(timeout_sec);
+    // Scan queued updates first, preserving order of unrelated ones;
+    // then pump until the send resolves or the deadline passes.
+    while (true) {
+        size_t queued = pending_updates_.size();
+        for (size_t i = 0; i < queued; ++i) {
+            Json upd = pending_updates_.front();
+            pending_updates_.pop();
+            const Json* type = upd.find("@type");
+            std::string t = type ? type->asString() : "";
+            const Json* old_id = upd.find("old_message_id");
+            bool ours = old_id && old_id->asInt() == temp_id &&
+                        (t == "updateMessageSendSucceeded" ||
+                         t == "updateMessageSendFailed");
+            if (!ours) {
+                pending_updates_.push(upd);
+                continue;
+            }
+            if (t == "updateMessageSendFailed") {
+                const Json* err = upd.find("error");
+                if (error_out)
+                    *error_out = "send failed: " +
+                                 (err ? errorMessage(*err)
+                                      : std::string("unknown"));
+                return -1;
+            }
+            const Json* msg = upd.find("message");
+            const Json* real = msg ? msg->find("id") : nullptr;
+            if (real) return real->asInt();
+            if (error_out)
+                *error_out = "send succeeded update without message id";
+            return -1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        bool was_update = false;
+        pump(0.5, &was_update);
+    }
+    // Still pending after the wait: the message may yet land, but
+    // its temporary id cannot be edited. Log loudly and return it
+    // so callers keep a handle instead of double-sending.
+    std::cerr << "[tg] send in chat " << chat_id
+              << " still pending after " << timeout_sec
+              << "s; returning temporary id " << temp_id << "\n";
+    return temp_id;
+}
+
 int64_t TdLibClient::sendMessageId(int64_t chat_id, const std::string& text,
                                    int64_t reply_to_message_id,
                                    const std::string& parse_mode,
@@ -722,19 +840,38 @@ int64_t TdLibClient::sendMessageId(int64_t chat_id, const std::string& text,
         if (error_out) *error_out = errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendMessage: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    return resolveSentMessageId(resp, 15.0, error_out);
 }
 
 Json TdLibClient::editMessage(int64_t chat_id, int64_t message_id,
                               const std::string& text,
                               const std::string& parse_mode) {
+    if (parse_mode.empty() || (parse_mode == "HTML" && isBot())) {
+        rich::RichMessage msg =
+            parse_mode.empty() ? rich::plainTextMessage(text)
+                               : rich::RichMessage::fromHtml(text);
+        std::string rerr;
+        Json content = msg.buildContentForSender(isBot(), &rerr);
+        if (!content.isNull()) {
+            Json req = Json::objectOf({
+                {"@type", Json("editMessageText")},
+                {"chat_id", Json(chat_id)},
+                {"message_id", Json(message_id)},
+                {"input_message_content", content},
+            });
+            Json resp = call(req, 30.0);
+            if (!resp.isNull() && !isError(resp)) return resp;
+            std::cerr << "[rich] TdLibClient rich edit failed in chat "
+                      << chat_id << ": "
+                      << (resp.isNull() ? "timeout" : errorMessage(resp))
+                      << "; retrying classic\n";
+        }
+    }
     std::string err;
-    Json content = inputMessageText(text, parse_mode, err);
+    std::string classic_text =
+        parse_mode == "HTML" ? rich::downgradeRichHtmlForClassic(text)
+                             : text;
+    Json content = inputMessageText(classic_text, parse_mode, err);
     if (content.isNull()) return localError(400, err);
     Json req = Json::objectOf({
         {"@type", Json("editMessageText")},
@@ -808,31 +945,108 @@ int64_t TdLibClient::sendPhotoId(int64_t chat_id, const std::string& photo,
         if (error_out) *error_out = errorMessage(resp);
         return -1;
     }
-    const Json* id = resp.find("id");
-    if (!id) {
-        if (error_out) *error_out = "sendPhoto: no id in response";
-        return -1;
-    }
-    return id->asInt();
+    return resolveSentMessageId(resp, 15.0, error_out);
 }
 
 // --- dual session ---------------------------------------------------------
 
 TdLibDualSession::TdLibDualSession()
-    : bot_(SessionKind::Bot), assistant_(SessionKind::Assistant) {}
+    : bot_(SessionKind::Bot), assistant_(SessionKind::Assistant) {
+    // Extra pool assistants from TD_ASSISTANT_SESSION_DIRS.
+    std::string dirs = envStr("TD_ASSISTANT_SESSION_DIRS");
+    size_t pos = 0;
+    while (pos <= dirs.size() &&
+           static_cast<int>(extra_assistants_.size()) < 9) {
+        size_t comma = dirs.find(',', pos);
+        std::string dir = dirs.substr(
+            pos, comma == std::string::npos ? std::string::npos
+                                            : comma - pos);
+        // Trim.
+        size_t b = dir.find_first_not_of(" \t");
+        size_t e = dir.find_last_not_of(" \t");
+        dir = (b == std::string::npos) ? "" : dir.substr(b, e - b + 1);
+        if (!dir.empty()) {
+            auto client =
+                std::make_unique<TdLibClient>(SessionKind::Assistant);
+            TdLibClient::Params p =
+                TdLibClient::Params::fromEnvFor(SessionKind::Assistant);
+            p.session_dir = dir;
+            // Pre-authorized dirs only: never drive phone/QR
+            // login for a pool member with the primary's creds.
+            p.phone.clear();
+            p.code.clear();
+            p.password.clear();
+            p.email.clear();
+            p.email_code.clear();
+            p.qr = false;
+            client->setParamsOverride(p);
+            extra_assistants_.push_back(std::move(client));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+}
+
+TdLibClient* TdLibDualSession::assistantById(const std::string& id) {
+    if (id.empty() || id == "assistant") return &assistant_;
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (id == assistantIdAt(static_cast<int>(i) + 1))
+            return extra_assistants_[i].get();
+    }
+    return nullptr;
+}
+
+std::vector<TdLibClient*> TdLibDualSession::assistants() {
+    std::vector<TdLibClient*> out{&assistant_};
+    for (auto& c : extra_assistants_) out.push_back(c.get());
+    return out;
+}
+
+int TdLibDualSession::authorizeExtraAssistants(double timeout_sec) {
+    int ok = 0;
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (extra_assistants_[i]->authorize(timeout_sec)) {
+            ++ok;
+        } else {
+            std::cerr << "parlay-core: WARNING: pool assistant "
+                      << assistantIdAt(static_cast<int>(i) + 1)
+                      << " not authorized: "
+                      << extra_assistants_[i]->lastError()
+                      << " (pre-authorized session dir required)\n";
+        }
+    }
+    return ok;
+}
 
 bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
                                   double timeout_sec) {
-    // Split the budget so neither session can starve the other: each
-    // half returns immediately when it already has a queued update.
-    double half = timeout_sec / 2.0;
-    if (bot_.pollUpdate(out, half)) {
+    int idx = -1;
+    return pollUpdate(out, from, idx, timeout_sec);
+}
+
+bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
+                                  int& assistant_index,
+                                  double timeout_sec) {
+    // Split the budget so no session starves another: each
+    // returns immediately when it already has a queued update.
+    int n = assistantCount();
+    double slice = timeout_sec / (n + 1);
+    if (bot_.pollUpdate(out, slice)) {
         from = SessionKind::Bot;
+        assistant_index = -1;
         return true;
     }
-    if (assistant_.pollUpdate(out, half)) {
+    if (assistant_.pollUpdate(out, slice)) {
         from = SessionKind::Assistant;
+        assistant_index = 0;
         return true;
+    }
+    for (size_t i = 0; i < extra_assistants_.size(); ++i) {
+        if (extra_assistants_[i]->pollUpdate(out, slice)) {
+            from = SessionKind::Assistant;
+            assistant_index = static_cast<int>(i) + 1;
+            return true;
+        }
     }
     return false;
 }
@@ -840,6 +1054,7 @@ bool TdLibDualSession::pollUpdate(Json& out, SessionKind& from,
 void TdLibDualSession::close(double timeout_sec) {
     bot_.close(timeout_sec);
     assistant_.close(timeout_sec);
+    for (auto& c : extra_assistants_) c->close(timeout_sec);
 }
 
 }  // namespace parlay

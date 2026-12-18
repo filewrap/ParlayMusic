@@ -242,8 +242,11 @@ func TestApplyDoesNotClobberLiveRoom(t *testing.T) {
 	if stored.FXPreset != "bass-boost" || stored.FXParams["gain"] != 6 {
 		t.Fatalf("store room fx after Pause = %q %v (fx clobbered by Manager persist)", stored.FXPreset, stored.FXParams)
 	}
-	if stored.Current == nil || stored.Current.ID != "yt:a" {
-		t.Fatalf("store room current after Pause = %+v (fx clobbered the live track)", stored.Current)
+	// One-list model: the live track is queue[0] (legacy
+	// Current is never written); it must survive the persist.
+	queue, err := st.GetQueue(-100)
+	if err != nil || !stored.Playing || len(queue) != 1 || queue[0].Track.ID != "yt:a" {
+		t.Fatalf("store room after Pause = %+v queue=%+v err=%v (fx clobbered the live track)", stored, queue, err)
 	}
 }
 
@@ -371,5 +374,45 @@ func TestApplyOriginalNoLiveFeed(t *testing.T) {
 	m := applyPayload(t, svc, "original", testInputFile(t), -100)
 	if m["applied"] != true || m["live_applied"] != false {
 		t.Fatalf("original no-live-feed response: %v", m)
+	}
+}
+
+func TestFXRefusalPreservesPreviousPreset(t *testing.T) {
+	svc, st, rooms := testService(t)
+	if _, err := rooms.SetFX(-101, "bass-boost", nil); err != nil {
+		t.Fatal(err)
+	}
+	in := testInputFile(t)
+	fv := &fakeVoice{err: errors.New("native refusal")}
+	svc.voice = fv
+	applyPayload(t, svc, "8d", in, -101)
+	if got, _, ok := rooms.FX(-101); !ok || got != "bass-boost" {
+		t.Fatalf("recorded %q after DSP refusal", got)
+	}
+	if _, err := rooms.SetSpeed(-101, 2); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]any{"chat_id": -101, "effect": "nightcore", "input_path": in})
+	_, err := svc.handleApply(t.Context(), uds.Request{Payload: payload})
+	var herr *uds.HandlerError
+	if !errors.As(err, &herr) || herr.Code != uds.ErrBadRequest {
+		t.Fatalf("combined rate refusal = %v", err)
+	}
+	if fv.calls != 1 {
+		t.Fatalf("out of range candidate reached live engine: calls=%d", fv.calls)
+	}
+	if got, _, _ := rooms.FX(-101); got != "bass-boost" {
+		t.Fatal("invalid preset persisted")
+	}
+	fv.err = nil
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ = json.Marshal(map[string]any{"chat_id": -101, "effect": "8d", "input_path": in})
+	if _, err = svc.handleApply(t.Context(), uds.Request{Payload: payload}); err == nil {
+		t.Fatal("expected persistent write failure")
+	}
+	if got, _, _ := rooms.FX(-101); got != "bass-boost" || fv.lastOpts.Effect != "bass-boost" || fv.calls != 3 {
+		t.Fatalf("failed update not rolled back: room=%q engine=%q calls=%d", got, fv.lastOpts.Effect, fv.calls)
 	}
 }

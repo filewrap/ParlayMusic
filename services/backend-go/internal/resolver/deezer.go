@@ -77,10 +77,10 @@ const deezerLegacyURLKey = "jo6aey6haid2Teih"
 // deezerBlowfishIV is the fixed Blowfish-CBC IV 00 01..07.
 var deezerBlowfishIV = []byte{0, 1, 2, 3, 4, 5, 6, 7}
 
-const (
-	deezerAPI     = "https://api.deezer.com"
-	deezerGWLight = "https://www.deezer.com/ajax/gw-light.php"
-)
+// deezerAPI is a var so collections tests can point it at httptest.
+var deezerAPI = "https://api.deezer.com"
+
+const deezerGWLight = "https://www.deezer.com/ajax/gw-light.php"
 
 var deezerURLRe = regexp.MustCompile(`(?:https?://(?:www\.)?deezer\.com/(?:[a-z]{2}/)?)(track|album|playlist|artist)/(\d+)`)
 
@@ -143,14 +143,19 @@ func (d *DeezerResolver) Resolve(ctx context.Context, query string) (Track, erro
 	if _, err := fmt.Sscanf(q, "%d", new(int64)); err == nil && !strings.ContainsAny(q, " \t") {
 		return d.resolveTrack(ctx, q)
 	}
-	tracks, err := d.Search(ctx, q, 1)
+	tracks, err := d.Search(ctx, q, 5)
 	if err != nil {
 		return Track{}, err
 	}
 	if len(tracks) == 0 {
 		return Track{}, engineUnavailable(SourceDeezer, "no Deezer results for %q", query)
 	}
-	return tracks[0], nil
+	best, _ := bestHit(q, tracks)
+	// Resolve the winner fully (ARL full-track URL when set).
+	if full, err := d.resolveTrack(ctx, best.ID); err == nil && full.StreamURL != "" {
+		return full, nil
+	}
+	return best, nil
 }
 
 // resolveTrack fetches public-API metadata; with an ARL it also

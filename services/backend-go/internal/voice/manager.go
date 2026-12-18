@@ -3,13 +3,15 @@ package voice
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +31,23 @@ import (
 // joinVideoChat(local_sdp) on the assistant session and returns
 // {remote_sdp, group_call_id}.
 type JoinFunc func(ctx context.Context, chatID int64, localSDP string) (remoteSDP string, groupCallID int64, err error)
+
+// LeaveFunc leaves the Telegram group call for one chat: the core
+// runs TDLib leaveGroupCall on the assistant session. Stopping
+// ntgcalls alone does NOT remove the assistant participant —
+// without this, /end silences audio but the assistant stays in VC.
+type LeaveFunc func(ctx context.Context, chatID int64, groupCallID int64) error
+
+// JoinAssistantFunc is JoinFunc routed to one named assistant
+// session in the core pool ("assistant", "assistant-2", ...).
+// When set it takes precedence over JoinFunc: rotation is then a
+// real session switch, not a label (TODO1-B, TgMusicBot
+// calls/playback.go tried-set + nextUntried).
+type JoinAssistantFunc func(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (remoteSDP string, groupCallID int64, err error)
+
+// LeaveAssistantFunc is LeaveFunc routed to the assistant that
+// joined the call.
+type LeaveAssistantFunc func(ctx context.Context, chatID int64, assistantID string, groupCallID int64) error
 
 // CallState is the lifecycle state of one chat's call.
 type CallState int
@@ -81,6 +100,12 @@ type Call struct {
 	// nil on a clean end of stream.
 	FeedEnded bool
 	FeedErr   error
+	// AssistantID is the pool assistant that joined this call.
+	AssistantID string
+	// VideoJoined: this call was joined with video enabled
+	// (is_my_video_enabled). A video track in an audio-only
+	// call rejoins instead of playing audio-only.
+	VideoJoined bool
 
 	feed *dspFeed
 }
@@ -97,27 +122,22 @@ var ErrNoFeed = errors.New("voice: no live feed in this chat")
 // the DSP frame feed for playback. It never calls TDLib and
 // never touches the UDS socket.
 //
-// Assistant rotation (queue-port Tier 2, item 13) — the seam, not
-// the full plumbing: the Manager holds a registry of assistant
-// accounts and Join rotates through the healthy ones, evicting
-// the one a Rotate-class error names. Today the registry holds
-// exactly ONE assistant ("assistant") — the C++ core runs
-// joinVideoChat on its single shared assistant TDLib session
-// (dispatcher.cpp: "the shared assistant session"), and the
-// JoinFunc carries no assistant id, so every attempt reaches
-// that same session. A second assistant becomes real only with
-// core-side work: one TDLib client (session dir) per assistant
-// plus an assistant id on the UDS JoinRequest so the core can
-// route the join to the right session. Until that lands,
-// registering a second assistant here changes nothing at the
-// core, and a Rotate-class error with one assistant ends the
-// join with "no healthy assistant available" — honest, and the
-// eviction lasts for the process lifetime (a restart gives a
-// clean slate). Do not present the registry as multi-assistant
-// support until the core routing exists.
+// Assistant pool (TODO1-B): up to MaxAssistants named sessions
+// ("assistant" primary + "assistant-2".."assistant-10" from
+// TD_ASSISTANT_SESSION_DIRS in the core). Per-chat assignment is
+// sticky, Join walks a tried-set on Rotate errors, evictions
+// expire (EvictTTL / flood-derived), and JoinAssistantFunc
+// carries the assistant id over UDS so the core runs
+// joinVideoChat on that session. Without JoinAssistantFunc the
+// legacy JoinFunc path still works with the single assistant.
 type Manager struct {
-	client *Client
-	join   JoinFunc
+	client         *Client
+	join           JoinFunc
+	joinAssistant  JoinAssistantFunc
+	createCall     func(chatID int64) (string, error) // test seam
+	leave          LeaveFunc
+	leaveAssistant LeaveAssistantFunc
+	now            func() time.Time
 
 	// dspEngine is the parlay-dsp engine the feeds decode with,
 	// installed by SetDSP (main.go, from dsp.New()). A nil engine
@@ -133,6 +153,7 @@ type Manager struct {
 	// on a join in progress.
 	assistantMu sync.Mutex
 	assistants  []Assistant
+	assignments map[int64]string
 
 	// joining tracks chats with a Join call in flight, guarded
 	// by joiningMu. Join is retried in a loop now (up to
@@ -146,7 +167,13 @@ type Manager struct {
 	// so a join that just succeeded answers with its group
 	// call id instead of "in progress".
 	joiningMu sync.Mutex
-	joining   map[int64]bool
+	joining   map[int64]*joinCall
+
+	// videoMu guards joinVideo (pending join-video intent) and
+	// camera (pending camera file per chat) — video.go.
+	videoMu   sync.Mutex
+	joinVideo map[int64]bool
+	camera    map[int64]cameraSpec
 
 	// preJoinHook, when set, runs before CreateCall on every
 	// Join (after the already-connected / already-in-progress
@@ -168,6 +195,12 @@ type Manager struct {
 	connectionChangeHandlers []ConnectionChangeFunc
 	feedEndHandlers          []func(chatID int64, err error)
 	transitionHandlers       []func(chatID int64, trackID string)
+	// musicBindHook runs before a music stream binds (live
+	// voice arbiter preempt; see capture.go SetMusicBindHook).
+	musicBindHook func(chatID int64)
+	// callStopHook runs when a call record is stopped (live
+	// voice disengages so its session never outlives the call).
+	callStopHook func(chatID int64)
 }
 
 // Assistant is one assistant account in the rotation registry
@@ -176,9 +209,12 @@ type Manager struct {
 // error named this account and it is out of rotation until the
 // backend restarts. EvictReason is the error that evicted it.
 type Assistant struct {
-	ID          string
-	Evicted     bool
-	EvictReason string
+	ID           string
+	Evicted      bool
+	EvictReason  string
+	EvictedUntil time.Time
+	LastUsed     time.Time
+	Joins        int64
 }
 
 // singleAssistantID is the id of the one assistant Parlay has
@@ -192,14 +228,19 @@ const singleAssistantID = "assistant"
 // an explicit error instead of pretending to join.
 func NewManager(client *Client, join JoinFunc) *Manager {
 	m := &Manager{
-		client:     client,
-		join:       join,
-		calls:      make(map[int64]*Call),
-		assistants: []Assistant{{ID: singleAssistantID}},
-		joining:    map[int64]bool{},
+		client:      client,
+		join:        join,
+		calls:       make(map[int64]*Call),
+		assistants:  []Assistant{{ID: singleAssistantID}},
+		assignments: map[int64]string{},
+		joining:     map[int64]*joinCall{},
+		now:         time.Now,
 	}
 	// ntgcalls callbacks arrive on library threads and must not
 	// block, so the Manager's own dispatch runs in a goroutine.
+	if client == nil {
+		return m
+	}
 	client.OnStreamEnd(func(chatID int64, streamType StreamType, device StreamDevice) {
 		go m.dispatchStreamEnd(chatID, streamType, device)
 	})
@@ -209,81 +250,16 @@ func NewManager(client *Client, join JoinFunc) *Manager {
 	return m
 }
 
-// RegisterAssistant adds id to the rotation registry, if it is
-// not already there. It is the seam for N assistants — but
-// registering a second id changes nothing until the core routes
-// joins per assistant (see the Manager doc): the JoinFunc
-// carries no assistant id today, so every attempt still reaches
-// the single shared session.
-func (m *Manager) RegisterAssistant(id string) {
-	if strings.TrimSpace(id) == "" {
-		return
-	}
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for _, a := range m.assistants {
-		if a.ID == id {
-			return
-		}
-	}
-	m.assistants = append(m.assistants, Assistant{ID: id})
-}
+// SetLeaveFunc wires the TDLib leaveGroupCall half (main.go, via
+// the UDS LeaveRequest). Without it Stop can only tear down
+// ntgcalls and the assistant participant stays in the call.
+func (m *Manager) SetLeaveFunc(f LeaveFunc) { m.leave = f }
 
-// CurrentAssistantID returns the first non-evicted assistant's
-// id, or "" when every assistant is evicted.
-func (m *Manager) CurrentAssistantID() string {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for _, a := range m.assistants {
-		if !a.Evicted {
-			return a.ID
-		}
-	}
-	return ""
-}
+// SetJoinAssistantFunc wires pool-routed joins (main.go via UDS).
+func (m *Manager) SetJoinAssistantFunc(f JoinAssistantFunc) { m.joinAssistant = f }
 
-// HealthyAssistants returns the ids of the non-evicted
-// assistants, in registry order.
-func (m *Manager) HealthyAssistants() []string {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	var out []string
-	for _, a := range m.assistants {
-		if !a.Evicted {
-			out = append(out, a.ID)
-		}
-	}
-	return out
-}
-
-// EvictAssistant marks id evicted with reason, out of rotation
-// until the backend restarts. It is a no-op for an unknown id.
-// It returns whether an entry was actually evicted.
-func (m *Manager) EvictAssistant(id, reason string) bool {
-	m.assistantMu.Lock()
-	defer m.assistantMu.Unlock()
-	for i := range m.assistants {
-		if m.assistants[i].ID == id && !m.assistants[i].Evicted {
-			m.assistants[i].Evicted = true
-			m.assistants[i].EvictReason = reason
-			log.Printf("voice: assistant %q evicted: %s", id, reason)
-			return true
-		}
-	}
-	return false
-}
-
-// EvictCurrentAssistant evicts the first healthy assistant and
-// returns its id, or "" when none is healthy. The join path
-// calls this on a Rotate-class error (item 13).
-func (m *Manager) EvictCurrentAssistant(reason string) string {
-	id := m.CurrentAssistantID()
-	if id == "" {
-		return ""
-	}
-	m.EvictAssistant(id, reason)
-	return id
-}
+// SetLeaveAssistantFunc wires pool-routed leaves (main.go via UDS).
+func (m *Manager) SetLeaveAssistantFunc(f LeaveAssistantFunc) { m.leaveAssistant = f }
 
 // SetPreJoinHook installs fn, run before CreateCall on every
 // Join (see the preJoinHook field). A nil fn clears the hook.
@@ -431,50 +407,75 @@ func (m *Manager) Join(ctx context.Context, chatID int64) (int64, error) {
 	}
 	m.mu.Unlock()
 
-	// One Join per chat at a time (see the joining field): a
-	// second caller gets "already in progress" instead of
-	// starting a parallel handshake.
+	// Join coalescing (deep-audit V1): a second concurrent Join
+	// for the same chat waits for the first handshake and shares
+	// its result instead of erroring "already in progress" --
+	// vc.play under the chat lock and radio/livevoice outside it
+	// legitimately race here.
 	m.joiningMu.Lock()
-	if m.joining[chatID] {
+	if jc, ok := m.joining[chatID]; ok {
 		m.joiningMu.Unlock()
-		return 0, fmt.Errorf("voice: join chat %d: join already in progress", chatID)
+		select {
+		case <-jc.done:
+			return jc.groupCallID, jc.err
+		case <-ctx.Done():
+			return 0, fmt.Errorf("voice: join chat %d: %w", chatID, ctx.Err())
+		}
 	}
-	m.joining[chatID] = true
+	jc := &joinCall{done: make(chan struct{})}
+	m.joining[chatID] = jc
 	m.joiningMu.Unlock()
 	defer func() {
 		m.joiningMu.Lock()
 		delete(m.joining, chatID)
 		m.joiningMu.Unlock()
+		close(jc.done)
 	}()
+	finish := func(id int64, err error) (int64, error) {
+		jc.groupCallID, jc.err = id, err
+		return id, err
+	}
 
+	// Tried-set failover (TgMusicBot playback.go): Rotate errors
+	// evict that assistant (TTL) and try the next untried one,
+	// across the whole pool; Retryable errors retry the same
+	// assistant within MaxAttempts; Fatal/Unknown return at once.
+	tried := map[string]bool{}
+	retryable := 0
 	var lastErr error
-	for attempt := 1; attempt <= MaxAttempts; attempt++ {
-		groupCallID, err := m.joinOnce(ctx, chatID)
+	for {
+		assistantID := m.pickAssistant(chatID, tried)
+		if assistantID == "" {
+			if lastErr != nil {
+				return finish(0, fmt.Errorf("voice: join chat %d: no healthy assistant available: %w", chatID, lastErr))
+			}
+			return finish(0, fmt.Errorf("voice: join chat %d: no healthy assistant available", chatID))
+		}
+		groupCallID, err := m.joinOnce(ctx, chatID, assistantID)
 		if err == nil {
-			return groupCallID, nil
+			m.noteAssistantUsed(assistantID)
+			return finish(groupCallID, nil)
 		}
 		lastErr = err
-		if attempt == MaxAttempts {
-			break
-		}
 		switch Classify(err) {
 		case ClassFatal, ClassUnknown:
-			return 0, err
+			return finish(0, err)
 		case ClassRotate:
-			evicted := m.EvictCurrentAssistant(err.Error())
-			if m.CurrentAssistantID() == "" {
-				return 0, fmt.Errorf("voice: join chat %d: assistant %q evicted (%s); no healthy assistant available: %w", chatID, evicted, err.Error(), err)
-			}
-			log.Printf("voice: join chat %d: attempt %d failed (%v); rotating to assistant %q", chatID, attempt, err, m.CurrentAssistantID())
+			tried[assistantID] = true
+			m.EvictAssistant(assistantID, err.Error(), evictTTLFor(err))
+			log.Printf("voice: join chat %d: assistant %q rotate-evicted (%v); trying next untried", chatID, assistantID, err)
 		case ClassRetryable:
+			retryable++
+			if retryable >= MaxAttempts {
+				return finish(0, fmt.Errorf("voice: join chat %d: failed after %d attempts: %w", chatID, MaxAttempts, lastErr))
+			}
 			delay := RetryDelay(err)
-			log.Printf("voice: join chat %d: attempt %d failed (%v); retrying in %s", chatID, attempt, err, delay)
+			log.Printf("voice: join chat %d: attempt failed (%v); retrying same assistant %q in %s", chatID, err, assistantID, delay)
 			if !sleepCtx(ctx, delay) {
-				return 0, lastErr
+				return finish(0, lastErr)
 			}
 		}
 	}
-	return 0, fmt.Errorf("voice: join chat %d: failed after %d attempts: %w", chatID, MaxAttempts, lastErr)
 }
 
 // sleepCtx sleeps d, or returns false early when ctx is done. A
@@ -498,9 +499,9 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // FailedStage / FailedReason on any stage failure. Callers must
 // have run Join's prologue (already-connected / already-in-progress
 // checks) — joinOnce does not repeat them.
-func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
+func (m *Manager) joinOnce(ctx context.Context, chatID int64, assistantID string) (int64, error) {
 	m.mu.Lock()
-	call := &Call{ChatID: chatID, State: StateCreated}
+	call := &Call{ChatID: chatID, State: StateCreated, AssistantID: assistantID}
 	m.calls[chatID] = call
 	hook := m.preJoinHook
 	m.mu.Unlock()
@@ -531,7 +532,11 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return fail("create_call", fmt.Errorf("context done before create_call: %w", err))
 	}
-	localSDP, err := m.client.CreateCall(chatID)
+	createCall := m.createCall
+	if createCall == nil {
+		createCall = m.client.CreateCall
+	}
+	localSDP, err := createCall(chatID)
 	if err != nil {
 		return fail("create_call", err)
 	}
@@ -541,11 +546,17 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	call.State = StateJoining
 	m.mu.Unlock()
 
-	if m.join == nil {
+	if m.join == nil && m.joinAssistant == nil {
 		return fail("join", errors.New("no JoinFunc configured: the voice package never calls TDLib itself; Wave 2 must wire Join to the UDS JoinRequest"))
 	}
-	log.Printf("voice: invoking JoinFunc for chat %d", chatID)
-	remoteSDP, groupCallID, err := m.join(ctx, chatID, localSDP)
+	log.Printf("voice: invoking JoinFunc for chat %d via assistant %q", chatID, assistantID)
+	var remoteSDP string
+	var groupCallID int64
+	if m.joinAssistant != nil {
+		remoteSDP, groupCallID, err = m.joinAssistant(ctx, chatID, assistantID, localSDP, m.JoinVideoWanted(chatID))
+	} else {
+		remoteSDP, groupCallID, err = m.join(ctx, chatID, localSDP)
+	}
 	if err != nil {
 		log.Printf("voice: JoinFunc returned error for chat %d: %v", chatID, err)
 		return fail("join", err)
@@ -573,6 +584,7 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 	call.RemoteSDP = remoteSDP
 	call.GroupCallID = groupCallID
 	call.State = StateConnected
+	call.VideoJoined = m.JoinVideoWanted(chatID)
 	m.mu.Unlock()
 	return groupCallID, nil
 }
@@ -594,10 +606,24 @@ func (m *Manager) joinOnce(ctx context.Context, chatID int64) (int64, error) {
 // now ends the track (the feed error advances the room), it does
 // not silently reconnect.
 func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts dsp.Options) error {
+	return m.PlayAt(ctx, chatID, source, opts, 0)
+}
+
+// PlayAt is Play starting at startSec seconds into the track —
+// the seek path. The source is always opened from byte 0 so the
+// container header/moov is intact for probe; the DSP seeks to
+// startSec inside the complete file. (The old Range byte-offset
+// feed handed the probe a headerless MP4 slice: "probe failed:
+// end of stream", and the killed old feed made the song repeat
+// from the start — 2026-12-12.)
+func (m *Manager) PlayAt(ctx context.Context, chatID int64, source string, opts dsp.Options, startSec int64) error {
 	if strings.TrimSpace(source) == "" {
 		return fmt.Errorf("voice: play chat %d: empty audio source", chatID)
 	}
-	r, err := openSource(ctx, source)
+	if startSec > 0 {
+		opts.StartSec = float64(startSec)
+	}
+	r, err := openSourceAt(ctx, source, 0)
 	if err != nil {
 		return fmt.Errorf("voice: play chat %d: %w", chatID, err)
 	}
@@ -612,13 +638,7 @@ func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts ds
 // fetched (the body streams; a non-2xx status is an error), any
 // other path is opened as a local file.
 //
-// A YouTube signed URL 403s for a few seconds after it is issued —
-// the videoplayback edge's signature check lags the player API's
-// response. The play path opens the URL 2-4s after resolve (the join
-// handshake runs first), so the first attempt can still land inside
-// the window. A 403 is therefore retried with a 2s backoff (up to
-// 4 retries, ~8s worst case; the URL is valid for hours) before
-// surfacing as an error.
+// Access denials are terminal. Do not replay a request to get past them.
 //
 // The returned body is validated before the DSP ever sees it
 // (queue-port Tier 2, item 15 — the streaming twin of the
@@ -629,39 +649,283 @@ func (m *Manager) Play(ctx context.Context, chatID int64, source string, opts ds
 // No real media format starts with those bytes (MP3 "ID3"/0xFF,
 // FLAC "fLaC", OGG "OggS", WebM 0x1A, MP4 box size + "ftyp",
 // WAV "RIFF").
+// Persistent audio cache: spooled files survive in the data dir
+// keyed by CDN host+path (signature query ignored). Repeat play
+// opens the cached file directly — no refetch (2026-12-12).
+func audioCacheDir() string {
+	if d := os.Getenv("PARLAY_AUDIO_CACHE_DIR"); d != "" {
+		return d
+	}
+	if _, err := os.Stat("/data"); err == nil {
+		return "/data/audio-cache"
+	}
+	return filepath.Join(os.TempDir(), "parlay-audio-cache")
+}
+
+func audioCachePath(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(audioCacheKeyMaterial(u)))
+	return filepath.Join(audioCacheDir(), hex.EncodeToString(sum[:16]))
+}
+
+func persistAudioCache(source, spoolPath string) {
+	dst := audioCachePath(source)
+	if dst == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	in, err := os.Open(spoolPath)
+	if err != nil {
+		return
+	}
+	defer in.Close()
+	// Unique tmp per persist: concurrent persists of one key
+	// used to race on the shared dst.tmp (C4).
+	out, err := os.CreateTemp(filepath.Dir(dst), ".persist-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := out.Name()
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if !audioCacheValid(tmp) {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err == nil {
+		pruneAudioCache(false)
+		if st, serr := os.Stat(dst); serr == nil {
+			log.Printf("cache store: audio %s %d bytes", streamURLShort(source), st.Size())
+		}
+	}
+}
+
+// openHLS streams an HLS playlist: variant selection, then
+// segments concatenated in order (live playlists re-polled).
+type hlsReader struct {
+	base   string
+	segs   []string
+	seen   map[string]bool
+	cur    io.ReadCloser // accessed only by the Read goroutine
+	live   bool
+	ctx context.Context
+	cancel context.CancelFunc
+}
+
+func fetchPlaylist(ctx context.Context, url string) (string, error) {
+	resp, err := getMedia(ctx, url, 0)
+	if err != nil { return "", err }
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("hls playlist HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return string(b), err
+}
+
+func parseHLS(body, base string) (variant string, segs []string, live bool) {
+	live = !strings.Contains(body, "#EXT-X-ENDLIST")
+	lines := strings.Split(body, "\n")
+	for i, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "#EXT-X-STREAM-INF") && i+1 < len(lines) {
+			variant = resolveHLSURL(base, strings.TrimSpace(lines[i+1]))
+		}
+		if ln != "" && !strings.HasPrefix(ln, "#") {
+			segs = append(segs, resolveHLSURL(base, ln))
+		}
+	}
+	return variant, segs, live
+}
+
+func resolveHLSURL(base, ref string) string {
+	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		return ref
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ref
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	return u.ResolveReference(r).String()
+}
+
+func openHLS(ctx context.Context, source string) (io.ReadCloser, error) {
+	body, err := fetchPlaylist(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	variant, segs, live := parseHLS(body, source)
+	if variant != "" {
+		body, err = fetchPlaylist(ctx, variant)
+		if err != nil {
+			return nil, err
+		}
+		_, segs, live = parseHLS(body, variant)
+		source = variant
+	}
+	if len(segs) == 0 {
+		return nil, fmt.Errorf("hls: no segments in %s", streamURLShort(source))
+	}
+	log.Printf("voice: hls %s %d segments live=%v", streamURLShort(source), len(segs), live)
+	// Initial handshake observes ctx; subsequent playback belongs to this reader.
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return &hlsReader{base: source, segs: segs, seen: map[string]bool{}, live: live, ctx: life, cancel: cancel}, nil
+}
+
+func (h *hlsReader) Read(p []byte) (int, error) {
+	for {
+		if h.ctx.Err() != nil {
+			return 0, io.ErrClosedPipe
+		}
+		if h.cur == nil {
+			if len(h.segs) == 0 {
+				if !h.live {
+					return 0, io.EOF
+				}
+				select { case <-h.ctx.Done(): return 0,io.ErrClosedPipe; case <-time.After(2*time.Second): }
+				body, err := fetchPlaylist(h.ctx, h.base)
+				if err != nil {
+					return 0, err
+				}
+				_, segs, live := parseHLS(body, h.base)
+				h.live = live
+				window := make(map[string]bool, len(segs))
+				for _, segment := range segs {
+					if !h.seen[segment] { h.segs = append(h.segs, segment) }
+					window[segment] = h.seen[segment]
+				}
+				h.seen = window
+				continue
+			}
+			seg := h.segs[0]
+			h.segs = h.segs[1:]
+			h.seen[seg] = true
+			resp, err := getMedia(h.ctx, seg, 0)
+			if err != nil {
+				return 0, err
+			}
+			if resp.StatusCode != 200 {
+				_ = resp.Body.Close()
+				continue
+			}
+			h.cur = resp.Body
+		}
+		n, err := h.cur.Read(p)
+		if err == io.EOF {
+			_ = h.cur.Close()
+			h.cur = nil
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
+func (h *hlsReader) Close() error {
+	h.cancel() // also unblocks reads and closes an in-flight response body
+	return nil
+}
+
+// WarmAudioCache downloads a stream URL into the persistent audio
+// cache in background (autoplay prefetch while current plays).
+func WarmAudioCache(source string) {
+	if allowedMediaURL(source) != nil { return }
+	cp := audioCachePath(source)
+	if cp != "" && audioCacheValid(cp) {
+		return
+	}
+	if cp != "" && !claimWarm(cp) {
+		return // duplicate warm already in flight
+	}
+	go func() {
+		if cp != "" {
+			defer releaseWarm(cp)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		resp, err := getMedia(ctx, source, 0)
+		if err != nil { return }
+		defer resp.Body.Close()
+		tmp, err := os.CreateTemp("", "parlay-warm-*")
+		if err != nil {
+			return
+		}
+		defer os.Remove(tmp.Name())
+		if _, err := io.Copy(tmp, resp.Body); err != nil {
+			_ = tmp.Close()
+			return
+		}
+		_ = tmp.Close()
+		persistAudioCache(source, tmp.Name())
+		log.Printf("cache warm: %s prefetched", streamURLShort(source))
+	}()
+}
+
 func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
+	return openSourceAt(ctx, source, 0)
+}
+
+func openSourceAt(ctx context.Context, source string, offsetBytes int64) (io.ReadCloser, error) {
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		var resp *http.Response
-		for attempt := 0; ; attempt++ {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-			if err != nil {
-				return nil, fmt.Errorf("open stream URL: %w", err)
+		if err:=allowedMediaURL(source); err!=nil { return nil,err }
+		if strings.Contains(strings.ToLower(source), ".m3u8") {
+			hls, herr := openHLS(ctx, source)
+			if herr != nil {
+				return nil, herr
 			}
-			resp, err = http.DefaultClient.Do(req)
-			if err != nil {
-				return nil, fmt.Errorf("open stream URL: %w", err)
-			}
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return validateMediaStream(resp.Body, source)
-			}
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusForbidden || attempt >= 4 {
-				log.Printf("voice: open stream URL: HTTP %d (%s)", resp.StatusCode, streamURLShort(source))
-				return nil, fmt.Errorf("open stream URL: HTTP %d", resp.StatusCode)
-			}
-			log.Printf("voice: open stream URL: HTTP 403 on fresh signed URL, retry %d/4 in 2s", attempt+1)
-			select {
-			case <-ctx.Done():
-				return nil, fmt.Errorf("open stream URL: %w", ctx.Err())
-			case <-time.After(2 * time.Second):
+			return validateMediaStream(ctx, hls, source, nil)
+		}
+		if cp := audioCachePath(source); cp != "" {
+			if st, err := os.Stat(cp); err == nil && st.Size() > 0 {
+				if !audioCacheValid(cp) {
+					_ = os.Remove(cp) // corrupt entry: refetch
+				} else if f, ferr := os.Open(cp); ferr == nil {
+					log.Printf("cache hit: audio %s %d bytes, no refetch", streamURLShort(source), st.Size())
+					return validateMediaStream(ctx, f, source, nil)
+				}
 			}
 		}
+		// The body must outlive the vc.play request deadline: playback
+		// streams for minutes after the handler returns. Detach from
+		// the request context (own 10m cap); the returned reader's
+		// Close cancels it.
+		spoolCtx, spoolCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		resp, err := getMedia(spoolCtx, source, offsetBytes)
+		if err != nil { spoolCancel(); return nil, err }
+		r, err := validateMediaStream(ctx, resp.Body, source, spoolCancel)
+		if err == nil && offsetBytes == 0 && resp.StatusCode == 200 && resp.ContentLength > 0 {
+			if seekable, ok := r.(readSeekCloser); ok {
+				return &sizedReader{seekable, resp.ContentLength}, nil
+			}
+		}
+		return r, err
 	}
 	f, err := os.Open(source)
 	if err != nil {
 		return nil, fmt.Errorf("open audio file: %w", err)
 	}
-	return validateMediaStream(f, source)
+	return validateMediaStream(ctx, f, source, nil)
 }
 
 // validateMediaStream peeks the first byte of r and rejects an
@@ -670,7 +934,7 @@ func openSource(ctx context.Context, source string) (io.ReadCloser, error) {
 // is replayed: the returned reader yields the whole stream from
 // the start, so the DSP reads exactly what it would have read.
 // The caller owns the returned ReadCloser; on error r is closed.
-func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) {
+func validateMediaStream(ctx context.Context, r io.ReadCloser, source string, cancel context.CancelFunc) (io.ReadCloser, error) {
 	display := source
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
 		display = streamURLShort(source)
@@ -679,6 +943,9 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 	// capability for local files instead of hiding it behind a plain
 	// bufio.Reader.
 	if seeker, ok := r.(io.ReadSeeker); ok {
+		if cancel != nil {
+			defer cancel()
+		}
 		var first [1]byte
 		if _, err := seeker.Read(first[:]); err != nil {
 			_ = r.Close()
@@ -695,20 +962,25 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 			_ = r.Close()
 			return nil, fmt.Errorf("open stream: rewind: %w", err)
 		}
-		return struct {
-			io.ReadSeeker
-			io.Closer
-		}{seeker, r}, nil
+		return r, nil
 	}
 
-	// HTTP bodies are forward-only. Spool them to a temporary file so
-	// WebM/Opus and MP4 probes can seek without making the decoder consume
-	// an already-buffered prefix. The request context still controls body
-	// reads, so a stalled source remains bounded by the caller's deadline.
+	// HTTP bodies are forward-only. Spool progressively to a temp
+	// file: a background goroutine downloads while the DSP reads
+	// what has landed. Playback starts after an initial buffer
+	// instead of after the whole track — a 66MB hires NetEase file
+	// spooling whole blew the 30s vc.play deadline (2026-12-11).
+	// Seek within downloaded bytes is instant; seek past them (MP4
+	// moov probe) waits for the download to reach there.
 	br := bufio.NewReader(r)
+	head, _ := br.Peek(12)
+	isMP4 := len(head) >= 8 && string(head[4:8]) == "ftyp"
 	b, err := br.Peek(1)
 	if err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		if err == io.EOF {
 			return nil, fmt.Errorf("open stream: empty response (0 bytes) for %s", display)
 		}
@@ -716,27 +988,215 @@ func validateMediaStream(r io.ReadCloser, source string) (io.ReadCloser, error) 
 	}
 	if err := validateMediaFirstByte(b[0], display); err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, err
 	}
 	tmp, err := os.CreateTemp("", "parlay-audio-*")
 	if err != nil {
 		_ = r.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, fmt.Errorf("open stream: create seekable spool: %w", err)
 	}
-	path := tmp.Name()
-	if _, err := io.Copy(tmp, br); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(path)
-		_ = r.Close()
+	pf := &progressiveAudioFile{file: tmp, path: tmp.Name(), body: r, cancel: cancel}
+	pf.cond = sync.NewCond(&pf.mu)
+	go pf.download(br)
+	// Initial buffer: enough for probe + first frames. Detached
+	// 120s deadline: the caller's ctx (30s advance budget) killed
+	// autoplay binds mid-spool ("spool media: context deadline
+	// exceeded", assistant left VC — 2026-12-12).
+	spoolCtx, spoolCancel2 := context.WithTimeout(context.WithoutCancel(ctx), 120*time.Second)
+	defer spoolCancel2()
+	if err := pf.waitDownloaded(spoolCtx, initialSpoolBytes); err != nil {
+		_ = pf.Close()
 		return nil, fmt.Errorf("open stream: spool media: %w", err)
 	}
-	_ = r.Close()
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("open stream: rewind seekable spool: %w", err)
+	if isMP4 {
+		// MP4/M4A (JioSaavn _320.mp4): symphonia isomp4 probe
+		// seeks for moov, often at EOF; feeding it a still-
+		// growing stream fails probe ("stream is not seekable")
+		// before first frame (live 2026-12-11). Spool the whole
+		// file first — CDN is fast, deadline is 120s — then the
+		// DSP feeder pushes from disk and probe seeks freely.
+		if err := pf.waitDownloaded(spoolCtx, 1<<62); err != nil {
+			_ = pf.Close()
+			return nil, fmt.Errorf("open stream: spool mp4: %w", err)
+		}
+		log.Printf("voice: mp4 spool complete %s %d bytes", display, pf.downloadedBytes())
+		go persistAudioCache(source, pf.path)
 	}
-	return &temporaryAudioFile{File: tmp, path: path}, nil
+	log.Printf("voice: progressive spool %s buffered %d bytes, download continues", display, pf.downloadedBytes())
+	return pf, nil
+}
+
+const initialSpoolBytes = 512 << 10
+
+// progressiveAudioFile is a growing temp file fed by a background
+// download. Read blocks at the download frontier until more bytes
+// land or the download ends; Close cancels the download and removes
+// the file once the writer exits.
+type progressiveAudioFile struct {
+	file   *os.File
+	path   string
+	body   io.ReadCloser
+	cancel context.CancelFunc
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	downloaded int64
+	done       bool
+	dlErr      error
+	pos        int64
+	closed     bool
+}
+
+func (f *progressiveAudioFile) download(br *bufio.Reader) {
+	buf := make([]byte, 64<<10)
+	var err error
+	for {
+		var n int
+		n, err = br.Read(buf)
+		if n > 0 {
+			if _, werr := f.file.Write(buf[:n]); werr != nil {
+				err = werr
+				break
+			}
+			f.mu.Lock()
+			f.downloaded += int64(n)
+			f.cond.Broadcast()
+			f.mu.Unlock()
+		}
+		if err != nil {
+			break
+		}
+	}
+	_ = f.body.Close()
+	f.mu.Lock()
+	f.done = true
+	if err != io.EOF {
+		f.dlErr = err
+	}
+	closed := f.closed
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	if closed {
+		_ = f.file.Close()
+		_ = os.Remove(f.path)
+	}
+}
+
+func (f *progressiveAudioFile) downloadedBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.downloaded
+}
+
+// waitDownloaded blocks until at least n bytes landed, the download
+// finished, or ctx ends.
+func (f *progressiveAudioFile) waitDownloaded(ctx context.Context, n int64) error {
+	done := make(chan error, 1)
+	go func() {
+		f.mu.Lock()
+		for f.downloaded < n && !f.done {
+			f.cond.Wait()
+		}
+		err := f.dlErr
+		got := f.downloaded
+		f.mu.Unlock()
+		if got == 0 && err != nil {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
+}
+
+func (f *progressiveAudioFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	for f.pos >= f.downloaded && !f.done && !f.closed {
+		f.cond.Wait()
+	}
+	if f.closed {
+		f.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if f.pos >= f.downloaded {
+		err := f.dlErr
+		f.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	avail := f.downloaded - f.pos
+	if int64(len(p)) > avail {
+		p = p[:avail]
+	}
+	pos := f.pos
+	f.mu.Unlock()
+	n, err := f.file.ReadAt(p, pos)
+	f.mu.Lock()
+	f.pos += int64(n)
+	f.mu.Unlock()
+	if err == io.EOF && n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+func (f *progressiveAudioFile) Seek(offset int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var target int64
+	switch whence {
+	case io.SeekStart:
+		target = offset
+	case io.SeekCurrent:
+		target = f.pos + offset
+	case io.SeekEnd:
+		for !f.done && !f.closed {
+			f.cond.Wait()
+		}
+		target = f.downloaded + offset
+	default:
+		return 0, fmt.Errorf("seek: invalid whence %d", whence)
+	}
+	if target < 0 {
+		return 0, fmt.Errorf("seek: negative position %d", target)
+	}
+	f.pos = target
+	return target, nil
+}
+
+func (f *progressiveAudioFile) Close() error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return nil
+	}
+	f.closed = true
+	done := f.done
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	if f.cancel != nil {
+		f.cancel()
+	}
+	_ = f.body.Close()
+	if done {
+		_ = f.file.Close()
+		_ = os.Remove(f.path)
+	}
+	// If still downloading, download() removes the file on exit.
+	return nil
 }
 
 func validateMediaFirstByte(first byte, display string) error {
@@ -767,10 +1227,8 @@ func (f *temporaryAudioFile) Close() error {
 // itag/ip query params that identify the signed format.
 func streamURLShort(source string) string {
 	u, err := url.Parse(source)
-	if err != nil {
-		return source[:min(len(source), 80)]
-	}
-	return fmt.Sprintf("%s itag=%s ip=%s", u.Host, u.Query().Get("itag"), u.Query().Get("ip"))
+	if err != nil { return "media source" }
+	return u.Hostname()
 }
 
 // PlayStream starts playback of a pre-buffered stream (the
@@ -834,20 +1292,31 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	}
 	engine := m.dspEngine
 	oldFeed := call.feed
-	call.feed = nil
-	call.FeedEnded = false
-	call.FeedErr = nil
 	m.mu.Unlock()
-
-	// Stop the previous track's feed outside the manager lock: the
-	// feed's pump goroutine must never block on this lock.
-	if oldFeed != nil {
-		oldFeed.Stop()
-	}
+	// Prove-then-swap (2026-12-12): the old feed keeps playing
+	// until the new stream has produced its first real frame.
+	// Stopping the old feed first meant a failed seek/bind killed
+	// playback and the advance path restarted the song from the
+	// beginning. On any failure below before the swap, the old
+	// feed is untouched.
+	// Live-voice arbiter preempt: music taking the output
+	// pauses the AI producer before this bind pushes frames,
+	// so the two producers never interleave into the external
+	// source. No-op when no live session is engaged.
+	m.runMusicBindHook(chatID)
 	if engine == nil {
 		return fmt.Errorf("voice: play stream chat %d: %w", chatID, dsp.ErrUnavailable)
 	}
-	if err := m.client.SetExternalAudioSource(chatID); err != nil {
+	// Camera leg (/vplay): when a camera file is pending for
+	// this chat, bind microphone + camera together; otherwise
+	// bind microphone only, which also clears any camera left
+	// from a previous video track. A camera bind failure fails
+	// the stream honestly — never audio-only for a video track.
+	var camera *VideoDescription
+	if spec, ok := m.cameraFor(chatID); ok {
+		camera = cameraDescription(spec)
+	}
+	if err := m.client.SetExternalAudioAndCameraSource(chatID, camera); err != nil {
 		// Hot-swap failure (queue-port Tier 2, item 12): this
 		// IS the hot-swap — startStream already swaps the
 		// source inside the live call instead of leaving and
@@ -862,9 +1331,8 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 		// track; marked failed, hasLiveCall goes false and
 		// the advance path ends the session, and a fresh
 		// /play rejoins — the rejoin leg of the hot-swap
-		// rule. There is no video flag in Parlay (audio-only
-		// external source), so no video-flag rejoin case
-		// exists.
+		// rule. The video-flag rejoin case lives in
+		// EnsureVideoCall (video.go), before the bind.
 		m.mu.Lock()
 		if current, ok := m.calls[chatID]; ok && current == call {
 			current.State = StateFailed
@@ -875,10 +1343,52 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 		log.Printf("voice: play stream chat %d: set external audio source failed (%v); call marked failed", chatID, err)
 		return fmt.Errorf("voice: play stream chat %d: set external audio source: %w", chatID, err)
 	}
+	sourceRate := sourceAverage(r, ctx)
 	stream, err := engine.OpenStream(ctx, r, opts)
 	if err != nil {
 		return fmt.Errorf("voice: play stream chat %d: open DSP stream: %w", chatID, err)
 	}
+	// Pre-pull the first frame (bounded): probe/seek failure
+	// surfaces here, old feed still playing.
+	type frameRes struct {
+		frame      []byte
+		transition bool
+		err        error
+	}
+	resCh := make(chan frameRes, 1)
+	go func() {
+		f, tr, ferr := stream.ReadFrame()
+		resCh <- frameRes{f, tr, ferr}
+	}()
+	var first frameRes
+	select {
+	case first = <-resCh:
+		if ctx.Err() != nil {
+			_ = stream.Close()
+			return ctx.Err()
+		}
+	case <-ctx.Done():
+		_ = stream.Close()
+		return ctx.Err()
+	case <-time.After(20 * time.Second):
+		_ = stream.Close()
+		return fmt.Errorf("voice: play stream chat %d: first frame timeout", chatID)
+	}
+	if first.err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("voice: play stream chat %d: first frame: %w", chatID, first.err)
+	}
+	// New stream proven: now stop the old feed and swap.
+	if oldFeed != nil {
+		oldFeed.Stop()
+	}
+	m.mu.Lock()
+	if current, ok := m.calls[chatID]; ok && current == call {
+		call.FeedEnded = false
+		call.FeedErr = nil
+	}
+	m.mu.Unlock()
+	stream = &prefixStream{Stream: stream, frame: first.frame, transition: first.transition}
 	feed, err := startDSPFeed(ctx, m.client, chatID, stream, func(feedErr error) {
 		m.onFeedEnd(chatID, feedErr)
 	}, func(trackID string) {
@@ -891,6 +1401,9 @@ func (m *Manager) startStream(ctx context.Context, chatID int64, r io.ReadCloser
 	m.mu.Lock()
 	// The call may have been stopped while the feed was starting.
 	if current, ok := m.calls[chatID]; ok && current == call && current.State == StateConnected {
+		feed.mu.Lock()
+		feed.sourceAvgBPS = sourceRate
+		feed.mu.Unlock()
 		call.feed = feed
 	} else {
 		m.mu.Unlock()
@@ -1063,15 +1576,55 @@ func (m *Manager) Stop(chatID int64) error {
 	}
 	feed := call.feed
 	call.feed = nil
+	groupCallID := call.GroupCallID
+	assistantID := call.AssistantID
 	delete(m.calls, chatID)
 	m.mu.Unlock()
+	m.runCallStopHook(chatID)
+	m.SetCameraFile(chatID, "", 0)
+	m.SetJoinVideoWanted(chatID, false)
 	if feed != nil {
 		feed.Stop()
 	}
+	var stopErr error
 	if err := m.client.Stop(chatID); err != nil {
-		return fmt.Errorf("voice: stop chat %d: %w", chatID, err)
+		stopErr = fmt.Errorf("voice: stop chat %d: %w", chatID, err)
 	}
-	return nil
+	// Leave the Telegram group call itself: ntgcalls Stop only
+	// kills the media leg, the assistant participant remains
+	// joined until TDLib leaveGroupCall runs in the core.
+	if m.leave != nil || m.leaveAssistant != nil {
+		// Leave ASYNC: the core may be blocked waiting for this
+		// vc.stop response, so a synchronous LeaveRequest back
+		// into the core deadlocked for the full deadline and
+		// blocked the next /play (2026-12-12). Feed and media
+		// leg are already stopped above; only the participant
+		// leave trails. Guard: if a new call joined meanwhile,
+		// do not leave it.
+		leave, leaveAssistant := m.leave, m.leaveAssistant
+		go func() {
+			if _, ok := m.Get(chatID); ok {
+				log.Printf("voice: skip leave chat %d, new call already joined", chatID)
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			var lerr error
+			if leaveAssistant != nil {
+				lerr = leaveAssistant(ctx, chatID, assistantID, groupCallID)
+			} else {
+				lerr = leave(ctx, chatID, groupCallID)
+			}
+			if err := lerr; err != nil {
+				log.Printf("voice: leave group call chat %d (group_call_id %d): %v", chatID, groupCallID, err)
+			} else {
+				log.Printf("voice: left group call chat %d (group_call_id %d)", chatID, groupCallID)
+			}
+		}()
+	} else {
+		log.Printf("voice: WARNING no LeaveFunc wired; assistant stays in VC chat %d", chatID)
+	}
+	return stopErr
 }
 
 // Get returns a copy of the call record for chatID, if one exists.

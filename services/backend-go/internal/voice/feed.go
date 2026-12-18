@@ -96,15 +96,22 @@ type dspFeed struct {
 	paused   bool
 	resumeCh chan struct{}
 
-	mu         sync.Mutex
-	framesSent int64
-	lastErr    error
+	mu           sync.Mutex
+	framesSent   int64
+	bytesSent    int64
+	sourceAvgBPS int64
+	lastFrameAt  time.Time
+	sampleRate   float64
+	sampleAt     time.Time
+	sampleBytes  int64
+	lastErr      error
 
 	// nextTrackID is the track id LoadNext recorded for the
 	// pending next slot, or "" when none is loaded. It is the
 	// id onTransition fires with.
-	nextMu      sync.Mutex
-	nextTrackID string
+	nextMu        sync.Mutex
+	nextTrackID   string
+	nextSourceBPS int64
 }
 
 // WaitForFrames waits until the feed has successfully pushed at least one
@@ -138,6 +145,25 @@ func (f *dspFeed) WaitForFrames(ctx context.Context) error {
 	}
 }
 
+// prefixStream replays one pre-pulled frame before delegating:
+// prove-then-swap pulls the new stream's first frame while the
+// old feed still plays, then the feed pump must send that exact
+// frame first, not lose it.
+type prefixStream struct {
+	dsp.Stream
+	frame      []byte
+	transition bool
+	done       bool
+}
+
+func (s *prefixStream) ReadFrame() ([]byte, bool, error) {
+	if !s.done {
+		s.done = true
+		return s.frame, s.transition, nil
+	}
+	return s.Stream.ReadFrame()
+}
+
 // startDSPFeed starts the pump for stream and returns the feed.
 // onEOF is invoked exactly once when the decode stream ends: with
 // nil on a clean end of stream (track finished), or with the exact
@@ -151,7 +177,11 @@ func startDSPFeed(ctx context.Context, sink FrameSink, chatID int64, stream dsp.
 	if stream == nil {
 		return nil, errors.New("voice: dsp feed: nil DSP stream")
 	}
-	feedCtx, cancel := context.WithCancel(ctx)
+	// Detach from the caller's ctx: vc.play's handler ctx is
+	// cancelled when the handler returns, which killed the pump
+	// after exactly one frame — Now Playing card, silence in VC
+	// (2026-12-11). The feed lives until Stop/EOF, not the request.
+	feedCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	feed := &dspFeed{
 		sink:         sink,
 		chatID:       chatID,
@@ -173,8 +203,7 @@ func startDSPFeed(ctx context.Context, sink FrameSink, chatID int64, stream dsp.
 // it sends the next frame immediately instead of bursting.
 func (f *dspFeed) pump(onEOF func(error)) {
 	defer close(f.done)
-	start := time.Now()
-	var frameIndex int64
+	deadline := time.Now()
 	for {
 		// Pause gate: while paused, stop pulling frames (see
 		// the pauseGate field comment) instead of sending.
@@ -188,6 +217,7 @@ func (f *dspFeed) pump(onEOF func(error)) {
 			}
 			select {
 			case <-ch:
+				deadline = time.Now()
 			case <-f.ctx.Done():
 				return
 			}
@@ -209,13 +239,33 @@ func (f *dspFeed) pump(onEOF func(error)) {
 			}
 			return
 		}
-		deadline := start.Add(time.Duration(frameIndex) * FrameDuration)
-		if wait := time.Until(deadline); wait > 0 {
-			select {
-			case <-time.After(wait):
-			case <-f.ctx.Done():
+		// Pause can land while ReadFrame or the timer is waiting. Keep
+		// the pending frame, and never pay back time spent paused.
+		for {
+			if f.ctx.Err() != nil {
 				return
 			}
+			f.pauseMu.Lock()
+			paused, resumed := f.paused, f.resumeCh
+			f.pauseMu.Unlock()
+			if paused {
+				select {
+				case <-resumed:
+					deadline = time.Now()
+					continue
+				case <-f.ctx.Done():
+					return
+				}
+			}
+			if wait := time.Until(deadline); wait > 0 {
+				select {
+				case <-time.After(wait):
+					continue
+				case <-f.ctx.Done():
+					return
+				}
+			}
+			break
 		}
 		if err := f.sink.SendFrame(f.chatID, frame); err != nil {
 			feedErr := fmt.Errorf("voice: dsp feed: SendFrame: %w", err)
@@ -227,12 +277,28 @@ func (f *dspFeed) pump(onEOF func(error)) {
 		}
 		f.mu.Lock()
 		f.framesSent++
+		f.bytesSent += int64(len(frame))
+		now := time.Now()
+		f.lastFrameAt = now
+		if f.sampleAt.IsZero() {
+			f.sampleAt, f.sampleBytes = now, f.bytesSent
+		} else if dt := now.Sub(f.sampleAt); dt >= time.Second {
+			f.sampleRate = float64(f.bytesSent-f.sampleBytes) / dt.Seconds()
+			f.sampleAt, f.sampleBytes = now, f.bytesSent
+		}
 		framesSent := f.framesSent
 		f.mu.Unlock()
 		if framesSent == 1 {
 			log.Printf("voice: dsp feed chat %d sent first PCM frame (%d bytes)", f.chatID, len(frame))
 		}
-		frameIndex++
+		if framesSent%1000 == 0 {
+			log.Printf("voice: dsp feed chat %d frames sent %d (%.0fs audio)", f.chatID, framesSent, float64(framesSent)/100)
+		}
+		now = time.Now()
+		if now.Sub(deadline) >= FrameDuration {
+			deadline = now // decoder or sink stalled; do not burst to catch up
+		}
+		deadline = deadline.Add(FrameDuration)
 		if transition {
 			f.fireTransition()
 		}
@@ -248,6 +314,10 @@ func (f *dspFeed) fireTransition() {
 	f.nextMu.Lock()
 	trackID := f.nextTrackID
 	f.nextTrackID = ""
+	f.mu.Lock()
+	f.sourceAvgBPS = f.nextSourceBPS
+	f.nextSourceBPS = 0
+	f.mu.Unlock()
 	f.nextMu.Unlock()
 	if trackID == "" || f.onTransition == nil {
 		return
@@ -275,17 +345,16 @@ func (f *dspFeed) LoadNext(r io.ReadCloser, opts dsp.Options, trackID string) er
 		return errors.New("voice: dsp feed: LoadNext with empty track id")
 	}
 	f.nextMu.Lock()
+	defer f.nextMu.Unlock()
 	if f.nextTrackID != "" {
-		f.nextMu.Unlock()
 		return errors.New("voice: dsp feed: next slot already loaded")
 	}
-	f.nextMu.Unlock()
+	nextRate := sourceAverage(r, context.Background())
 	if err := f.stream.LoadNext(r, opts); err != nil {
 		return fmt.Errorf("voice: dsp feed: LoadNext: %w", err)
 	}
-	f.nextMu.Lock()
 	f.nextTrackID = trackID
-	f.nextMu.Unlock()
+	f.nextSourceBPS = nextRate
 	return nil
 }
 

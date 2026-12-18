@@ -1,11 +1,11 @@
 // tdlib_test.cpp — offline smoke test for the TDLib JSON client.
 // NO network to Telegram DCs, NO credentials.
 // Proves the JSON pipe is real by capturing REAL TDLib responses:
-//   1. td_execute getOption("version") -> optionValueString "1.8.69"
+//   1. td_execute getOption("version") -> optionValueString "1.8.72"
 //   2. getChat with no auth -> a real TDLib error object (401)
 //   3. authorize() with no credentials -> false + "not authorized: no
 //      credentials" (honest stop, no fake join)
-//   4. (Phase 5 scope update, A10) Every TDLib 1.8.69 authorization
+//   4. (Phase 5 scope update, A10) Every TDLib 1.8.72 authorization
 //      state is driven from env or fails honestly: phone / QR / code /
 //      password / email / email code / registration / other-device
 //      confirmation, plus premium-purchase + unknown states failing
@@ -40,7 +40,7 @@
 // Build (TDLib is linked at build time now — no -ldl needed):
 //   g++ -std=c++20 -Wall -Wextra -Wpedantic -I src tests/tdlib_test.cpp
 //     src/tdlib_client.cpp src/json.cpp src/config.cpp src/toml.cpp
-//     /home/hatch/workspace/parlay/phase4/tdlib-src/build/libtdjson.so.1.8.69
+//     /home/hatch/workspace/parlay/phase4/tdlib-src/build/libtdjson.so.1.8.72
 //     -Wl,-rpath,/home/hatch/workspace/parlay/phase4/tdlib-src/build
 //     -o /tmp/tdlib_test
 #include <cstdio>
@@ -165,7 +165,7 @@ int main() {
     // makeVoiceCall / TdLibVoiceCall no longer exist.
     // 5. Real ntgcalls offer: deleted with voice_call.cpp
     // (Phase 2). The core never touches ntgcalls any more.
-    // 6. Auth states (Phase 5 scope update, A10): every TDLib 1.8.69
+    // 6. Auth states (Phase 5 scope update, A10): every TDLib 1.8.72
     //    authorization state is driven from env or fails honestly.
     //    handleAuthState is exercised directly per state (the deeper
     //    states need a live DC round-trip to reach through authorize(),
@@ -436,7 +436,7 @@ int main() {
             CHECK(bot.available() && bot.isBot() &&
                       bot.kind() == parlay::SessionKind::Bot,
                   "bot client: available, isBot");
-            CHECK(bot.libPath() == "libtdjson.so.1.8.69",
+            CHECK(bot.libPath() == "libtdjson.so.1.8.72",
                   "bot client libPath is the linked SONAME");
             parlay::TdLibClient asst;
             CHECK(asst.available() && !asst.isBot() &&
@@ -488,12 +488,14 @@ int main() {
             setenv("BOT_TOKEN", kDummyToken.c_str(), 1);
         }
 
-        // 9e. authorize() end to end, offline, dummy well-formed
-        // token: TDLib sends the token check and waits for a DC
-        // answer that cannot arrive here, so authorize() returns
-        // false after the timeout, still in WaitPhoneNumber — the
-        // exact offline outcome, never a fake success. The bot
-        // session dir is created mode 0700 by setTdlibParameters.
+        // 9e. authorize() end to end, dummy well-formed token:
+        // offline, TDLib waits for a DC answer that cannot arrive
+        // and authorize() times out in WaitPhoneNumber; with
+        // network, the DC answers first and the dummy API_ID /
+        // token is rejected (e.g. API_ID_INVALID) in the same
+        // state. Either way: false, still WaitPhoneNumber, a
+        // named error — never a fake success. The bot session
+        // dir is created mode 0700 by setTdlibParameters.
         {
             setenv("TD_BOT_SESSION_DIR", "/tmp/tdlib-bot-auth-test", 1);
             parlay::TdLibClient bot(parlay::SessionKind::Bot);
@@ -506,10 +508,13 @@ int main() {
             CHECK(!ok &&
                       bot.authState() ==
                           "authorizationStateWaitPhoneNumber" &&
-                      bot.lastError().find("authorization timed out") !=
-                          std::string::npos,
+                      (bot.lastError().find("authorization timed out") !=
+                           std::string::npos ||
+                       bot.lastError().find("auth request failed") !=
+                           std::string::npos),
                   "bot authorize() with a dummy token fails honestly: "
-                  "timeout in WaitPhoneNumber, no fake success");
+                  "timeout or DC rejection in WaitPhoneNumber, no fake "
+                  "success");
             std::error_code ec;
             auto perms = std::filesystem::status(
                              "/tmp/tdlib-bot-auth-test", ec)
@@ -662,6 +667,24 @@ int main() {
                   b2->find("data") != nullptr,
               "copy serialisation: callback button beside it is "
               "unchanged");
+    }
+
+    // resolveSentMessageId: final response id passes through; a
+    // response with no id fails honestly. (The pending ->
+    // updateMessageSendSucceeded leg needs a live session; it is
+    // proven on the VPS by /ping editing its placeholder.)
+    {
+        parlay::TdLibClient c;
+        std::string err;
+        parlay::Json final_resp = parlay::Json::parse(
+            "{\"@type\":\"message\",\"id\":123456789,\"chat_id\":42,"
+            "\"sending_state\":null}");
+        CHECK(c.resolveSentMessageId(final_resp, 1.0, &err) == 123456789,
+              "resolveSentMessageId: final id returned as-is");
+        parlay::Json no_id = parlay::Json::parse("{\"@type\":\"message\"}");
+        CHECK(c.resolveSentMessageId(no_id, 1.0, &err) == -1 &&
+                  !err.empty(),
+              "resolveSentMessageId: missing id fails with error");
     }
 
     std::cout << (failures == 0 ? "ALL PASS" : "FAILURES") << ": " << failures

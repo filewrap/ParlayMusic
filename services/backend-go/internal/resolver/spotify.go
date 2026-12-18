@@ -48,27 +48,8 @@ func (s *SpotifyResolver) Source() Source { return SourceSpotify }
 // (open.spotify.com/<kind>/<id>) or URI (spotify:<kind>:<id>),
 // or "".
 func ExtractSpotifyID(input string) string {
-	q := strings.TrimSpace(input)
-	if strings.HasPrefix(q, "spotify:") {
-		parts := strings.Split(q, ":")
-		if len(parts) == 3 && parts[2] != "" {
-			return parts[2]
-		}
-		return ""
-	}
-	u, err := url.Parse(q)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	if !strings.HasSuffix(strings.ToLower(u.Host), "spotify.com") {
-		return ""
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) >= 2 && parts[1] != "" {
-		id := strings.Split(parts[1], "?")[0]
-		return id
-	}
-	return ""
+	_, id := spotifyKindID(input)
+	return id
 }
 
 // spotifyCreds returns (id, secret) or the honest missing-creds error.
@@ -140,6 +121,16 @@ func (s *SpotifyResolver) clientToken(ctx context.Context) (string, error) {
 // bare track id. Returns metadata + YouTube-ladder audio when the
 // ladder is available; without creds it fails naming them.
 func (s *SpotifyResolver) Resolve(ctx context.Context, query string) (Track, error) {
+	if IsSpotifyLink(query) {
+		expanded, err := ExpandSpotifyLink(ctx, query, nil)
+		if err != nil {
+			return Track{}, err
+		}
+		query = expanded
+	}
+	if kind, _ := spotifyKindID(query); kind != "" && kind != "track" {
+		return Track{}, engineUnavailable(SourceSpotify, "spotify %s links are collections, not single tracks; use the playlist/album path", kind)
+	}
 	if _, _, err := spotifyCreds(); err != nil {
 		return Track{}, fmt.Errorf("Spotify track cannot be resolved: SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET are not set (client-credentials flow)")
 	}
@@ -173,14 +164,7 @@ func (s *SpotifyResolver) Resolve(ctx context.Context, query string) (Track, err
 		return Track{}, engineUnavailable(SourceSpotify, "Spotify returned no usable track for %s", id)
 	}
 	track := spotifyTrackFromJSON(data, id)
-	if s.youtube != nil {
-		// Audio via the Tier 3 ladder: YouTube search for the
-		// artist + title (vc-rust resolve_spotify_track contract:
-		// metadata only from Spotify, audio from YouTube).
-		if yt, err := s.youtube.Search(ctx, track.Artist+" - "+track.Title, 1); err == nil && len(yt) > 0 && yt[0].StreamURL != "" {
-			track.StreamURL = yt[0].StreamURL
-		}
-	}
+	// Spotify is metadata here; do not spend YouTube quota looking for a server-side stream.
 	return track, nil
 }
 
@@ -220,24 +204,7 @@ func (s *SpotifyResolver) Search(ctx context.Context, query string, limit int) (
 // Download resolves the track (metadata + YouTube-ladder audio) and
 // downloads the audio through the YouTube daemon.
 func (s *SpotifyResolver) Download(ctx context.Context, track Track, destDir string, onProgress ProgressFunc) (DownloadResult, error) {
-	if track.StreamURL == "" {
-		full, err := s.Resolve(ctx, track.ID)
-		if err != nil {
-			return DownloadResult{}, err
-		}
-		track = full
-	}
-	if s.youtube == nil {
-		return DownloadResult{}, engineUnavailable(SourceSpotify, "Spotify audio comes from the YouTube ladder, which is not configured")
-	}
-	yt := track
-	yt.Source = string(SourceYouTube)
-	res, err := s.youtube.Download(ctx, yt, destDir, onProgress)
-	if err != nil {
-		return DownloadResult{}, err
-	}
-	res.Track = track
-	return res, nil
+	return DownloadResult{}, engineUnavailable(SourceSpotify, "Spotify downloads are not available here; use an authorized audio source")
 }
 
 // spotifyTrackJSON is one Spotify track object from the Web API.

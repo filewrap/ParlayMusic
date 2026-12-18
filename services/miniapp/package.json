@@ -1,1 +1,28 @@
-{"description":"Parlay TypeScript Lossless Mini App — single-page player served by the Go backend (FINAL-ARCHITECTURE.md Part 4). No framework, no runtime dependencies; TypeScript is a dev-only build tool.","devDependencies":{"typescript":"5.9.3"},"name":"parlay-miniapp","private":true,"scripts":{"build":"tsc && cp index.html styles.css dist/","clean":"rm -rf dist","typecheck":"tsc --noEmit"},"version":"0.1.0"}
+{
+  "name": "parlay-miniapp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Parlay Mini App — 2D liquid-glass player primary, 3D listen-room scene click-to-view. Static build served by backend-go httpapi gateway.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "lucide-react": "0.542.0",
+    "react": "19.1.2",
+    "react-dom": "19.1.2",
+    "three": "0.179.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.12",
+    "@types/react-dom": "19.1.9",
+    "@types/three": "0.179.0",
+    "@vitejs/plugin-react": "4.4.1",
+    "typescript": "5.9.2",
+    "vite": "6.3.5",
+    "vitest": "3.2.7"
+  }
+}

@@ -24,7 +24,7 @@ config.hpp — the core and this script agree exactly):
   * TD_API_ID falls back to API_ID; TD_API_HASH falls back to API_HASH.
 
 libtdjson.so is located in this order: TDJSON_LIB, <repo root>/lib/
-(release layout: lib/libtdjson.so.1.8.69), phase4/tdlib-src/build/
+(release layout: lib/libtdjson.so.1.8.72), phase4/tdlib-src/build/
 (repo layout), /usr/local/lib/libtdjson.so, /usr/lib/libtdjson.so.
 An explicit TDJSON_LIB (or --lib) is an override: it is tried alone
 and a bad path exits loudly instead of silently falling back to
@@ -51,7 +51,7 @@ script run offline proves the auth state machine is driven correctly
 and that bad credentials fail with TDLib's exact error, not that a
 live login succeeds.
 
-Requires: Python 3.8+ (stdlib only) and a built libtdjson.so (1.8.69).
+Requires: Python 3.8+ (stdlib only) and a built libtdjson.so (1.8.72).
 """
 
 import argparse
@@ -70,9 +70,36 @@ import time
 DEFAULT_DATA_DIR = "data"
 
 
+def docker_volume_session_dir():
+    """Compose runs core with PARLAY_DATA_DIR=/data on the named volume
+    parlay-data, so a host-side login into ./data/tdlib writes a session
+    core never sees. When that volume exists, target it directly."""
+    import shutil
+    import subprocess
+    if not shutil.which("docker"):
+        return None
+    for name in ("parlay-unify_parlay-data", "parlay-data"):
+        try:
+            out = subprocess.run(
+                ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name],
+                capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        mount = out.stdout.strip()
+        if out.returncode == 0 and mount and os.path.isdir(mount):
+            return os.path.join(mount, "tdlib")
+    return None
+
+
 def default_session_dir():
-    data_dir = os.environ.get("PARLAY_DATA_DIR", DEFAULT_DATA_DIR)
-    return os.path.join(data_dir, "tdlib")
+    if os.environ.get("TD_SESSION_DIR"):
+        return os.environ["TD_SESSION_DIR"]
+    if os.environ.get("PARLAY_DATA_DIR"):
+        return os.path.join(os.environ["PARLAY_DATA_DIR"], "tdlib")
+    vol = docker_volume_session_dir()
+    if vol:
+        return vol
+    return os.path.join(DEFAULT_DATA_DIR, "tdlib")
 
 
 def repo_root():
@@ -87,10 +114,10 @@ def lib_candidates():
     if env_lib:
         cands.append(("TDJSON_LIB", env_lib))
     cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so")))
-    cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so.1.8.69")))
+    cands.append(("release lib/", os.path.join(root, "lib", "libtdjson.so.1.8.72")))
     cands.append(("repo build",
                   os.path.join(root, "phase4", "tdlib-src", "build",
-                               "libtdjson.so.1.8.69")))
+                               "libtdjson.so.1.8.72")))
     cands.append(("repo build",
                   os.path.join(root, "phase4", "tdlib-src", "build",
                                "libtdjson.so")))
@@ -333,15 +360,38 @@ class Login:
         print("2. Go to: Settings -> Devices -> Link Desktop Device")
         print("3. Point your camera at the QR code below:")
         print("------------------------------------------------------------------\n")
+        # Scannable QR in the terminal, zero dependencies: vendored
+        # segno encoder (scripts/_segno, BSD) -> unicode half-blocks
+        # with a quiet zone, forced black-on-white so it scans on
+        # dark and light terminal themes alike. The old path shelled
+        # out to qrencode, which is not installed on the VPS, so
+        # only the raw link ever showed.
+        rendered = None
         try:
-            import subprocess
-            p = subprocess.run(["qrencode", "-t", "UTF8", link],
-                               capture_output=True, text=True, check=False)
-            if p.returncode == 0 and p.stdout:
-                print(p.stdout)
-            else:
-                print("Link: %s\n" % link)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from _segno import qr_matrix
+            matrix = qr_matrix(link)
+            quiet = 4
+            size = len(matrix)
+            rows = []
+            for y in range(-quiet, size + quiet, 2):
+                chars = []
+                for x in range(-quiet, size + quiet):
+                    top = (0 <= y < size and 0 <= x < size
+                           and matrix[y][x])
+                    bottom = (0 <= y + 1 < size and 0 <= x < size
+                              and matrix[y + 1][x])
+                    chars.append("█" if top and bottom else
+                                 "▀" if top else
+                                 "▄" if bottom else " ")
+                rows.append("\033[30;47m" + "".join(chars) + "\033[0m")
+            rendered = "\n".join(rows)
         except Exception:
+            rendered = None
+        if rendered:
+            print(rendered)
+            print()
+        else:
             print("Link: %s\n" % link)
         print("------------------------------------------------------------------")
         print("Raw link: %s" % link)
@@ -730,11 +780,19 @@ def main(argv=None):
             sys.stderr.write("ERROR: getMe failed %s: %s\n"
                              % (me.get("code"), me.get("message")))
             return 1
+        # Layer 232+ user objects: usernames is an object
+        # {active_usernames: [...], disabled_usernames: [...], editable_username}
         username = ""
-        for u in me.get("usernames") or []:
-            if u.get("is_active"):
-                username = u.get("username", "")
-                break
+        usernames = me.get("usernames") or {}
+        if isinstance(usernames, dict):
+            active = usernames.get("active_usernames") or []
+            if active:
+                username = active[0]
+        elif isinstance(usernames, list):
+            for u in usernames:
+                if isinstance(u, dict) and u.get("is_active"):
+                    username = u.get("username", "")
+                    break
         print("Logged in as: %s %s (id %s)%s"
               % (me.get("first_name", ""),
                  me.get("last_name", ""),

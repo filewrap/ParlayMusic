@@ -217,8 +217,10 @@ void applyToml(const toml::Document& doc, Config& c) {
     // OWNER_ID always wins over this key.
     checkKnownKeys(doc, "telegram", {"owner_id"});
 
-    if (doc.has("telegram.owner_id"))
+    if (doc.has("telegram.owner_id")) {
         c.owner_id = tomlInt(doc, "telegram.owner_id");
+        if (c.owner_id < 0) cfgFail("telegram.owner_id", "must be >= 0");
+    }
 
     if (doc.has("rate_limit.chat.capacity"))
         c.rate_limit.chat.capacity =
@@ -357,10 +359,15 @@ void applyLegacyEnv(Config& c) {
     c.api_hash = envStr("API_HASH");
     c.parlay_token = envStr("PARLAY_TOKEN");
     c.port = static_cast<int>(envInt("PORT", c.port));
-    // OWNER_ID wins over [telegram] owner_id and the built-in
-    // default — but only when it is actually set. An unconditional
-    // envInt here would reset a configured owner to 0.
-    if (envPresent("OWNER_ID", raw)) c.owner_id = envStrictInt("OWNER_ID");
+    // Explicitly blank OWNER_ID means no owner; an absent override
+    // leaves the shared TOML value intact.
+    for (const auto* name : {"OWNER_ID", "PARLAY_OWNER_ID"}) {
+        if (const char* value = std::getenv(name)) {
+            c.owner_id = trim(value).empty() ? 0 : envStrictInt(name);
+            if (c.owner_id < 0) cfgFail(name, "must be >= 0");
+            break;
+        }
+    }
     c.sudo_ids = envIdSet("SUDO_IDS");
     c.logger_id = envInt("LOGGER_ID");
     c.allow_chats = envIdSet("PARLAY_ALLOW_CHATS");
@@ -395,6 +402,7 @@ void applyLegacyEnv(Config& c) {
     c.ping_img = envStr("PING_IMG");
     c.default_thumbnail = envStr("PARLAY_DEFAULT_THUMBNAIL");
     c.updates_url = envStr("PARLAY_UPDATES_URL");
+    c.mini_app_url = envStr("PARLAY_MINI_APP_URL");
     c.support_url = envStr("PARLAY_SUPPORT_URL");
     if (c.support_url.empty() && !c.support_chat.empty()) {
         std::string sc = c.support_chat;

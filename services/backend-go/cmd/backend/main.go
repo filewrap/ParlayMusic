@@ -33,12 +33,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"parlay/backend-go/internal/app"
+	"parlay/backend-go/internal/chatbot"
+	"parlay/backend-go/internal/compass"
 	"parlay/backend-go/internal/config"
 	"parlay/backend-go/internal/download"
 	"parlay/backend-go/internal/dsp"
@@ -47,7 +51,9 @@ import (
 	"parlay/backend-go/internal/handlers"
 	"parlay/backend-go/internal/httpapi"
 	"parlay/backend-go/internal/library"
+	"parlay/backend-go/internal/listenroom"
 	"parlay/backend-go/internal/lyrics"
+	"parlay/backend-go/internal/ml"
 	"parlay/backend-go/internal/netease"
 	"parlay/backend-go/internal/quality"
 	"parlay/backend-go/internal/radio"
@@ -60,6 +66,7 @@ import (
 	"parlay/backend-go/internal/spotify"
 	"parlay/backend-go/internal/store"
 	"parlay/backend-go/internal/uds"
+	"parlay/backend-go/internal/upload"
 	"parlay/backend-go/internal/voice"
 	"parlay/backend-go/internal/vote"
 )
@@ -100,7 +107,9 @@ func run() error {
 	// (canonical "<source>:<track_id>", expiry from the CDN
 	// signature or limits.url_cache_ttl_sec).
 	reg.Configure(cfg.Backend)
-	reg.SetCache(resolver.NewCache(st, cfg.Limits.URLCacheTTLsec))
+	resolverCache := resolver.NewCache(st, cfg.Limits.URLCacheTTLsec)
+	reg.SetCache(resolverCache)
+	resolverCache.StartJanitor(context.Background())
 	// Phase 4: finished download runs, download prefs and the
 	// library index persist in the store (new buckets), so a
 	// restart keeps them. Each AttachStore is best-effort: a
@@ -173,8 +182,34 @@ func run() error {
 	}
 
 	server := uds.NewServer(cfg.SocketPath())
-	voiceMgr := voice.NewManager(client, func(ctx context.Context, chatID int64, localSDP string) (string, int64, error) {
-		return server.RequestJoin(ctx, chatID, localSDP)
+	var voiceMgr *voice.Manager
+	voiceMgr = voice.NewManager(client, func(ctx context.Context, chatID int64, localSDP string) (string, int64, error) {
+		// /vplay joins carry video=true so the core sets
+		// is_my_video_enabled on joinVideoChat.
+		return server.RequestJoinWithVideo(ctx, chatID, localSDP,
+			voiceMgr.JoinVideoWanted(chatID))
+	})
+	voiceMgr.SetLeaveFunc(func(ctx context.Context, chatID int64, groupCallID int64) error {
+		return server.RequestLeave(ctx, chatID, groupCallID)
+	})
+	// Assistant pool (TODO1-B): extra core sessions from
+	// TD_ASSISTANT_SESSION_DIRS (comma-separated, pre-authorized
+	// dirs; core owns them). Backend registers assistant-2..N
+	// (cap 10 total) and routes joins/leaves by assistant_id.
+	if dirs := strings.TrimSpace(os.Getenv("TD_ASSISTANT_SESSION_DIRS")); dirs != "" {
+		extra := 0
+		for _, d := range strings.Split(dirs, ",") {
+			if strings.TrimSpace(d) != "" {
+				extra++
+			}
+		}
+		log.Printf("backend-go: assistant pool size %d (primary + %d extra)", voiceMgr.RegisterAssistantPool(extra), extra)
+	}
+	voiceMgr.SetJoinAssistantFunc(func(ctx context.Context, chatID int64, assistantID, localSDP string, video bool) (string, int64, error) {
+		return server.RequestJoinAssistant(ctx, chatID, assistantID, localSDP, video)
+	})
+	voiceMgr.SetLeaveAssistantFunc(func(ctx context.Context, chatID int64, assistantID string, groupCallID int64) error {
+		return server.RequestLeaveAssistant(ctx, chatID, assistantID, groupCallID)
 	})
 	// Pre-join Opus apply: before every join (before
 	// CreateCall creates the encoder), resolve the effective
@@ -209,8 +244,21 @@ func run() error {
 	}
 
 	deps := app.New(st, cfg, reg, voiceMgr, server, rooms, lyr)
+	// ml-python broker (step 6): the ONE backend client of
+	// data/parlay-ml.sock — ml.* proxy, interaction outbox flusher,
+	// shared-feedback cursor consumer, AND compass.* transport
+	// (registerAll hands it to the compass broker; two clients
+	// would fight over ml-python's single connection). ML down
+	// never blocks startup. Constructed before ListenRoom so room
+	// OnAction hooks see deps.ML from the first action.
+	deps.ML = ml.New(cfg.MlSocketPath(), st, server)
+	defer deps.ML.Close()
+	deps.ListenRoom = makeListenRoom(server, deps)
+	deps.ListenRoom.Start()
+	defer deps.ListenRoom.Stop()
 
 	registerAll(server, deps)
+	deps.ML.Start(context.Background())
 
 	// Phase 6: the HTTP server — Mini App bundle, /api/v1 state
 	// + control (a transport into the same gui.* / vc.* actions
@@ -219,6 +267,29 @@ func run() error {
 	// disables it; a bind failure is logged loudly but does not
 	// take the voice path down with it.
 	httpSrv := httpapi.New(server, rooms, library.SharedIndex(), cfg.ResolveMiniAppDir())
+	// Web upload front (item 16): token-gated when
+	// PARLAY_UPLOAD_TOKEN is set, loopback-only otherwise.
+	upload.NewService(deps).Mount(httpSrv.Mux())
+	// Step 4 gateway: initData-authenticated /api/* (rooms, search,
+	// WS presence, Compass via the step-5 broker; /api/ml/picks
+	// wired at step 6 to ml.recommend via the ml broker). Origins: explicit
+	// allowlist, else the Mini App URL origin, else same-origin.
+	origins := cfg.Backend.AllowedOrigins
+	if len(origins) == 0 && cfg.Backend.MiniAppURL != "" {
+		if u, err := url.Parse(cfg.Backend.MiniAppURL); err == nil && u.Host != "" {
+			origins = []string{u.Scheme + "://" + u.Host}
+		}
+	}
+	if err := httpSrv.EnableListenRoom(deps.ListenRoom, cfg.Backend.BotToken, origins, roomSearch(server), compassGateway{server: server}); err != nil {
+		log.Printf("backend-go: WARNING listen-room gateway not enabled (%v)", err)
+	} else if cfg.Backend.BotToken == "" {
+		log.Printf("backend-go: WARNING listen-room gateway disabled (BOT_TOKEN unset); /api/* answers 503")
+	} else {
+		log.Printf("backend-go: listen-room gateway enabled (origins %v)", origins)
+	}
+	httpSrv.EnableMLPicks(mlGateway{server: server})
+	// Port group C: Mini App favorites/recent/sleep persistence.
+	httpSrv.EnableMiniAppLibrary(st)
 	if cfg.Backend.HTTPAddr != "" {
 		go func() {
 			if err := httpSrv.Start(cfg.Backend.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -271,5 +342,22 @@ func registerAll(server *uds.Server, deps *app.Deps) {
 	gui.Register(server, deps)
 	radio.Register(server, deps)
 	netease.Register(server, deps)
+	chatbot.Register(server, deps) // TODO1-D AI chatbot
 	quality.Register(server, deps)
+	upload.Register(server, deps)
+	if deps.ML != nil {
+		ml.Register(server, deps.ML)
+	}
+	// Step 5: Compass broker + membership/activity intake, riding
+	// the step-6 ml broker's single ml-python connection when present.
+	if deps.ML != nil {
+		compass.RegisterWithClient(server, deps.Store, deps.ML)
+	} else {
+		compass.Register(server, deps.Store, deps.Config.Backend.DataDir)
+	}
+	// Step 4: listen-room authority (14 listenroom.* actions).
+	if deps.ListenRoom == nil {
+		deps.ListenRoom = makeListenRoom(server, deps)
+	}
+	listenroom.Register(server, deps.ListenRoom)
 }

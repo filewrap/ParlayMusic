@@ -2,7 +2,7 @@
 //!
 //! Fixed 960-frame output (one 20 ms voice frame per call). The resample
 //! ratio carries the **speed** effect: `ratio = (48000 / in_rate) / speed`,
-//! so nightcore 1.25x plays faster *and* higher (vinyl-style), matching the
+//! so nightcore 1.2x plays faster *and* higher (vinyl-style), matching the
 //! locked doc's "dynamic resampler ratio" design. rubato ramps the ratio
 //! across a chunk when it changes (`set_resample_ratio(..., ramp = true)`),
 //! and the engine additionally steps the speed target by at most 0.05 per

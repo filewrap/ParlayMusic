@@ -25,7 +25,8 @@
 // (see store.cpp for the same list with per-key notes):
 //   BOOT / EPHEMERAL (stay here — the core needs them with the
 //   backend down or before it is up): sudoers, chats, users,
-//   bl_users, bl_chats, auth:<user_id>, shareblocked, maintenance,
+//   bl_users, bl_chats, auth:<user_id>, shareblocked, shareblockpair,
+//   sharehist, maintenance,
 //   maint_reason, logger_on, call:<chat_id> (+ keys("call:") scans),
 //   card:<chat_id>, chat_title:<chat_id>, cleared:<...>,
 //   searchmsg:/searchcool:/search:/inlinesearch: (transient search
@@ -81,6 +82,16 @@ public:
     void set(const std::string& key, const std::string& value);
     void del(const std::string& key);
 
+    // Durable expiring KV for pending-input state: the expiry
+    // rides in the stored value ("exp:<unix>\n<value>"), so it
+    // survives restarts. getExpiring deletes and misses on an
+    // expired entry — and on a legacy entry written without an
+    // expiry, which is exactly the stale pending state that used
+    // to hijack the user's next message forever.
+    void setExpiring(const std::string& key, const std::string& value,
+                     int ttl_sec);
+    std::optional<std::string> getExpiring(const std::string& key);
+
     // Sets (members are strings).
     std::set<std::string> smembers(const std::string& key);
     void sadd(const std::string& key, const std::string& member);
@@ -105,7 +116,7 @@ public:
 
 private:
     // File backend: one JSON document {kv:{}, sets:{}, hashes:{}}.
-    void fileLoad();
+    bool fileLoad();
     void fileSave();
 
     const Config& cfg_;

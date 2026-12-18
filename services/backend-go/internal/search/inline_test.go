@@ -103,7 +103,11 @@ func TestHandleInlineNowPlaying(t *testing.T) {
 	}
 	// A playing room -> [current track] for np/s/l.
 	track := model.Track{ID: "yt:now", Title: "Now Playing", Artist: "A", Source: "youtube"}
-	if err := st.PutRoom(model.RoomState{ChatID: chatID, Current: &track}); err != nil {
+	// One-list model: playing track is queue[0], Playing=true.
+	if err := st.PutRoom(model.RoomState{ChatID: chatID, Playing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutQueue(chatID, []model.QueueItem{{Position: 0, Track: track}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"np", "s", "l"} {

@@ -1,0 +1,3 @@
+# Optional weekly-NCF profile (models/ncf_model.py, import-guarded).
+-r requirements.txt
+torch==2.7.1

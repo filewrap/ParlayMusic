@@ -32,11 +32,14 @@ import (
 // Manager, UDS server (gui.* + vc.* registered) and library
 // index — the same wiring main() builds, minus the socket listen.
 type testEnv struct {
-	srv    *Server
-	rooms  *room.Manager
-	index  *library.Index
-	voiceM *voice.Manager
+	srv     *Server
+	rooms   *room.Manager
+	index   *library.Index
+	voiceM  *voice.Manager
+	dataDir string
 }
+
+const testOperatorKey = "unit-test-only-operator-key"
 
 func newTestEnv(t *testing.T, staticDir string) *testEnv {
 	return newTestEnvWithJoin(t, staticDir, nil)
@@ -77,8 +80,9 @@ func newTestEnvWithJoin(t *testing.T, staticDir string, join voice.JoinFunc) *te
 	gui.Register(server, deps)
 	handlers.Register(server, deps)
 	index := library.NewIndex()
+	t.Setenv("PARLAY_LEGACY_API_TOKEN", testOperatorKey)
 	srv := New(server, rooms, index, staticDir)
-	return &testEnv{srv: srv, rooms: rooms, index: index, voiceM: voiceMgr}
+	return &testEnv{srv: srv, rooms: rooms, index: index, voiceM: voiceMgr, dataDir: dir}
 }
 
 // renderAudio renders a real audio file with ffmpeg (sine tone)
@@ -114,6 +118,8 @@ func hashBytes(b []byte) string {
 func (e *testEnv) get(t *testing.T, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
 	return rec
@@ -122,6 +128,8 @@ func (e *testEnv) get(t *testing.T, path string) *httptest.ResponseRecorder {
 func (e *testEnv) post(t *testing.T, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -208,6 +216,8 @@ func TestStreamFLACRanges(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 			req.Header.Set("Range", tc.rangeHdr)
 			rec := httptest.NewRecorder()
 			e.srv.Handler().ServeHTTP(rec, req)
@@ -228,6 +238,8 @@ func TestStreamFLACRanges(t *testing.T) {
 
 	// Out-of-range: 416 with the size in Content-Range.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stream/-1001/flac", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testOperatorKey)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", size+100))
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -371,8 +383,8 @@ func TestControlEndpointsReuseVcActions(t *testing.T) {
 		t.Fatalf("resume without a call status=%d, want 502: %s", rec.Code, rec.Body.String())
 	}
 	body = decodeBody(t, rec)
-	if !strings.Contains(fmt.Sprint(body["error"]), "use vc.join first") {
-		t.Fatalf("resume without a call error=%v, want it to name vc.join", body["error"])
+	if body["code"] != string(uds.ErrEngineUnavailable) {
+		t.Fatalf("resume without a call code=%v", body["code"])
 	}
 
 	// Volume: the vc.volume range rule applies unchanged.
@@ -469,5 +481,22 @@ func TestOversizePostBodyRejected(t *testing.T) {
 	rec := e.post(t, "/api/v1/pause", huge)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversize body status=%d, want 400", rec.Code)
+	}
+}
+
+// Step 8: legacy /api/v1 is loopback-only. A non-loopback peer
+// gets 403 even for the health endpoint; the same request from
+// loopback (the test helpers) works.
+func TestLegacyAPIv1LoopbackOnly(t *testing.T) {
+	e := newTestEnv(t, "")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/healthz", nil)
+	req.RemoteAddr = "203.0.113.9:54321"
+	rec := httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback /api/v1/healthz: got %d, want 403", rec.Code)
+	}
+	if rec := e.get(t, "/api/v1/healthz"); rec.Code != http.StatusOK {
+		t.Fatalf("loopback /api/v1/healthz: got %d, want 200", rec.Code)
 	}
 }
