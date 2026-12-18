@@ -46,11 +46,14 @@ type ResolveFunc func(ctx context.Context, track model.Track) (model.Track, erro
 // returns the consumable stream (buffered prefix first, then the
 // live body). The DSP seam: Phase 5 consumes this same type.
 type PrebufferedStream struct {
-	Track model.Track
+	// The request identity stays fixed after publishing this handle in pending.
+	// A refreshed provider result can have a different ID; it is not the queue key.
+	requested model.Track
 
 	ready         chan struct{}
 	mu            sync.Mutex
 	prefix        []byte
+	resolved      model.Track // guarded by mu; published with the response body
 	contentLength int64
 	body          io.ReadCloser
 	err           error
@@ -96,7 +99,11 @@ func (s *PrebufferedStream) Reader() io.ReadCloser {
 		return io.NopCloser(bytes.NewReader(s.prefix))
 	}
 	s.out = true
-	return &prefetchReader{prefix: bytes.NewReader(s.prefix), body: s.body, cancel: s.cancel, size: s.contentLength, duration: s.Track.DurationSec, audio: !s.Track.Video && !s.Track.IsLive}
+	return &prefetchReader{
+		prefix: bytes.NewReader(s.prefix), body: s.body, cancel: s.cancel,
+		size: s.contentLength, duration: s.resolved.DurationSec,
+		audio: !s.resolved.Video && !s.resolved.IsLive,
+	}
 }
 
 // Close drops the stream: the in-flight open (if any) is aborted
@@ -207,7 +214,7 @@ func (p *Prefetcher) Prefetch(chatID int64, track model.Track) {
 		return
 	}
 	p.mu.Lock()
-	if old, ok := p.pending[chatID]; ok && old.Track.ID == track.ID {
+	if old, ok := p.pending[chatID]; ok && old.requested.ID == track.ID {
 		p.mu.Unlock()
 		return
 	}
@@ -215,7 +222,7 @@ func (p *Prefetcher) Prefetch(chatID int64, track model.Track) {
 		delete(p.pending, chatID)
 		go old.Close()
 	}
-	s := &PrebufferedStream{Track: track, ready: make(chan struct{})}
+	s := &PrebufferedStream{requested: track, ready: make(chan struct{})}
 	p.pending[chatID] = s
 	p.mu.Unlock()
 	go p.run(chatID, s)
@@ -228,7 +235,7 @@ func (p *Prefetcher) Prefetch(chatID int64, track model.Track) {
 func (p *Prefetcher) Take(chatID int64, trackID string) (*PrebufferedStream, bool) {
 	p.mu.Lock()
 	s, ok := p.pending[chatID]
-	if !ok || s.Track.ID != trackID {
+	if !ok || s.requested.ID != trackID {
 		p.mu.Unlock()
 		return nil, false
 	}
@@ -258,7 +265,7 @@ func (p *Prefetcher) Peek(chatID int64, trackID string) (*PrebufferedStream, boo
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s, ok := p.pending[chatID]
-	if !ok || s.Track.ID != trackID {
+	if !ok || s.requested.ID != trackID {
 		return nil, false
 	}
 	return s, true
@@ -293,7 +300,7 @@ func (p *Prefetcher) run(chatID int64, s *PrebufferedStream) {
 	}
 
 	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), p.resolveTimeout)
-	fresh, err := p.resolve(resolveCtx, s.Track)
+	fresh, err := p.resolve(resolveCtx, s.requested)
 	cancelResolve()
 	if err != nil {
 		s.setErr(fmt.Errorf("prefetch resolve: %w", err))
@@ -352,10 +359,10 @@ func (p *Prefetcher) run(chatID int64, s *PrebufferedStream) {
 		s.setErr(fmt.Errorf("prefetch buffer: %w", err))
 		return
 	}
-	// Success: the fresh track (with its fresh StreamURL) is the
-	// handle's track, and the body continues behind the prefix.
+	// Publish the actual source metadata with the bytes it describes.
+	// Keep the queue's requested track unchanged for Peek/Take.
 	s.mu.Lock()
-	s.Track = fresh
+	s.resolved = fresh
 	if resp.StatusCode == 200 {
 		s.contentLength = resp.ContentLength
 	}

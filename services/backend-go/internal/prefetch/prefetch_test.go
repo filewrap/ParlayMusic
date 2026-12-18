@@ -198,7 +198,7 @@ func TestPrefetchReplacesStale(t *testing.T) {
 	p.mu.Lock()
 	pending, ok := p.pending[1]
 	p.mu.Unlock()
-	if !ok || pending.Track.ID != "bbb" {
+	if !ok || pending.requested.ID != "bbb" {
 		t.Fatalf("pending prefetch = %+v, want track bbb", pending)
 	}
 	select {
@@ -278,5 +278,57 @@ func TestPeekDoesNotConsume(t *testing.T) {
 	}
 	if _, ok := p.Peek(1, "peek1"); ok {
 		t.Error("Peek returned a prefetch after Take")
+	}
+}
+
+// A re-resolved provider can supply a different ID or corrected duration.
+// Keep queue ownership tied to the request and report the buffered source's
+// duration, including when observers Peek while the worker finishes.
+func TestPrefetchKeepsQueueIDAndResolvedMetadata(t *testing.T) {
+	payload := []byte("fLaC test source bytes")
+	server := serveBytes(t, payload)
+	defer server.Close()
+	const requestedID, refreshedID = "queued-id", "provider-id"
+	resolve := func(_ context.Context, track model.Track) (model.Track, error) {
+		track.ID = refreshedID
+		track.DurationSec = 2
+		track.StreamURL = server.URL
+		return track, nil
+	}
+	p := New(resolve, 4, 5*time.Second)
+	p.Prefetch(7, model.Track{ID: requestedID, Source: "jiosaavn", DurationSec: 1})
+	stream, ok := p.Peek(7, requestedID)
+	if !ok {
+		t.Fatal("queued track did not own its handle")
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		if got, ok := p.Peek(7, requestedID); !ok || got != stream {
+			t.Fatal("resolving changed the queue's pending identity")
+		}
+		select {
+		case <-stream.Ready():
+			goto ready
+		case <-timeout:
+			t.Fatal("prefetch did not become ready")
+		case <-time.After(time.Millisecond):
+		}
+	}
+ready:
+	if _, ok := p.Take(7, refreshedID); ok {
+		t.Fatal("provider ID stole the queued item")
+	}
+	taken, ok := p.Take(7, requestedID)
+	if !ok || taken != stream {
+		t.Fatal("ready handle no longer matches queued ID")
+	}
+	r := taken.Reader()
+	defer r.Close()
+	if rate := r.(interface{ SourceAverageBPS() int64 }).SourceAverageBPS(); rate != int64(len(payload))*8/2 {
+		t.Fatalf("source average didn't use refreshed duration: %d", rate)
+	}
+	b, err := io.ReadAll(r)
+	if err != nil || string(b) != string(payload) {
+		t.Fatalf("wrong audio: %q, %v", b, err)
 	}
 }

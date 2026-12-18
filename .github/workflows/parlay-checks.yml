@@ -34,6 +34,7 @@ jobs:
           go-version-file: services/backend-go/go.mod
           cache-dependency-path: services/backend-go/go.sum
       - run: go test ./internal/config ./internal/room ./internal/store ./internal/resolver
+      - run: go test -race ./internal/prefetch
 
   mini-app:
     runs-on: ubuntu-24.04
